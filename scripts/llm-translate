@@ -17,6 +17,8 @@
 #                            [--max-retries N] [--record FILE]
 #   scripts/llm-translate body FILE FUNCTION
 #   scripts/llm-translate frontends FILE...
+#   scripts/llm-translate trap --rust FILE --austral FILE [--function NAME]
+#                            [--message TEXT]
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
@@ -402,14 +404,119 @@ cmd_frontends() {
     return 0
 }
 
+# ── trap ────────────────────────────────────────────────────────────────────
+#
+# G12.5: a product that does not fit must stop the process on both sides, not
+# return a value. Each side is built and run out of process, and the gate
+# asserts only what a process can assert: it terminated, it never printed the
+# fixture's `unreachable` marker, and its stderr carries the message. The Rust
+# side is built with `-C panic=abort`, so it must die by SIGABRT (status 134).
+# The Austral side stops the process after the trap message (status 255 on this
+# build); the JIT's own uncatchable abort is pinned by the re-exec tests in
+# `safestos/cranelift/tests/cps_tests.rs`, not here. Exit 0: both sides
+# trapped. 1: a side returned, or printed the message without stopping. 2: a
+# tool is missing or a fixture has no marker, so nothing is measured.
+
+TRAP_MESSAGE='Overflow in trappingMultiply (Nat64)'
+
+cmd_trap() {
+    local rust= austral= function=mul
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            --message) TRAP_MESSAGE=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust fixture: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral fixture: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+
+    local rustc_bin
+    rustc_bin=$(pick rustc "$(command -v rustc 2>/dev/null)") \
+        || gap "no rustc: the Rust side cannot be built"
+    [ -x "$rustc_bin" ] || gap "not executable: $rustc_bin"
+    "$rustc_bin" --version > /dev/null 2>&1 \
+        || gap "rustc does not run: $rustc_bin (a broken symlink is not a compiler)"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the Austral side cannot be built"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+
+    # Both fixtures must carry the marker. Without it a returned value and a
+    # trap look the same in the output, and this gate would assert nothing.
+    local f
+    for f in "$rust" "$austral"; do
+        grep -q 'unreachable' "$f" \
+            || die 2 "$f has no \`unreachable\` marker: a return cannot be told from a trap"
+    done
+
+    local work
+    work=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+
+    local build_log module_name
+    build_log=$("$rustc_bin" -C panic=abort -O -o "$work/rust-bin" "$rust" 2>&1)
+    [ $? -eq 0 ] || die 1 "the Rust fixture does not build: $build_log"
+    module_name=$(sed -n 's/^[ \t]*module body \([A-Za-z0-9_.]*\) is[ \t]*$/\1/p' "$austral" \
+        | head -n 1)
+    [ -n "$module_name" ] || die 2 "no \`module body NAME is\` line in $austral"
+    build_log=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$AUSTRAL" compile "$austral" --entrypoint="$module_name:main" \
+        --output="$work/austral-bin" 2>&1)
+    [ $? -eq 0 ] || die 1 "the Austral fixture does not build: $build_log"
+
+    # Each side runs in its own shell, so the signal's "Aborted (core dumped)"
+    # notice is that shell's to print and does not read as this gate's output.
+    local rust_status austral_status failed=0
+    bash -c '"$1" > "$2" 2> "$3"' _ "$work/rust-bin" "$work/rust.out" "$work/rust.err" 2> /dev/null
+    rust_status=$?
+    "$work/austral-bin" > "$work/austral.out" 2> "$work/austral.err"
+    austral_status=$?
+
+    # The Rust side must die by signal: 128 + 6 for SIGABRT.
+    if [ "$rust_status" -eq 134 ] && grep -qF "$TRAP_MESSAGE" "$work/rust.err" \
+        && ! grep -q 'unreachable' "$work/rust.out"; then
+        printf '[pass] %s: aborted (SIGABRT, status %s) with the message\n' "$rust" "$rust_status"
+    else
+        failed=1
+        printf '[FAIL] %s: expected SIGABRT and the message, got status %s\n' "$rust" "$rust_status"
+        sed 's/^/         /' "$work/rust.err"
+        sed 's/^/         /' "$work/rust.out"
+    fi
+
+    if [ "$austral_status" -ne 0 ] && grep -qF "$TRAP_MESSAGE" "$work/austral.err" \
+        && ! grep -q 'unreachable' "$work/austral.out"; then
+        printf '[pass] %s: stopped the process (status %s) with the message\n' "$austral" "$austral_status"
+    else
+        failed=1
+        printf '[FAIL] %s: expected a non-zero stop and the message, got status %s\n' \
+            "$austral" "$austral_status"
+        sed 's/^/         /' "$work/austral.err"
+        sed 's/^/         /' "$work/austral.out"
+    fi
+
+    [ "$failed" -eq 0 ] || return 1
+    return 0
+}
+
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Ten rows, each a property of the loop rather than of a model: a missing
+# Twelve rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
-# attempt, and the two-frontend agreement (a fixture both accept, and an `if`
-# control the compiler accepts while the net translator refuses).
+# attempt, the two-frontend agreement (a fixture both accept, and an `if`
+# control the compiler accepts while the net translator refuses), and the
+# trap pair (both sides stop the process, and a product that fits is a
+# failure).
 
 SELFTEST_FAIL=0
 
@@ -423,6 +530,8 @@ cmd_selftest() {
     local rust="$fixtures/AddPair.rs"
     local ref="$fixtures/AddPair.aum"
     local ifcontrol="$fixtures/IfBranch.aum"
+    local ovf_rust="$fixtures/OverflowMul.rs"
+    local ovf_aum="$fixtures/OverflowMul.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -431,6 +540,8 @@ cmd_selftest() {
     [ -r "$rust" ] || die 2 "missing fixture: $rust"
     [ -r "$ref" ] || die 2 "missing fixture: $ref"
     [ -r "$ifcontrol" ] || die 2 "missing fixture: $ifcontrol"
+    [ -r "$ovf_rust" ] || die 2 "missing fixture: $ovf_rust"
+    [ -r "$ovf_aum" ] || die 2 "missing fixture: $ovf_aum"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -589,6 +700,41 @@ cmd_selftest() {
         fi
     fi
 
+    # 11-12 need the compiler and a Rust compiler: the trap pair is measured by
+    # building and running two processes, which no oracle can stand in for.
+    local rustc_bin
+    rustc_bin=$(command -v rustc 2>/dev/null) || rustc_bin=
+    if [ -z "$rustc_bin" ] || [ ! -x "$austral" ]; then
+        st_gap "rows 11-12 not made: rustc and austral are both needed"
+    else
+        # 11. G12.5: the shipped overflow pair stops both processes and names
+        #     the message, so neither side returns a value.
+        out=$("$SELF" trap --rust "$ovf_rust" --austral "$ovf_aum" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*OverflowMul.rs: aborted' \
+            && printf '%s' "$out" | grep -q '\[pass\].*OverflowMul.aum: stopped'; then
+            st_ok "trap pair: both sides stop the process with the message"
+        else
+            st_no "trap pair: expected exit 0 and two [pass] lines (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 12. G12.5's control: the same pair with a factor that does not
+        #     overflow returns and prints the marker. Without this row a gate
+        #     that accepted any process would still read green.
+        sed 's/, 2);/, 1);/' "$ovf_aum" > "$tmp/no-overflow.aum"
+        out=$("$SELF" trap --rust "$ovf_rust" --austral "$tmp/no-overflow.aum" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*no-overflow.aum: expected a non-zero stop'; then
+            st_ok "trap pair control: a returned product is a failure, not a pass"
+        else
+            st_no "trap pair control: expected exit 1 naming no-overflow.aum (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+    fi
+
     if [ "$SELFTEST_FAIL" -ne 0 ]; then
         printf 'llm-translate selftest: FAIL\n' >&2
         return 1
@@ -600,6 +746,7 @@ cmd_selftest() {
 case ${1:-} in
     run) shift; cmd_run "$@" ;;
     frontends) shift; cmd_frontends "$@" ;;
+    trap) shift; cmd_trap "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

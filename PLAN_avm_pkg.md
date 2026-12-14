@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, ten-row
+  shipped the loop and three gates for one fragment (`§12.1b`, twelve-row
   selftest); the Rust frontend does not exist and nothing in this tree calls a
   model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust frontend is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a ten-row
+`examples/rust-translate/` implement §12.3's loop and pass a twelve-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). Writing a Rust→net
@@ -3455,7 +3455,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — ten rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — twelve rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3469,6 +3469,8 @@ three gates, in order:
 | 8 | two-statement body: exit 2, outside the compared fragment |
 | 9 | G12.2: the shipped fixture is accepted by both Austral frontends |
 | 10 | G12.2 control: an `if` body is accepted by the compiler, refused by the net translator |
+| 11 | G12.5: the overflow pair stops both processes (SIGABRT on the Rust side, a non-zero stop with the message on the Austral side) |
+| 12 | G12.5 control: the same pair with a factor that fits returns, and the gate reports it as a failure |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3607,7 +3609,16 @@ belongs here as `scripts/llm-translate` with its fixtures under
   `can_net=0` path, which turns rows 2-6 into gaps rather than failures.*
 * **G12.5** the trap pair: a `u64`-overflow fixture must abort on both sides and
   the gate must assert the abort and the message, out of process (the shape of
-  the two `cps_tests.rs` re-exec tests), not a returned error value.
+  the two `cps_tests.rs` re-exec tests), not a returned error value. *Shipped as
+  `scripts/llm-translate trap`; selftest rows 11 and 12 — row 12 changes the
+  factor so the product fits, and the gate must report the return as a failure.
+  The pair is `examples/rust-translate/OverflowMul.{rs,aum}`: the Rust side is
+  built with `-C panic=abort` and dies by SIGABRT, the Austral side is built
+  with `--target-type=exe` and stops the process with status 255 after
+  `trappingMultiply`'s message. Both fixtures carry an `unreachable` marker, so
+  a trap and a returned value cannot be confused; the gate refuses a fixture
+  without it (exit 2). The JIT's own uncatchable abort is still pinned by the
+  `cps_tests.rs` re-exec tests — this gate measures the two executables.*
 * **G12.6** every recorded run names its bounds: generator command, retry
   count, input set and step bound. A run that does not name them is not a
   result. *Shipped; the record carries `inputs`, `step_bound`, `attempts` and
