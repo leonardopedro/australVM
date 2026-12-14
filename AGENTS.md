@@ -1160,7 +1160,11 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   again the same day after the derived artifacts were re-done (`clif2mm0
   --write`, the `flux1d` pin, the PC08 captures and the restored pkg prefix
   check): `333 passed, 14 explained gap(s), 0 failed`, recorded as
-  `docs/data/gate/2026-12-13-ocaml-shell-pc08-citations.log`.
+  `docs/data/gate/2026-12-13-ocaml-shell-pc08-citations.log`. After the `div`
+  opcode merged and its `isa` statements were re-approved (199, closure
+  `8c5f6560…`): `332 passed, 15 explained gap(s), 0 failed`, recorded as
+  `docs/data/gate/2026-12-13-ocaml-shell-div-approval.log` — the extra gap is
+  W5's object digest, recorded on another arch.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
   `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
   lean-shell checks below; `make chain-pair` for the two-root bootstrap
