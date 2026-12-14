@@ -459,10 +459,28 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("contains a store of x"),
         ),
         single(
+            "store-narrowed-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; strb w5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0x3900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-ordered-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stlr x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC89F_FC05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "store-ordinary-value-to-memory",
             "aarch64",
-            // mov x5, x0; str x5, [x0]; ret
-            &[BTI_C, 0xAA00_03E5, 0xF900_0005, 0xD65F03C0],
+            // mov x5, x0; str x5, [x0]; strb w5, [x0]; ret
+            &[BTI_C, 0xAA00_03E5, 0xF900_0005, 0x3900_0005, 0xD65F03C0],
             vec![],
             vec![],
             Expect::Admit,

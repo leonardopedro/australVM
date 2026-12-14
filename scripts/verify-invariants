@@ -4994,9 +4994,14 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_moved_stack_pointer_ends_the_tracked_slots' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_exclusive_load_is_not_read_as_a_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'matches!(word & 0x3FE0_7C00, 0x0800_7C00 | 0x0880_7C00)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FC0_0000 == 0x3900_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-spilled-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-spilled-other-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-narrowed-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-ordered-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordinary-value-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

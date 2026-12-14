@@ -1236,6 +1236,30 @@ Done (elevated, 2026-12-05):
   flags the same store, so the two fixtures agree on both sides. The tree's
   four aarch64 real cells are still clean, so the pass does not refuse text
   this tree emits — the rule is a bound on one address, not a ban on stores.
+- **L4 (every store size and ordering, 2026-12-14):** the store rule read the
+  64-bit `str`/`stur` and the pair only, so `mov x5, x21; strb w5, [x0]` — and
+  the same through the 32-bit view, the unprivileged `sttr`, or an
+  exclusive/ordered store — was admitted, and a later load could rebuild the
+  address from the bytes written. `store_sources` now drops the size field
+  (bits 31:30) from its masks, so the byte, half-word, 32-bit and 64-bit
+  stores of the same register are all read; it decodes `sttr`/`sttrb`/`sttrh`
+  (the unscaled form with bit 11), and `stxr`/`stlxr`/`stlr`/`stllr`, keeping
+  the load/store bit (22) so their load twins (`ldxr`/`ldaxr`, `ldar`/`ldlar`)
+  are not read as stores — a load's bits 4:0 are a destination, not a value.
+  Measured:
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused` now holds
+  **twenty forms** (six addressing forms, `str x21` itself, four narrowed
+  stores, three 32-bit forms, a narrowed store through `sp`, and the six
+  exclusive/ordered/unprivileged stores), and
+  `an_exclusive_load_is_not_read_as_a_store` holds the four load twins in the
+  other direction; `lfi-verify --selftest` holds **32 cases (10 admitted, 22
+  refused)**, with the new fixtures `store-narrowed-arena-base-to-memory` and
+  `store-ordered-arena-base-to-memory` refused and
+  `store-ordinary-value-to-memory` still admitted; and the crosscheck's own
+  decoder reads the same mnemonics and the same 32-bit register numbers, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=29 clean=11 forbidden=16
+  leaves=2** over the fixtures (18 of which the blinded checker must catch),
+  with the four aarch64 real cells still clean.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
@@ -1244,13 +1268,15 @@ Done (elevated, 2026-12-05):
   copy that crosses a branch are both refused, and a spill through `sp` is
   followed, and a store of either register through anything but that slot is
   refused (the bullets above), so the value cannot reach memory untracked by a
-  store the decode names. What stays outside the pass: a value passed through
+  store the decode names: the plain store in every size and addressing form,
+  the store pair, the unprivileged `sttr`, and the exclusive/ordered stores
+  (  `stxr`/`stlxr`/`stlr`/`stllr`) are all read, and the load twin of each is
+  excluded by its load bit, so a load into a register that held a copy is not
+  read as a store of that copy. What stays outside the pass: a value passed through
   an instruction the pass does not decode (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`), a byte or half-word store
-  (`strb`/`strh`) that a later 8-byte load could reconstruct — the wide load
-  would still be unattributed, so the branch through it is admitted — and a
-  base loaded from the cell's own data, where a branch through a register whose
-  origin the decode cannot name is admitted. The pass refuses only what the
+  `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
+  own data, where a branch through a register whose origin the decode cannot
+  name is admitted. The pass refuses only what the
   graph proves about *registers and the slots it models*; it is not a memory
   model, so a value it cannot attribute at all is not connected to a later
   load. What
@@ -1273,11 +1299,14 @@ Blocked:
   copies across branch targets (a must-analysis that intersects at joins), and
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
   register allocator emits — and a store of either register through anything
-  else is refused outright, so the two named registers cannot reach memory by
-  a store the decode can name. What is left is the general case: a value the
-  pass never attributed (loaded from the cell's own data) or one rebuilt from
-  byte-sized stores, and closing *that* needs a memory model the pass does not
-  have — an arbitrary address computing an arbitrary slot, plus enough aliasing
+  else is refused outright, in every size and ordering the decode names, so
+  the two named registers cannot reach memory by a store it can name. What is
+  left is the general case: a value the pass never attributed (loaded from the
+  cell's own data), a store form the decode does not name (the memory-tag
+  `stg`/`stzgm` and `stset` write a tag or a flag, not the register's value,
+  and the SIMD stores read vector registers), and a value assembled from
+  bytes the pass cannot attribute at all. Closing *that* needs a memory model
+  the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does
   not carry (a per-word target-free guarantee, e.g. hardware BTI on every byte
   or a sandbox that faults a branch outside `PROT_BTI`-mapped text).

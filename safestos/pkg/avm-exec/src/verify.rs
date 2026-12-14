@@ -419,9 +419,9 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // attribute, and a later load from that address puts it back
                 // into a register the branch check above cannot see. So the
                 // store itself is the last place it can be refused, and it is:
-                // `str`/`stur` in every addressing form and the 64-bit store
-                // pair are decoded far enough to name the registers they
-                // write to memory.
+                // `str`/`stur` in every addressing form and size (byte,
+                // half-word, 32- and 64-bit) and the store pair are decoded
+                // far enough to name the registers they write to memory.
                 if let Some((first, pair)) = store_sources(word) {
                     if !matches!(effect(word), Some(Effect::StoreStack { .. })) {
                         let state = states[index].unwrap_or(State::empty());
@@ -697,29 +697,41 @@ fn effect(word: u32) -> Option<Effect> {
     None
 }
 
-/// The registers a 64-bit store writes to memory: the source, and the second
-/// source of a store pair. Every addressing form of `str`/`stur` is decoded
-/// (unsigned offset, unscaled, pre- and post-index, register offset) and the
-/// store pair in its three forms, because the check that uses this needs the
-/// register a store *reads* — not the address it writes to, which is the part
-/// this scan cannot follow.
+/// The registers a store writes to memory: the source, and the second source
+/// of a store pair. Every addressing form of the store is decoded (unsigned
+/// offset, unscaled, pre- and post-index, register offset) and the store pair
+/// in its forms, because the check that uses this needs the register a store
+/// *reads* — not the address it writes to, which is the part this scan cannot
+/// follow. The size in bits 31:30 is dropped by the masks: a byte, half-word
+/// or 32-bit store of the same register writes fewer bytes, but it still
+/// writes that register's value to memory, which is what this check reads.
 fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     let rt = (word & 0x1F) as usize;
-    // `str Xt, [Xn, #imm]` (unsigned offset).
-    if word & 0xFFC0_0000 == 0xF900_0000 {
+    // `str/strb/strh Wt, [Xn, #imm]` (unsigned offset); the 64-bit form is the
+    // same class with bits 31:30 set.
+    if word & 0x3FC0_0000 == 0x3900_0000 {
         return Some((rt, None));
     }
-    // Unscaled, post-index, pre-index and register-offset forms.
+    // Unscaled, post-index, pre-index and register-offset forms, and the
+    // unprivileged `sttr` (the same form with bit 11 set).
     if matches!(
-        word & 0xFFE0_0C00,
-        0xF800_0000 | 0xF800_0400 | 0xF800_0C00 | 0xF820_0800
+        word & 0x3FE0_0C00,
+        0x3800_0000 | 0x3800_0400 | 0x3800_0C00 | 0x3800_0800 | 0x3820_0800
     ) {
         return Some((rt, None));
     }
-    // `stp Xt, Xt2, [Xn, …]` — no-allocate, signed offset, pre- and post-index.
-    // The addressing mode lives in bits 24:23, so the mask keeps bits 31:25 and
-    // the L bit (22), which separates a store pair from a load pair.
-    if word & 0xFE40_0000 == 0xA800_0000 {
+    // The exclusive and ordered stores — `stxr`/`stlxr` and `stlr`/`stllr` —
+    // name their source in bits 4:0, as the single store does. The mask keeps
+    // the load/store bit (22), so their load twins (`ldxr`/`ldaxr`,
+    // `ldar`/`ldlar`) are not read as stores: those bits 4:0 are a destination.
+    if matches!(word & 0x3FE0_7C00, 0x0800_7C00 | 0x0880_7C00) {
+        return Some((rt, None));
+    }
+    // `stp Wt, Wt2, [Xn, …]` in the 64-bit and the 32-bit size — no-allocate,
+    // signed offset, pre- and post-index. The addressing mode lives in bits
+    // 24:23, so the mask keeps bits 29:25 and the L bit (22), which separates a
+    // store pair from a load pair, and drops the size (31:30).
+    if word & 0x3E40_0000 == 0x2800_0000 {
         return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
     }
     None
@@ -1195,6 +1207,30 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xA900_03E5],
             // str x21, [x0] — the register itself, not only a copy of it.
             vec![BTI_C, 0xF900_0015],
+            // The narrowed stores write the same register's value, so they are
+            // refused too: strb w5, [x0]; strh w5, [x0]; sturb w5, [x0];
+            // sturh w5, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0x3900_0005],
+            vec![BTI_C, 0xAA15_03E5, 0x7900_0005],
+            vec![BTI_C, 0xAA15_03E5, 0x3800_0005],
+            vec![BTI_C, 0xAA15_03E5, 0x7800_0005],
+            // A 32-bit store, a narrowed register-offset store and a 32-bit
+            // pair: str w5, [x0]; strb w5, [x0, x1]; stp w5, w0, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0xB900_0005],
+            vec![BTI_C, 0xAA15_03E5, 0x3821_6805],
+            vec![BTI_C, 0xAA15_03E5, 0x2900_0005],
+            // A narrowed store through `sp` is not the slot the pass follows:
+            // `effect` does not model it, so it is refused like any other.
+            vec![BTI_C, 0xAA15_03E5, 0x3900_03E5],
+            // The exclusive and ordered stores read the same register:
+            // stxr w16, x5, [x0]; stlxr w16, x5, [x0]; stlr x5, [x0];
+            // stllr x5, [x0]; sttr x5, [x0]; sttrb w5, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0xC810_7C05],
+            vec![BTI_C, 0xAA15_03E5, 0xC810_FC05],
+            vec![BTI_C, 0xAA15_03E5, 0xC89F_FC05],
+            vec![BTI_C, 0xAA15_03E5, 0xC89F_7C05],
+            vec![BTI_C, 0xAA15_03E5, 0xF800_0805],
+            vec![BTI_C, 0xAA15_03E5, 0x3800_0805],
         ] {
             let doc = avce(
                 "aarch64",
@@ -1215,8 +1251,12 @@ mod tests {
     /// one address, not a ban on stores.
     #[test]
     fn a_store_of_an_ordinary_value_is_admitted() {
-        // str x0, [x5]; mov x9, x0; str x9, [x5]
-        let words = vec![BTI_C, 0xF900_00A0, 0xAA00_03E9, 0xF900_00A9, 0xD65F03C0];
+        // str x0, [x5]; mov x9, x0; str x9, [x5]; strb w0, [x5];
+        // strh w9, [x5]; str w0, [x5]
+        let words = vec![
+            BTI_C, 0xF900_00A0, 0xAA00_03E9, 0xF900_00A9, 0x3900_00A0, 0x7900_00A9, 0xB900_00A0,
+            0xD65F03C0,
+        ];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -1228,6 +1268,35 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("a store of a value with no provenance is not this rule's concern");
+    }
+
+    /// The load twins of the exclusive and ordered stores name their bits 4:0
+    /// as a destination, so they are not read as stores: a register whose old
+    /// value was a copy of x21 is overwritten by the load, not stored.
+    #[test]
+    fn an_exclusive_load_is_not_read_as_a_store() {
+        for load in [
+            // mov x5, x21; ldxr x5, [x0]
+            0xC85F_7C05u32,
+            // mov x5, x21; ldaxr x5, [x0]
+            0xC85F_FC05,
+            // mov x5, x21; ldar x5, [x0]
+            0xC8DF_FC05,
+            // mov x5, x21; ldlar x5, [x0]
+            0xC8DF_7C05,
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, 0xAA15_03E5, load, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect("a load overwrites the register, so it is not a store of it");
+        }
     }
 
     /// A word the pass does not decode still ends a `mov` chain: a load's

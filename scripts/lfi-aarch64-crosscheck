@@ -217,11 +217,24 @@ disassemble() {
             # A store of x21/x18, or of a copy of one, is refused by the scan
             # anywhere but the `sp`-relative slot it follows: that store puts the
             # address in memory a later load can branch through. `stp` names two
-            # sources; both are read here.
-            if ((m == "str" || m == "stur" || m == "stp") && !slot_base) {
-                for (j = k + 1; j <= k + 2; j++) {
-                    if ($j ~ /^x[0-9]+,?$/) {
+            # sources; both are read here. The narrowed stores (`strb`/`strh`,
+            # their unscaled forms, and the 32-bit `str`/`stp`) write the same
+            # value of that register, so the scan decodes them too and this
+            # side; only the 64-bit `str`/`stur` through `sp` is a slot there,
+            # which is why a narrowed store to `sp` is still read here.
+            store_word = (m == "str" || m == "stur" || m == "stp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr")
+            slot_store = slot_base && (m == "str" || m == "stur")
+            if (store_word && !slot_store) {
+                # `stxr`/`stlxr` name a status register first and the stored
+                # value second; every other store names its sources first.
+                first = (m == "stxr" || m == "stlxr") ? k + 2 : k + 1
+                for (j = first; j <= k + 2; j++) {
+                    if ($j ~ /^[xw][0-9]+,?$/) {
                         src = $j; sub(/,/, "", src)
+                        # A narrowed store names the 32-bit view of the same
+                        # register (`w5` for `x5`), so the number is what is
+                        # compared, the way the scan compares it.
+                        if (src ~ /^w[0-9]+$/) src = "x" substr(src, 2)
                         if (src == "x21" || src == "x18" || (src in copy)) bad = 1
                     }
                 }
