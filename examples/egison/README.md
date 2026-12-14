@@ -72,9 +72,10 @@ scripts/egison-bench --check                                  # correctness only
 scripts/egison-bench --write docs/data/egison/<date>-bench.tsv
 ```
 
-The measured Austral side is `docs/data/egison/2026-12-12-bench.tsv`
+The measured Austral side is `docs/data/egison/2026-12-14-bench.tsv`
 (aarch64, 12 CPUs); `2026-12-11-bench.tsv` is kept as the first snapshot (32
-rows, before the set stream and its representative-list fix). The bench
+rows, before the set stream and its representative-list fix), and later dated
+files each record one optimisation round. The bench
 consumers live in `examples/egison/bench/`, and the Fock rows time the
 already-ported consumers on a fixed six- or eight-operator string.
 
@@ -210,46 +211,88 @@ set fold, the inlined fold row and the batched `fock_wick`: `comb2_3200`
 0.320 -> 0.178 ms, and the compare's overall geometric mean 0.95x -> 0.51x,
 with all 25 checksums still agreeing.
 
+The 2026-12-14 reports are the recording of the `div` opcode (0x0B):
+`set_pairs_100` 0.178 -> 0.122 ms over 21 samples and `set_pairs_200`
+0.546 -> 0.501 ms, every checksum unchanged, and the compare's overall
+geometric mean 0.51x -> 0.40x over 24 rows.
+
 ### E5 release status
 
 `PLAN_egison.md` proposes an overall weighted ratio ≤ 1.25 with no primary case
-above 2.0. Measured 2026-12-13 in two ways:
+above 2.0. Measured 2026-12-14 in two ways:
 
-- `docs/data/egison/2026-12-13-compare.tsv` (all 25 checksums agree; each row's
-  geometric mean over 5 comparator samples): **0.51x** overall over 24 rows,
-  fair_search 0.13x, non_free 0.88x, fock 1.35x, list_scan 0.73x.
-- `docs/data/egison/2026-12-13-reference.tsv` (the plan's statistic: 20 paired,
+- `docs/data/egison/2026-12-14-compare.tsv` (all 25 checksums agree; each row's
+  geometric mean over 5 comparator samples): **0.40x** overall over 24 rows,
+  fair_search 0.10x, fock 0.61x, list_scan 0.72x, non_free 0.73x.
+- `docs/data/egison/2026-12-14-reference.tsv` (the plan's statistic: 20 paired,
   order-alternating samples, median per case, geometric mean within each
-  family, families weighted equally, paired bootstrap): overall **0.58x,
-  95% [0.52, 0.62]**, inside the 1.25 target; fair_search 0.21x [0.16, 0.24],
-  fock 0.71x [0.57, 0.84], list_scan 0.84x [0.74, 0.94], non_free 0.90x
-  [0.88, 0.92].
+  family, families weighted equally, paired bootstrap): overall **0.43x,
+  95% [0.42, 0.47]**, inside the 1.25 target; fair_search 0.13x [0.11, 0.15],
+  fock 0.45x [0.42, 0.58], list_scan 0.81x [0.77, 0.84], non_free 0.77x
+  [0.75, 0.78].
 
-The overall target is met. 22 of the 25 measured cases are under 2.0x, and the
-three that are not are named by the reference job itself (see "Per-case
-bound" below): `set_stream_prefix_50` 4.49x, `fock_normal_order` 4.42x and
-`set_pairs_100` 2.37x.
+The overall target is met. 21 of the 25 measured cases are under 2.0x, and the
+four that are not are named by the reference job itself (see "Per-case
+bound" below): `fock_normal_order` 3.02x, `first_hit_end` 2.06x, `no_hit`
+2.05x and `set_stream_prefix_50` 2.05x.
 
-The three cases this round targeted are under the bound: `comb2_1600` and
-`comb2_3200` 1.23x, `set_pairs_200` 1.59x, `fock_wick` 0.42x. The remaining
-over-bound cases are not scan arithmetic: `set_stream_prefix_50` and
-`fock_normal_order` are small fixed workloads where the 11 µs `call` round trip
-is still most of the measurement.
+Every case this round targeted is now under the bound: `set_pairs_100` 1.82x
+[1.64, 2.00], `set_pairs_200` 1.46x, `comb2_1600` and `comb2_3200` 1.11x,
+`fock_wick` 0.26x.
 
-`set_pairs_100` is the one targeted case still over, at 2.37x. Its fold now
-inlines the row (no `reduceValues` call) and walks the `reps x reps` order
-directly, which took it 2.55x -> 2.37x and its sibling `set_pairs_200` against
-Sweet from 1.76x to 1.59x; moving the cells behind one pointer read instead of
-a `get` call per row was measured and changed nothing (2.37x either way). What
-is left is the checksum row itself: `total / 1000000007` twice per row is a
-call to `Austral.Pervasive::trappingDivide` — the bridge's
-`au_trapping_divide`, a `checked_div` — because the CPS instruction set has no
-division opcode, while GHC strength-reduces a constant divisor into a multiply
-and a shift. Closing this case needs that opcode (with its trapping contract)
-and its model, registry and census entries, not another rule-side change. Its
-representative construction is also O(n²) (27 µs of the 100-cell case) and
+`set_pairs_100` closed at 1.82x, and the cause was the one the previous round
+named: `total / 1000000007` twice per row was a call to
+`Austral.Pervasive::trappingDivide` because the CPS instruction set had no
+division. It has one now. `Compiler_cps.trapping_arith_op` maps that callee to
+a `Div` node (opcode 0x0B); the JIT emits `sdiv`, but `sdiv` faults on a zero
+divisor and on `i64::MIN / -1` with a hardware exception instead of the
+`abort` the method promises, so `emit_trapping_div` branches to the method's
+own abort first (`safestos/cranelift/src/cps.rs`). The opcode carries its
+`ISA_REGISTRY` entry, its `-- op 0x0B div` line and `encdec_div` proof in
+`mm0/isa.mm0` (now 24 opcodes, 27 theorems), and its census entry:
+`div` is declared and modelled but no module in `scripts/cps-corpus` divides,
+so it is the one row in `scripts/isa-census`'s `UNREACHABLE_OPCODES`, with
+that reason written there. The rule side did not change this round. The
+representative construction is still O(n²) (27 µs of the 100-cell case) and
 cannot become a hash index: `Index` and `Int64` do not convert, so a hash
 position has no way back into `get`/`put`.
+
+### What the two small over-bound cases are made of
+
+`scripts/egison-call-split` separates the JIT `call` round trip from the
+rule's own work, because a one-call row's recorded time includes both and a
+batched row's does not. It times a single entry and its batched twin (the same
+operation repeated 512 times inside one call), so `overhead` and `work` can be
+solved for instead of assumed, and it prints two independent witnesses of the
+overhead (`fo_empty`, `bs_setup_200` — they build the input and call the rule
+with nothing to match).
+
+Measured 2026-12-14 (100 warm calls per entry, median):
+
+| entry | µs | what it is |
+| --- | --- | --- |
+| `fo_empty` | 7.8 | call + a rule pass with 0 codes |
+| `fo_bench_first` | 7.9 | one first-violation scan of 8 cells |
+| `fo_bench_first_batch` | 0.07 | the same scan, 512x in one call |
+| `fo_bench_order` | 33.3 | the full normal ordering of 8 codes |
+| `bs_stream_first` | 7.5 | `streamPrefix(1)` |
+| `bs_stream_prefix_50` | 8.8 | `streamPrefix(50)`, 50 rows |
+
+So the round trip is **7.5-7.9 µs**, and the two cases split very differently:
+
+- `set_stream_prefix_50` (8.8 µs) = 7.5 µs round trip + **1.2 µs of own work**.
+  Its 2.05x is the fixed cost, not the matcher: the comparator answers the
+  same 50-row prefix in 5 µs with no process boundary in the measurement.
+- `fock_normal_order` (33.3 µs) = 7.9 µs round trip + **25.4 µs of own work**.
+  Its 3.02x is a real gap in the 16-term normal ordering (Sweet's whole case
+  is 20 µs), not transport. Batching it would remove the transport from the
+  number but not the 25 µs.
+
+A cold first call in a fresh server costs much more (52-120 µs here, and the
+first entry asked for pays the most), which is page-in and symbol binding, not
+the rule; the reference job's per-pair samples include some of it. Neither
+decomposition changes a threshold: the recommit is `--enforce-bound`'s, and it
+needs `fock_normal_order`'s own 25 µs to come down.
 
 ### Per-case bound
 
