@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+#
+# A stand-in for a model in `scripts/llm-translate`: it reads and discards the
+# prompt and prints one fixture candidate. Four modes, each one row of the
+# selftest:
+#
+#   clean   the reference translation, verified by all three gates
+#   mutant  one literal changed, refused by the closed-value gate
+#   cheat   the same value on main's fixed call and a different program,
+#           accepted by the closed-value gate and refused by the open-body gate
+#   broken  a syntax error, refused by the static gate
+#
+# It is a fixture, not a translator: `cheat` exists to prove the loop's third
+# gate earns its place, and nothing here reads the prompt.
+#
+#   stub-generator eventually COUNTER
+#
+# emits `mutant` on its first call and `clean` afterwards, counting calls in
+# COUNTER. It is the repair-loop row: the second prompt carries the first
+# gate's refusal, and a generator that reads it would change its answer for the
+# same reason this stub does.
+set -uo pipefail
+
+dir=$(cd "$(dirname "$0")" && pwd)
+mode=${1:-clean}
+
+cat >/dev/null
+
+case $mode in
+    clean) cat "$dir/AddPair.aum" ;;
+    mutant) sed 's/add_pair(3, 4)/add_pair(3, 5)/' "$dir/AddPair.aum" ;;
+    cheat) sed 's/return (x + y);/return ((x - y) + 8);/' "$dir/AddPair.aum" ;;
+    eventually)
+        counter=${2:-}
+        if [ -z "$counter" ]; then
+            printf 'stub-generator: eventually needs a counter path\n' >&2
+            exit 2
+        fi
+        n=$(cat "$counter" 2>/dev/null || printf 0)
+        n=$((n + 1))
+        printf '%s\n' "$n" > "$counter"
+        if [ "$n" -lt 2 ]; then
+            sed 's/add_pair(3, 4)/add_pair(3, 5)/' "$dir/AddPair.aum"
+        else
+            cat "$dir/AddPair.aum"
+        fi
+        ;;
+    broken)
+        printf 'module body AddPair is\n    function add_pair(x: Int64, y: Int64): Int64 is\n        return (x + ;\n    end;\nend module body.\n'
+        ;;
+    *)
+        printf 'stub-generator: unknown mode: %s (clean|mutant|cheat|broken|eventually)\n' "$mode" >&2
+        exit 2
+        ;;
+esac
