@@ -93,6 +93,12 @@ def main() -> int:
     finally:
         if why3_tmp is not None:
             why3_tmp.cleanup()
+    if failed == 2:
+        # The pins were re-derived; only the proof half could not run. Exit 2 is
+        # the toolchain-absent code, so the gate explains it as a gap.
+        print("[gap] alt-ergo is not on PATH: the pins were re-derived "
+              "byte-identically, but each spec's proof was not re-run")
+        return 2
     if failed:
         return 1
     print(f"[ok] {len(PINS)} extraction pin(s) re-derived and byte-identical")
@@ -100,6 +106,11 @@ def main() -> int:
 
 
 def _main_inner(why3, env) -> int:
+    # Why3 present but its prover absent is an absent capability, not a drifted
+    # pin: keep checking the pins (extraction needs no prover) and report 2 so
+    # the gate can call it a gap. Measured 2026-12-14: `-P alt-ergo` fails for
+    # every spec on a host where this channel's alt-ergo cannot be built.
+    prover = shutil.which("alt-ergo")
     failed = 0
     with tempfile.TemporaryDirectory() as tmp:
         for spec, pinned in PINS:
@@ -109,11 +120,12 @@ def _main_inner(why3, env) -> int:
                 print(f"[FAIL] {spec} ⇄ {pinned}: one side is missing")
                 failed += 1
                 continue
-            proof = run([why3, "prove", "-P", "alt-ergo", str(mlw)], env)
-            if proof.returncode != 0 or "Invalid" in proof.stdout or "Unknown" in proof.stdout:
-                print(f"[FAIL] {spec}: why3 prove did not conclude")
-                failed += 1
-                continue
+            if prover is not None:
+                proof = run([why3, "prove", "-P", "alt-ergo", str(mlw)], env)
+                if proof.returncode != 0 or "Invalid" in proof.stdout or "Unknown" in proof.stdout:
+                    print(f"[FAIL] {spec}: why3 prove did not conclude")
+                    failed += 1
+                    continue
             extract = run([why3, "extract", "-D", str(DRIVER), str(mlw), "-o", str(out)], env)
             if extract.returncode != 0 or not out.is_file():
                 print(f"[FAIL] {spec}: extraction failed\n{extract.stderr.strip()[:400]}")
@@ -126,8 +138,14 @@ def _main_inner(why3, env) -> int:
                 print("\n".join(diff.stdout.splitlines()[:20]))
                 failed += 1
                 continue
-            print(f"[ok] {pinned}: byte-identical to why3 extract of {spec}, and its goals are Valid")
-    return failed
+            if prover is None:
+                print(f"[ok] {pinned}: byte-identical to why3 extract of {spec} "
+                      "(its goals were not re-proved: no alt-ergo)")
+            else:
+                print(f"[ok] {pinned}: byte-identical to why3 extract of {spec}, and its goals are Valid")
+    if failed:
+        return 1
+    return 2 if prover is None else 0
 
 
 if __name__ == "__main__":

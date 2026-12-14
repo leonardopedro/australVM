@@ -33,6 +33,11 @@ fail() {
     exit 1
 }
 
+gap() {
+    echo "bti-exec-selfcheck: [gap] $*" >&2
+    exit 2
+}
+
 if [ "$(uname -m)" != "aarch64" ]; then
     echo "bti-exec-selfcheck: [gap] the BTI executor is AArch64-only; this host is $(uname -m)"
     exit 0
@@ -79,6 +84,17 @@ run() { # expected-status, env-assignments..., -- args...
     status=$?
     set -e
     if [ "$status" != "$want" ]; then
+        # A kernel that cannot honour `PROT_BTI` refuses the mapping outright
+        # (measured on an aarch64 host that has the CPU feature but not the
+        # kernel support: `mprotect of the stub page failed: Invalid argument`).
+        # That is an absent capability, not a violated invariant — the header of
+        # this file says such a host is reported, so it is a gap (exit 2, the
+        # gate's explained-gap code) and never a silent pass.
+        case "$out" in
+            *"mprotect of the stub page failed"*)
+                gap "this host cannot map PROT_BTI (the executor said: $out), so the BTI path cannot be exercised here"
+                ;;
+        esac
         fail "expected exit $want, got $status: $out"
     fi
     printf '%s' "$out"

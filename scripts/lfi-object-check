@@ -59,6 +59,10 @@ case "$mode" in
         # would pass every cell below, so its refusals are the evidence that
         # the cell verdicts mean anything.
         "$verify" --selftest || status=1
+        # The verifier's own refusals are the evidence that the cell verdicts
+        # mean anything, so a failed selftest is a failure no cell cause can
+        # excuse; only a selftest that held can turn the cells into a gap.
+        selftest_status=$status
         cells=()
         if [ "${#args[@]}" -gt 0 ]; then
             cells=("${args[@]}")
@@ -71,8 +75,27 @@ case "$mode" in
         fi
         if [ "${#cells[@]}" -eq 0 ]; then
             echo "lfi-object-check: no .avm cell in the tree; the verifier's selftest is the whole check" >&2
+        elif out=$("$verify" "${cells[@]}" 2>&1); then
+            printf '%s\n' "$out"
         else
-            "$verify" "${cells[@]}" || status=1
+            status=1
+            printf '%s\n' "$out"
+            # A cell without the `bti c` landing pad is only produced by a
+            # toolchain that can emit it (`-Z branch-protection=bti`, nightly).
+            # When *every* refusal here is that one code, the cells on disk were
+            # built without it — an absent capability of the toolchain that made
+            # them, not a cell the verifier should have admitted. Measured on an
+            # aarch64 host whose rustc is stable: seven cells refused LFI-4003,
+            # all for the landing pad. The verifier's own selftest above still
+            # ran and its refusals still count, so this is the gap the header
+            # promises, never a pass.
+            if [ "$selftest_status" -eq 0 ] \
+                    && printf '%s\n' "$out" | grep -q 'LFI-[0-9]\{4\}:' \
+                    && ! printf '%s\n' "$out" | grep 'LFI-[0-9]\{4\}:' \
+                        | grep -qv 'not the `bti c` landing pad'; then
+                echo "[gap] lfi-object-check: every refused cell lacks the \`bti c\` landing pad, which needs a toolchain with -Z branch-protection=bti (rebuild the cells with AVM_LFI_BTI=1); the verifier's selftest still ran" >&2
+                exit 2
+            fi
         fi
         ;;
 esac

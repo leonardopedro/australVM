@@ -799,6 +799,29 @@ case_mm0-toolchain-gap() {
     else
         stripped="$shim"
     fi
+    # The strip is a claim about PATH, so measure it instead of trusting it: the
+    # two binaries have to be gone, and every sibling the gate needs that was
+    # reachable before has to still be reachable. A runner that installs mm0
+    # beside other tools (python3, rustc, why3) loses them if the shim drops a
+    # directory rather than its entries — and the gate then reports failures
+    # that look like artifact drift (measured 2026-12-14: a sweep's
+    # mm0-toolchain-gap gate run reported 3 failures whose attribution the log
+    # could not carry). Naming the lost tool here turns that into one message.
+    local tool
+    for tool in mm0-rs mm0-c; do
+        if PATH="$stripped" command -v "$tool" >/dev/null 2>&1; then
+            fail "$CASE: the strip still finds $tool"
+            return 1
+        fi
+    done
+    for tool in python3 rustc why3
+    do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        if ! PATH="$stripped" command -v "$tool" >/dev/null 2>&1; then
+            fail "$CASE: stripping mm0-rs/mm0-c also lost $tool (the shim must keep every sibling entry)"
+            return 1
+        fi
+    done
     local rc=0
     gate_run "$cw/g" PATH="$stripped" || rc=$?
     [ "$rc" -eq 0 ] || { fail "$CASE: the gate exits $rc where a missing tool is a gap"; return 1; }

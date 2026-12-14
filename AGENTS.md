@@ -1079,8 +1079,8 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   so `build-and-test.yml` runs it as its own `census` job (checkout + python3,
   seconds) rather than a step in the long gate job: adding a `check` to
   `scripts/verify-invariants` now fails a pull request until the plan quotes the
-  new numbers. Last measured 2026-12-12 at `d4372cfed`: `428 statements, 265
-  distinct, 39 probe rows (32 matched), 172 covered, 93 neither, copy 0`.
+  new numbers. Last measured 2026-12-14: `430 statements, 266 distinct, 41 probe
+  rows (33 matched), 173 covered, 93 neither, copy 0`.
 - `scripts/lib/arch.sh` — the one recorded-arch reader for the W5 object
   digest (`avm_recorded_arch`, `avm_host_arch`, `avm_arch_gap`), sourced by
   `verify-invariants`, `obj-drift-control` and `w5-arch-gap-control` so all
