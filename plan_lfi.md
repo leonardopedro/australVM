@@ -1558,10 +1558,67 @@ The run also found four things the host-only suite cannot see, all fixed in
   isolated UID now.
 - `TermuxInstaller` called `Os.mkdir(path)`, which has no such overload.
 
-Still a device gap: the isolated process was killed ("isolated not needed")
-about 8 s after the arena was entered, so `sandbox exec` did not run and the
-watchdog's SIGKILL is still measured on the host only. That and the sealed-arena
-half of `../termux-app` are what the acceptance run keeps stating as gaps.
+The run after that one got further, and found three more device-only defects,
+all fixed in `../termux-app` (uncommitted there) and re-measured on the device:
+
+- **One exec ended the worker.** The worker sends `worker.exit` after *each*
+  command, and the daemon read that frame as the worker's death: it dropped the
+  worker channel, marked the session stopped and emitted `sandbox.stopped`, so
+  the host unbound the isolated service and Android killed it (`isolated not
+  needed`). That is the whole of the "killed about 8 s after the arena" symptom
+  seen on 2026-12-14 — it followed the *first exec*, not a timer. `worker.exit`
+  now only carries the command's exit status; the session ends when the worker
+  connection closes or `sandbox stop` runs, and the connection close emits
+  `sandbox.stopped`.
+- **A re-bound service was handed a closed descriptor.** When the isolated
+  process died, Android recreated the still-held binding and called
+  `onServiceConnected` again, this time with the `ParcelFileDescriptor` the
+  first call had already closed (`RuntimeException: Bad file descriptor` at
+  `Parcel.writeFileDescriptor`), and that failure path then reported the
+  *session* as stopped. One handoff per session now, and a re-bind releases the
+  binding instead.
+- **No budget reached the worker.** `exec` documented `budget_ms`, the worker
+  honoured it, and neither the daemon nor the CLI sent it, so every command ran
+  under the 30 s default. The request's `budget_ms` is forwarded now, and the
+  CLI takes `sandbox exec … --budget-ms N -- argv`.
+
+Measured on the device (Android 13 in Waydroid, `arm64-v8a`, one app instance
+per run, session taken from the `create` reply):
+
+```
+create: {"name":"demo3","session":"sess-14540519b863beaffcdcf29294b9d522","state":"spawning"}
+ready after 1s; selinux="android_app//&lxc-waydroid (complain)"
+exec echo hello -> {"stream":"stdout","data":"hello\n"} {"stream":"exit","code":0}
+exec pwd        -> {"stream":"stdout","data":"/\n"}   {"stream":"exit","code":0}
+list            -> state "ready"   (the worker survived both commands)
+stop            -> {"state":"stopped"}
+```
+
+and the watchdog, with a 2000 ms budget against a peer that accepts the
+connection and never answers (`budget 2000 ms`, `fetch`):
+
+```
+OpenShellWorker: worker received cmd=exec
+OpenShellDaemonService: Worker for session … was re-bound after it exited; releasing the binding
+OpenShellDaemon: connection ended: attached=Some("sess-835ee1…")
+exec fetch -> {"stream":"exit","data":"worker disconnected","code":1}
+list       -> state "stopped"
+```
+
+So the SIGKILL is no longer host-only: the worker process died at its budget.
+Two things about that run are worth stating as they are. The `LFI-7001` line the
+watchdog writes did not reach the `exec` client: the daemon serves `net.request`
+(and every other worker frame) on the worker's own connection thread, so that
+thread was inside the 10 s proxy read when the frame arrived, and the socket was
+reset with the frame unread. And `selinux` reads `android_app//lxc-waydroid
+(complain)` rather than `u:r:isolated_app:s0`: Waydroid runs SELinux in
+complain mode, so the domain boundary here is the ephemeral UID and the kernel's
+isolated-process limits, not the `isolated_app` policy AOSP would apply. The
+arena, the seal count and the SIGKILL are unaffected by that.
+
+Still open from this stage: the `LFI-7001` relay above (a per-connection thread
+that can block on a proxy read), and the sealed-arena half of
+`../termux-app`'s own test set, which stays host-only.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
