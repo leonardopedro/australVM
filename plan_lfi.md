@@ -1616,6 +1616,24 @@ complain mode, so the domain boundary here is the ephemeral UID and the kernel's
 isolated-process limits, not the `isolated_app` policy AOSP would apply. The
 arena, the seal count and the SIGKILL are unaffected by that.
 
+Two live sandboxes in one app instance were not possible on the build that
+produced the `Bad file descriptor` note above. The current build came further,
+but that half is not settled either:
+
+```
+create two-a -> state "spawning"   create two-b -> state "spawning"
+both ready after 1s
+list         -> two-a "ready", two-b "ready", different sessions
+```
+
+No second handoff failed, so the earlier "one sandbox per app instance" reading
+was a property of that build, not of the design. The exec half of the probe was
+mis-scripted — its name→session parse sent both commands to one session — and
+the run after it lost the device to another session's install (versionCode
+13200) at 11:42, so *two live workers each answering its own command* is not
+measured yet. The probe is `/data/local/tmp/l7-two.sh` on the device; it takes
+each session from `list` and re-runs as it stands.
+
 Two defects were left by that run and are now fixed, both in `../termux-app`
 (uncommitted there). They were found by instrumenting the path instead of
 reading it.
