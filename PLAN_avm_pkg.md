@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, fourteen-row
+  shipped the loop and three gates for one fragment (`§12.1b`, fifteen-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,12 +3376,13 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a fourteen-row
+`examples/rust-translate/` implement §12.3's loop and pass a fifteen-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
-`rustc -Zunpretty=mir` and refused when it leaves the fragment (G12.7); writing
-the lowering itself is M2 and is unbuilt.
+`rustc -Zunpretty=mir`: its arithmetic and its `if` shape are named, and any
+other construct — a `loop`, a `match`, a call — is refused (G12.7); writing the
+lowering itself is M2 and is unbuilt.
 The generic sketch this adapts treats the model as an untrusted code generator
 and a normal-form comparison as the oracle. Those two roles are kept. Its
 mechanisms are not, because this tree already has better ones for the same
@@ -3456,7 +3457,7 @@ three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — fourteen rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — fifteen rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3473,7 +3474,8 @@ three gates, in order:
 | 11 | G12.5: the overflow pair stops both processes (SIGABRT on the Rust side, a non-zero stop with the message on the Austral side) |
 | 12 | G12.5 control: the same pair with a factor that fits returns, and the gate reports it as a failure |
 | 13 | G12.7: the Rust reference's MIR reads as one `add`, with no branch and no call |
-| 14 | G12.7 control: an `if` body's MIR is refused with `compare, branch` named |
+| 14 | G12.7: an `if` body's MIR reads as one `cmp_gt` and one `if` |
+| 15 | G12.7 control: a `while` body's MIR is refused with `loop` named (a back edge) |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3512,13 +3514,19 @@ FILE [--function NAME]` runs the flake's `rustc` with `RUSTC_BOOTSTRAP=1
 -Zunpretty=mir`, takes the function's block out of the dump, and classifies every
 line against the compared fragment. `x + y` arrives as `AddWithOverflow` plus
 its `assert`, and that pair reads as one `add`; `sub` and `mul` are the same
-shape, which is what `examples/rust-translate/BranchSum.rs` cannot produce — its
-`if` is `Gt` and `switchInt`, reported as `compare, branch` with both lines
-shown. The classifier is a whitelist, so a construct it does not know is refused
-rather than admitted. This is the first measured piece of M2 and only that: the
-ops are *named* in the CPS vocabulary, they are not lowered to CoreIR or CPS, and
-no net is compared. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so
-the row says which compiler it used; no `rustc` makes rows 11-14 gaps.
+shape, which is what `examples/rust-translate/BranchSum.rs` produces: its `if`
+is `Gt` and `switchInt` over a `bool` temporary, read as one `cmp_gt` and one
+`if` — the `if` half of M2's subset. The classifier is a whitelist, so a
+construct it does not know is refused with its line rather than admitted, and
+that refinement was forced by a measurement: `examples/rust-translate/LoopSum.rs`
+(a `while`) has the same comparison and the same `switchInt`, so shape alone
+would read a loop as an `if`. Only a back edge separates them, and the reader
+refuses one as `loop`, naming the `goto` that closes the cycle; a `switchInt` on
+a value that is not a `bool` is refused as `match`. This is a measured piece of
+M2 and only that: the ops are *named* in the CPS vocabulary, they are not
+lowered to CoreIR or CPS, and no net is compared. A stable `rustc` prints MIR
+only with `RUSTC_BOOTSTRAP=1`, so the row says which compiler it used; no `rustc`
+makes rows 11-15 gaps.
 
 The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
 that already built `austral` and the pinned `dnx-verify`) runs
@@ -3575,15 +3583,16 @@ step:
    at most three times; a run that ends on a refusal is recorded as a refusal.
 
 Shipped today (§12.1b): steps 1–3 and the repair loop, plus a fourth gate that
-compares the two *bodies* rather than the two `main` values. Step 5 — the
-behavioural gate that is the only cover for loops — is unbuilt.
+compares the two *bodies* rather than the two `main` values. Step 3's Rust half
+is the MIR reader (G12.7), so the Rust file is read rather than quoted. Step 5
+— the behavioural gate that is the only cover for loops — is unbuilt.
 
 ### §12.4 Milestones (all unbuilt; sizes are the intended work)
 
 | milestone | content | status |
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
-| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir` and names its arithmetic op, refusing anything else. The lowering to CoreIR/CPS and the differential test are still missing; the reader means the Rust side is measured, not that it is translated |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), and refuses everything else, `loop` and `match` included. The lowering to CoreIR/CPS and the differential test are still missing; the reader means the Rust side is measured, not that it is translated |
 | M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2 |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
@@ -3642,7 +3651,9 @@ belongs here as `scripts/llm-translate` with its fixtures under
 * **G12.7** the Rust side is read, not quoted: the reference function's MIR must
   be inside the compared fragment, and every other construct is refused with the
   line that carries it. *Shipped as `scripts/llm-translate mir`; selftest rows
-  13 and 14 — row 14 is `BranchSum.rs`, whose `if` must read `compare, branch`.
+  13-15 — row 14 is `BranchSum.rs`, whose `if` must read `cmp_gt` and `if`, and
+  row 15 is `LoopSum.rs`, whose `while` must be refused as `loop` because its
+  back edge is the only thing that separates it from that `if`.
   A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so the gate sets it
   and says which compiler it used; this names the ops, it does not lower them.*
 
@@ -3652,8 +3663,9 @@ belongs here as `scripts/llm-translate` with its fixtures under
 coverage is narrow (straight-line `Int64`/`F64`/`Bool`), so a green run says
 two bodies agree in that fragment and the candidate compiles linearly. G12.7
 reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
-is one arithmetic op, not that any net describes it. Loops,
-`u8`/`u32` widths, `if` and enums have no net-level check at all, the
+is one arithmetic op or one `if`, not that any net describes it. Loops,
+`u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
+the reader but not compared by the net layer, the
 behavioural gate of §12.3 step 5 does not exist yet, and every "verified" here
 compared a human-written reference against a fixture. The model's role stays
 what the generic sketch says it is: an untrusted source of candidates whose

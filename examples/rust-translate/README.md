@@ -13,13 +13,14 @@ loop accepts it only when three gates agree.
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
 | `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
-| `BranchSum.rs` | the G12.7 control: an `if` body the MIR reader must refuse |
+| `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
+| `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
 `AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
 and is not done. What exists since 2026-12-14 is a MIR reader (`scripts/llm-translate mir`)
-that names the arithmetic op of a Rust body and refuses any other construct, so
-the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
+that names the ops of a Rust body (arithmetic and the `if` shape) and refuses any
+other construct, so the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
 ground truth the gates compare against.
 
 ## The three gates
@@ -96,19 +97,25 @@ compared fragment:
 ./scripts/llm-translate mir --rust examples/rust-translate/AddPair.rs --function add_pair
 # [pass] …AddPair.rs: add_pair is in the fragment: add (2 i64 parameter(s), i64 return)
 ./scripts/llm-translate mir --rust examples/rust-translate/BranchSum.rs --function branch_sum
-# [FAIL] …BranchSum.rs: branch_sum is outside the compared fragment: compare, branch
-#        compare   _3 = Gt(copy _1, copy _2);
-#        branch    switchInt(move _3) -> [0: bb3, otherwise: bb1];
+# [pass] …BranchSum.rs: branch_sum is in the fragment: sub, cmp_gt, if (2 i64 parameter(s), i64 return)
+./scripts/llm-translate mir --rust examples/rust-translate/LoopSum.rs --function loop_sum
+# [FAIL] …LoopSum.rs: loop_sum is outside the compared fragment: loop
+#        loop      goto -> bb1;
 ```
 
-`i64 + y` lowers to `AddWithOverflow` plus its `assert`, and that pair is
-reported as one `add`; `sub` and `mul` are the same shape. Everything else is a
-finding: the reader is a whitelist, so a construct it does not know is refused
-with its line, never admitted. Exit 0 means in the fragment, 1 means outside
-it, 2 means nothing was measured (no `rustc`, the file does not compile, or the
-function is not in it). This names the MIR ops in the CPS vocabulary; it does
-not lower them to CoreIR or CPS, and it does not compare nets. Selftest rows 13
-and 14 pin both halves.
+`x + y` lowers to `AddWithOverflow` plus its `assert`, and that pair is reported
+as one `add`; `sub` and `mul` are the same shape. A comparison followed by
+`switchInt(move _3)` on a `bool` temporary is M2's `if` shape, and it reads as
+one comparison name and one `if`. A `while` body has the same comparison and the
+same switch, so only a back edge (`goto -> bb1` from a later block) separates a
+loop from an `if`; the reader refuses that as `loop`, and a `switchInt` on a
+value that is not a `bool` as `match`. Everything else is a finding: the reader
+is a whitelist, so a construct it does not know is refused with its line, never
+admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
+measured (no `rustc`, the file does not compile, or the function is not in it).
+This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
+or CPS, and it does not compare nets. Selftest rows 13-15 pin the `add`, the
+`if` and the loop.
 
 ## The trap pair (G12.5)
 
@@ -137,7 +144,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: fourteen rows over the fixtures, no model involved
+# the whole selftest: fifteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

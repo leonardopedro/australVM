@@ -512,14 +512,17 @@ cmd_trap() {
 #
 # The Rust side read, not quoted. `rustc -Zunpretty=mir` prints the MIR of the
 # reference function, and this gate decides whether that body is inside the
-# compared fragment (straight-line `i64` arithmetic under the overflow check).
-# Nothing here is a lowering yet: the MIR ops are *named* (`add`, `sub`, `mul`)
-# in the CPS vocabulary, and every other construct is refused with its own
-# line, so "the Rust file is prompt text" becomes a measured statement about
-# what the file does. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`
-# set; that is how the flake's 1.99.1 is called here. Exit 0: in the fragment.
-# 1: outside it (a finding). 2: nothing was measured (no `rustc`, the file does
-# not compile, or the function is not in it).
+# compared fragment: `i64` arithmetic under the overflow check, plus M2's `if`
+# shape (one comparison and a bool `switchInt` whose jumps all go forward).
+# Nothing here is a lowering yet: the MIR ops are *named* (`add`, `sub`, `mul`,
+# `cmp_lt`…, `if`) in the CPS vocabulary, and every other construct is refused
+# with its own line, so "the Rust file is prompt text" becomes a measured
+# statement about what the file does. A back edge is refused as `loop`, and a
+# `switchInt` on a non-bool value as `match`, because both look like an `if` on
+# shape alone. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
+# outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
+# compile, or the function is not in it).
 
 cmd_mir() {
     local rust='' function='' rustc_bin=${RUSTC:-}
@@ -572,15 +575,38 @@ cmd_mir() {
             if (!(reason in shown)) { shown[reason] = line }
             failed = 1
         }
-        function classify(s,   r) {
+        # Every jump target is a forward block, or the function loops. A back
+        # edge is the only thing that separates the `if` shape from a loop, so
+        # the reader refuses `loop` rather than call a cycle a branch.
+        function targets(s,   rest, t) {
+            rest = s
+            while (match(rest, /bb[0-9]+/)) {
+                t = substr(rest, RSTART + 2, RLENGTH - 2) + 0
+                if (t <= cur) bad("loop", s)
+                rest = substr(rest, RSTART + RLENGTH)
+            }
+        }
+        function classify(s,   r, n) {
             if (s == "" || s == "}" || s == "{") return 1
             if (s ~ /^fn [A-Za-z0-9_]+\(/) return 1
             if (s ~ /^debug /) return 1
-            if (s ~ /^let (mut )?_[0-9]+: /) return 1
+            if (s ~ /^let (mut )?_[0-9]+: /) {
+                r = s
+                if (match(r, /_[0-9]+:/)) {
+                    n = substr(r, RSTART + 1, RLENGTH - 2)
+                    if (r ~ /: bool;$/) booltemp[n] = 1
+                }
+                return 1
+            }
             if (s ~ /^scope [0-9]+ \{$/) return 1
-            if (s ~ /^bb[0-9]+: \{$/) return 1
+            if (s ~ /^bb[0-9]+: \{$/) {
+                r = s
+                if (match(r, /bb[0-9]+/)) cur = substr(r, RSTART + 2, RLENGTH - 2) + 0
+                return 1
+            }
             if (s == "return;") return 1
             if (s ~ /^_[0-9]+ = (move|copy) /) return 1
+            if (s ~ /^_[0-9]+ = const [-]?[0-9]/) return 1
             if (s ~ /^_[0-9]+ = (Add|Sub|Mul)WithOverflow\(/) {
                 if (s ~ /^_[0-9]+ = AddWithOverflow\(/) op["add"] = 1
                 else if (s ~ /^_[0-9]+ = SubWithOverflow\(/) op["sub"] = 1
@@ -588,13 +614,35 @@ cmd_mir() {
                 return 1
             }
             if (s ~ /^assert\(!move \(_[0-9]+\.1: bool\), ".*overflow"/) return 1
-            if (s ~ /^switchInt\(/ || s ~ /^goto -> /) { bad("branch", s); return 1 }
+            # A comparison is named in the CPS vocabulary, so a reader that
+            # admits one can say which one it read.
+            if (s ~ /^_[0-9]+ = (Eq|Ne|Lt|Le|Gt|Ge)\(/) {
+                if (s ~ /= Eq\(/) op["cmp_eq"] = 1
+                else if (s ~ /= Ne\(/) op["cmp_neq"] = 1
+                else if (s ~ /= Lt\(/) op["cmp_lt"] = 1
+                else if (s ~ /= Le\(/) op["cmp_lte"] = 1
+                else if (s ~ /= Gt\(/) op["cmp_gt"] = 1
+                else op["cmp_gte"] = 1
+                return 1
+            }
+            if (s ~ /^switchInt\(/) {
+                # Only a bool switch is the `if` shape; a switch on any other
+                # value is a `match`, which this reader does not name yet.
+                if (s !~ /^switchInt\(move _[0-9]+\)/) { bad("match", s); return 1 }
+                r = s
+                match(r, /move _[0-9]+/)
+                n = substr(r, RSTART + 6, RLENGTH - 6)
+                if (!(n in booltemp)) { bad("match", s); return 1 }
+                op["if"] = 1
+                targets(s)
+                return 1
+            }
+            if (s ~ /^goto -> /) { targets(s); return 1 }
             if (s ~ /Call\(/ || s ~ /^_[0-9]+ = [A-Za-z0-9_]+::/) { bad("call", s); return 1 }
-            if (s ~ /^_[0-9]+ = (Eq|Ne|Lt|Le|Gt|Ge)\(/) { bad("compare", s); return 1 }
             if (s ~ /^_[0-9]+ = /) { bad("operation", s); return 1 }
             bad("construct", s); return 1
         }
-        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = "" }
+        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0 }
         {
             line = $0
             if (!inside) {
@@ -625,8 +673,8 @@ cmd_mir() {
             n = 0
             # Fixed order, not `asort`: mawk has no gawk extensions, and the
             # same body must print the same line under either awk.
-            split("add sub mul", ops)
-            for (i = 1; i <= 3; i++) if (ops[i] in op) names[++n] = ops[i]
+            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if", ops)
+            for (i = 1; i <= 11; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
             printf "\t%s\t%s\n", nparams, (ret == "" ? "?" : ret)
@@ -662,14 +710,14 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Fourteen rows, each a property of the loop rather than of a model: a missing
+# Fifteen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
 # attempt, the two-frontend agreement (a fixture both accept, and an `if`
-# control the compiler accepts while the net translator refuses), and the
-# trap pair (both sides stop the process, and a product that fits is a
-# failure).
+# control the compiler accepts while the net translator refuses), the trap pair
+# (both sides stop the process, and a product that fits is a failure), and the
+# MIR read (an `add`, an `if`, and a loop the reader refuses as `loop`).
 
 SELFTEST_FAIL=0
 
@@ -686,6 +734,7 @@ cmd_selftest() {
     local ovf_rust="$fixtures/OverflowMul.rs"
     local ovf_aum="$fixtures/OverflowMul.aum"
     local branch_rust="$fixtures/BranchSum.rs"
+    local loop_rust="$fixtures/LoopSum.rs"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -697,6 +746,7 @@ cmd_selftest() {
     [ -r "$ovf_rust" ] || die 2 "missing fixture: $ovf_rust"
     [ -r "$ovf_aum" ] || die 2 "missing fixture: $ovf_aum"
     [ -r "$branch_rust" ] || die 2 "missing fixture: $branch_rust"
+    [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -902,15 +952,30 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
-        # 14. G12.7's control: an `if` body must be refused with its own
-        #     constructs named, or the reader accepts anything that compiles.
+        # 14. G12.7: an `if` body's comparison and bool switch are named too,
+        #     which is the `if` half of M2's subset. Without this row the reader
+        #     would still refuse the shape M2 names first.
         out=$("$SELF" mir --rust "$branch_rust" --function branch_sum 2>&1)
         rc=$?
-        if [ "$rc" -eq 1 ] \
-            && printf '%s' "$out" | grep -q '\[FAIL\].*BranchSum.rs: branch_sum is outside the compared fragment: compare, branch'; then
-            st_ok "mir control: an if body is refused, not read as arithmetic"
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BranchSum.rs: branch_sum is in the fragment: .*cmp_gt.*if '; then
+            st_ok "mir: an if body reads as one cmp_gt and one if"
         else
-            st_no "mir control: expected exit 1 naming compare and branch (rc=$rc)"
+            st_no "mir: expected exit 0 naming cmp_gt and if (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 15. G12.7's control: a loop is the same comparison and switch with a
+        #     back edge, so a reader that admitted the `if` shape on shape
+        #     alone would read a loop as straight-line code. The refusal must
+        #     name `loop`.
+        out=$("$SELF" mir --rust "$loop_rust" --function loop_sum 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*LoopSum.rs: loop_sum is outside the compared fragment: loop'; then
+            st_ok "mir control: a back edge is refused as a loop"
+        else
+            st_no "mir control: expected exit 1 naming loop (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi
