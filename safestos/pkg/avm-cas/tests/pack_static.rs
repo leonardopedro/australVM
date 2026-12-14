@@ -236,3 +236,48 @@ fn a_static_bucket_without_a_pack_list_says_so() {
         "a missing published pack list must name itself: {error}"
     );
 }
+
+/// A published bucket names a pack `<id>.pack`, so the read must ask for that
+/// file. The cache daemon names the same pack `<id>` and appends the extension
+/// itself; asking a static bucket that way is a 404 for a pack that is there.
+#[test]
+fn a_static_bucket_serves_a_pack_by_the_file_name_it_publishes() {
+    let mut writer = PackWriter::new();
+    let chunk = writer.add(b"published pack body").0;
+    let pack = writer.finish(None);
+    let pack_id = *blake3::hash(&pack).as_bytes();
+
+    let mut bucket = Bucket::default();
+    bucket.put(&format!("packs/{}.pack", hex(&pack_id)), pack.clone());
+    bucket.put(
+        "packs/index.json",
+        format!("{{\"packs\":[{{\"id\":\"{}\"}}]}}", hex(&pack_id)).into_bytes(),
+    );
+    let bucket = Arc::new(Mutex::new(bucket));
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ca = serve_tls(listener, bucket.clone());
+
+    let repo = PackRepo::open_with_ca(&format!("https-static://{addr}"), Some(&ca)).unwrap();
+    let lookup = block_on(repo.lookup(&[chunk])).unwrap();
+    assert!(lookup.missing.is_empty(), "{lookup:?}");
+    assert_eq!(block_on(repo.get_pack(&pack_id)).unwrap(), pack);
+
+    let requested: Vec<String> = bucket
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(_, path, _)| path.clone())
+        .collect();
+    assert!(
+        requested.contains(&format!("packs/{}.pack", hex(&pack_id))),
+        "{requested:?}"
+    );
+    assert!(
+        !requested.contains(&format!("packs/{}", hex(&pack_id))),
+        "the pack must be read by the name the bucket publishes: {requested:?}"
+    );
+}

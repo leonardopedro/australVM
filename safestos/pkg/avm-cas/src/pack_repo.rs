@@ -538,7 +538,7 @@ impl PackRepo {
             Backend::Fs(store) => store.put("packs", &pack_file_name(&id), bytes)?,
             Backend::Http(store) => {
                 store
-                    .request(reqwest::Method::PUT, &format!("packs/{}", hex(&id)), bytes)
+                    .request(reqwest::Method::PUT, &store.pack_key(&id), bytes)
                     .await?;
             }
             Backend::S3(store) => store.put("packs", &pack_file_name(&id), bytes).await?,
@@ -551,7 +551,7 @@ impl PackRepo {
         let body = match &self.backend {
             Backend::Fs(store) => store.get("packs", &pack_file_name(id))?,
             Backend::Http(store) => store
-                .request(reqwest::Method::GET, &format!("packs/{}", hex(id)), &[])
+                .request(reqwest::Method::GET, &store.pack_key(id), &[])
                 .await?
                 .ok_or_else(|| CasError::NotFound(format!("pack {}", hex(id))))?,
             Backend::S3(store) => store
@@ -1127,6 +1127,19 @@ impl HttpStore {
             token: None,
             h3: futures::lock::Mutex::new(None),
         }))
+    }
+
+    /// The wire path of one pack. The cache daemon addresses a pack by its
+    /// digest (`packs/<hex>`, appending the extension itself), while an object
+    /// store holds the file a publish step wrote (`packs/<hex>.pack`, the same
+    /// name the `fs:` and `s3:` backends use). A static bucket is asked for the
+    /// file it actually has.
+    fn pack_key(&self, id: &PackHash) -> String {
+        if self.static_read {
+            format!("packs/{}", pack_file_name(id))
+        } else {
+            format!("packs/{}", hex(id))
+        }
     }
 
     fn label(&self) -> String {

@@ -7,7 +7,9 @@
 //! bottom of this file.
 //!
 //! Environment: `AVM_PREFIX` (the install prefix, §11.1), `AVM_PROFILE`
-//! (the target profile `--profile` selects), `AVM_PKG_STORE` (store dir,
+//! (the target profile `--profile` selects; when it is unset an Android
+//! build defaults to its own Android profile and every other build to
+//! `posix-generic`), `AVM_PKG_STORE` (store dir,
 //! default `<prefix>/store`), `AVM_HOT_DIR` (hydration scratch, default
 //! system temp), `AVM_HOT_LIMIT` (hot-store budget, default `1G`, suffixes
 //! K/M/G), `AVM_CPS2CELL` (bridge helper used by `build`, default `cps2cell`
@@ -65,10 +67,15 @@ COMMANDS (implemented over the real subsystems):
   get <manifest-hex> [-o FILE] [--hot-limit SZ]
                                hydrate through the ephemeral hot store
   stat <manifest-hex>          manifest as JSON
-  install <manifest-hex> [--name N] [--prefix <dir>] [--profile <name>]
+  install <manifest-hex | name> [--name N] [--prefix <dir>] [--profile <name>]
         [--allow-signer KEY]... [--claim FILE --trust KEY...]
         [--remote LOCATOR [--plan FILE]]
                                project a cell into the prefix (§11.2): the
+                               argument is either a manifest hash or a
+                               package name, and a name resolves through
+                               the repository's name index, so it needs
+                               --remote and exactly one published
+                               manifest. Then:
                                payload under lib/avm/, an ELF payload into
                                bin/<name> at mode 0700 (audited against the
                                target profile: PT_INTERP, non-zero entry,
@@ -312,7 +319,12 @@ COMMANDS (implemented over the real subsystems):
         [--epoch N] [--max-age S] [--clock-skew S] [--now T]
         [--require FIELD=CLASS]... [--payload-out FILE]
                                the D24 gate alone: signature, freshness and
-                               the payload's evidence/unbound coverage
+                               the payload's own gate. A bundle payload
+                               (`umbrella-bundle/2`) must classify every
+                               measured field and list the unbound ones; a
+                               channel payload (`suzuri-channel/1`) must
+                               name its packs and its name index, sorted and
+                               64-hex, and carries no evidence classes
   rollback --root DIR           switch DIR/current to the predecessor
   deployment-status --root DIR  the active deployment as JSON
 ";
@@ -393,6 +405,22 @@ fn plan_prefix(cmd: &str, args: &[String]) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The profile a build is for, used when neither `--profile` nor `AVM_PROFILE`
+/// names one. An Android build must not fall back to `posix-generic`: that
+/// profile pins no loader and accepts a 4 KiB-aligned image, so it would skip
+/// the rules the device build exists to enforce. A host build keeps
+/// `posix-generic`, which pins no loader either.
+fn default_profile() -> Target {
+    if !cfg!(target_os = "android") {
+        return Target::PosixGeneric;
+    }
+    if cfg!(target_arch = "x86_64") {
+        Target::AndroidX86_64
+    } else {
+        Target::AndroidAarch64
+    }
+}
+
 /// Reads the value of a global `--flag value` or `--flag=value` option and
 /// advances `i` past it.
 fn global_value(argv: &[String], i: &mut usize) -> Option<String> {
@@ -431,7 +459,7 @@ fn run(argv: &[String]) -> Result<Option<String>, i32> {
                 return Err(2);
             }
         },
-        Err(_) => Target::PosixGeneric,
+        Err(_) => default_profile(),
     };
     let mut i = 0;
     while i < argv.len() {
@@ -636,10 +664,9 @@ fn cmd_upgrade(ctx: &Ctx, args: &[String]) -> Result<String, String> {
 }
 
 fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, String> {
-    let id_hex = *positionals(args)
+    let target = *positionals(args)
         .first()
-        .ok_or_else(|| "install needs a manifest hash".to_string())?;
-    let id = unhex(id_hex).map_err(|e| e.to_string())?;
+        .ok_or_else(|| "install needs a manifest hash or a package name".to_string())?;
     let prefix = flag(args, "--prefix")
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.prefix.clone());
@@ -671,6 +698,21 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
                 .to_string(),
         );
     }
+    // A manifest id names one artifact; a package name names the list the
+    // repository's name index holds, which only a repository can answer.
+    let id = if is_manifest_hex(target) {
+        unhex(target).map_err(|e| e.to_string())?
+    } else {
+        match remote.as_ref() {
+            Some(repo) => resolve_package_name(repo, target)?,
+            None => {
+                return Err(format!(
+                    "`{target}` is not a manifest hash, and a package name resolves through the \
+                     repository, which needs --remote <locator>"
+                ))
+            }
+        }
+    };
     let manifest = match store.get_manifest(&id) {
         Ok(manifest) => manifest,
         Err(error) => match remote.as_ref() {
@@ -1051,6 +1093,33 @@ fn dep_name(dir: &str) -> Result<&str, String> {
         }
         _ => Err(format!(
             "dependency directory `{dir}` is not `<hash>-<name>`"
+        )),
+    }
+}
+
+/// A manifest id is 32 bytes of hex; anything else on the command line is read
+/// as a package name.
+fn is_manifest_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Resolve a package name through the repository's name index, the list `push`
+/// publishes under the package's own name.
+/// The index keeps every version ever published, so more than one entry is a
+/// refusal: picking one would install a version the caller did not ask for.
+fn resolve_package_name(repo: &PackRepo, name: &str) -> Result<Digest, String> {
+    let candidates = block_on(repo.lookup_name(name)).map_err(|e| e.to_string())?;
+    match candidates.as_slice() {
+        [only] => Ok(*only),
+        [] => Err(format!(
+            "the repository has no package named `{name}`; publish it with \
+             `push <manifest> --remote <locator>` or install it by its manifest hash"
+        )),
+        several => Err(format!(
+            "the repository publishes {} manifests under `{name}` ({}); install one by its \
+             manifest hash",
+            several.len(),
+            several.iter().map(|id| hex(id)).collect::<Vec<_>>().join(", ")
         )),
     }
 }
@@ -4786,6 +4855,14 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             "class": c.class.as_str(),
         })).collect::<Vec<_>>(),
         "unbound": summary.unbound,
+        "channel": summary.channel.map(|channel| serde_json::json!({
+            "name": channel.channel,
+            "packs": channel.packs.len(),
+            "packages": channel.packages.iter().map(|package| serde_json::json!({
+                "name": package.name,
+                "manifests": package.manifests.len(),
+            })).collect::<Vec<_>>(),
+        })),
     }))
 }
 
@@ -9262,6 +9339,63 @@ cp '{plan}' "$PLAN"
             record_named(&record, "libgreet").boolean("explicit"),
             Some(false)
         );
+    }
+
+    /// `install` takes a package name as well as a manifest hash: the name is
+    /// what the profile's `pkg` shim passes, and the repository's index answers
+    /// which manifest it published under that name.
+    #[test]
+    #[cfg(unix)]
+    fn install_resolves_a_package_name_through_the_repository() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let dir = "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet";
+        let id = linked_cell(&src.ctx, dir, "libgreet", &[]);
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        cmd_push(&src.ctx, &[id.clone(), "--remote".into(), spec.clone()]).unwrap();
+
+        let report: serde_json::Value = serde_json::from_str(
+            &cmd_install(&dst.ctx, &["libgreet".into(), "--remote".into(), spec]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["name"], "libgreet", "{report}");
+        assert_eq!(report["identity"], id, "{report}");
+        assert!(dst.ctx.prefix.join(format!("pkg/{dir}")).is_dir());
+    }
+
+    /// A name with two published manifests is a refusal: the index keeps every
+    /// version, and picking one would install a version nobody asked for.
+    #[test]
+    #[cfg(unix)]
+    fn install_refuses_a_name_with_two_published_manifests() {
+        let src = TempStore::new();
+        let dst = TempStore::new();
+        let remote = src._dir.path().join("repo");
+        let spec = format!("fs:{}", remote.display());
+        for dir in [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa-libgreet",
+            "cccccccccccccccccccccccccc-libgreet",
+        ] {
+            let id = linked_cell(&src.ctx, dir, "libgreet", &[]);
+            cmd_push(&src.ctx, &[id, "--remote".into(), spec.clone()]).unwrap();
+        }
+
+        let error = cmd_install(&dst.ctx, &["libgreet".into(), "--remote".into(), spec])
+            .unwrap_err();
+        assert!(
+            error.contains("publishes 2 manifests under `libgreet`"),
+            "{error}"
+        );
+    }
+
+    /// A name without a repository has nowhere to resolve, so the refusal names
+    /// the flag that would answer it.
+    #[test]
+    fn install_refuses_a_name_without_a_remote() {
+        let ts = TempStore::new();
+        let error = cmd_install(&ts.ctx, &["libgreet".into()]).unwrap_err();
+        assert!(error.contains("needs --remote"), "{error}");
     }
 
     /// A dependency that is neither installed nor named by a stored manifest

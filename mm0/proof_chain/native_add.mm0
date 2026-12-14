@@ -24,7 +24,7 @@
 -- that they cannot certify this target. So the simulation obligation is
 -- stated, cited and left open.
 --
--- `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode, so the arithmetic is inside this fragment and only the overflow trap falls back to `trappingAdd`.
+-- `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode since `18a519757`, so the arithmetic is inside this fragment and only the overflow trap falls back to `trappingAdd`.
 --
 -- The decoded subject fragment (17 instruction(s)):
 -- insn   0  55                     push rbp
@@ -72,9 +72,9 @@
 -- WHAT IS CLAIMED. In the vocabulary below, `native_add_edge x y` is
 -- intended to mean
 --
---     value (x86_add (entry x y)) = add_arith x y
+--     value (x86_add (entry x y)) = trapping_add x y
 --
--- i.e. the captured instructions, executed from the SysV entry state with the two 64-bit arguments, return the value `add`'s CPS body computes.
+-- i.e. the captured instructions, executed from the SysV entry state with the two 64-bit arguments, return the sum `add`'s CPS body computes, and trap where `trappingAdd` traps.
 -- The equality is *not* stated: MM0 has no built-in equality
 -- and importing one would claim a theory this artifact has not earned.
 -- The relation is named; what it means is the sentence above, where a
@@ -95,7 +95,7 @@
 -- cites: mm0/isa.mm0 sha256=987c44e627c1c059bb5c5b3eed79fb348e2c3b16add968126d099a4d877e13bd
 --
 -- MODEL. The arithmetic core is specified and *proved* in
--- `mm0/proof_chain/native/X86Arith.lean` (sha256=5b7dd376396837ce0309b457e875325b04b2515d206f9c4049c0c11e48d14234),
+-- `mm0/proof_chain/native/X86Arith.lean` (sha256=51f35da3a83a40d3c75b9e8b26acd048b2427225e402e7599f593e1abd99bcd2),
 -- which cites the Intel SDM for `SUB`, `IMUL` and `SETO` and proves, on a
 -- toy machine state: the inline value for in-range arguments, the clear
 -- overflow flag in range, the out-of-range case reaching the trap, the
@@ -107,7 +107,7 @@
 -- Instruction form(s) not covered by the arithmetic model (the frame
 -- discipline — push/pop/mov/ret — is modelled abstractly in `Frame`,
 -- and the trap call is deliberately outside the fragment): call, jmp, jo, mov, movabs, pop, push, ret.
--- model: mm0/proof_chain/native/X86Arith.lean sha256=5b7dd376396837ce0309b457e875325b04b2515d206f9c4049c0c11e48d14234
+-- model: mm0/proof_chain/native/X86Arith.lean sha256=51f35da3a83a40d3c75b9e8b26acd048b2427225e402e7599f593e1abd99bcd2
 --
 -- certificate: [gap] — stated, cited, unproved. The arithmetic core,
 -- stack addresses and the `call`/`ret` wiring are modelled in
@@ -129,8 +129,8 @@ term entry (x y: Val): St;
 term x86_add (s: St): St;
 -- What the fragment's code leaves in the return register.
 term value (s: St): Val;
--- The CPS body's arithmetic: `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode.
-term add_arith (x y: Val): Val;
+-- The CPS body's arithmetic: `Int64` addition is inlined by `trapping_arith_op` into the `add` opcode since `18a519757`.
+term trapping_add (x y: Val): Val;
 
 -- The obligation itself: uninterpreted for the reason above — naming the
 -- claim is this layer's job; deciding it is the model's, and there is no

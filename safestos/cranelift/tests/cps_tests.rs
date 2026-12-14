@@ -435,9 +435,15 @@ fn div_opcode_computes_the_quotient() {
 #[test]
 fn div_opcode_traps_on_zero_and_overflow() {
     let out = run_trap_child("div", "zero");
-    assert_trapped(&out, "Overflow or division by zero in trappingDivide (Int64)");
+    assert_trapped(
+        &out,
+        "Overflow or division by zero in trappingDivide (Int64)",
+    );
     let out = run_trap_child("div", "over");
-    assert_trapped(&out, "Overflow or division by zero in trappingDivide (Int64)");
+    assert_trapped(
+        &out,
+        "Overflow or division by zero in trappingDivide (Int64)",
+    );
 }
 
 #[test]

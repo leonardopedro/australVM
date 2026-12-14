@@ -39,18 +39,18 @@ let test_decoder_is_total_and_exact _ =
     | None -> ()
   done;
   let accepted = List.sort compare !accepted in
-  assert_equal ~printer:string_of_int 23 (List.length accepted);
+  assert_equal ~printer:string_of_int 24 (List.length accepted);
   assert_equal ~printer:(fun l -> String.concat "," (List.map string_of_int l))
     (List.sort compare declared) accepted
 
-(* 23 distinct bytes and 23 distinct names: a duplicate would make the table
+(* 24 distinct bytes and 24 distinct names: a duplicate would make the table
    an ambiguous codec while still passing a per-entry round trip. *)
 let test_injective _ =
   let bytes = List.sort compare (List.map Cps_codec.to_byte Cps_codec.all) in
   let names = List.sort compare (List.map Cps_codec.name Cps_codec.all) in
-  assert_equal ~printer:string_of_int 23
+  assert_equal ~printer:string_of_int 24
     (List.length (List.sort_uniq compare bytes));
-  assert_equal ~printer:string_of_int 23
+  assert_equal ~printer:string_of_int 24
     (List.length (List.sort_uniq compare names))
 
 (* `of_name` is the inverse of `name`, for tools that read tables by name. *)
@@ -103,7 +103,7 @@ let test_matches_isa_artifact _ =
     let mine = List.map (fun op -> (Cps_codec.to_byte op, Cps_codec.name op))
         Cps_codec.all in
     assert_equal ~printer:string_of_int
-      23 (List.length artifact);
+      24 (List.length artifact);
     assert_equal
       ~printer:(fun l ->
         String.concat " " (List.map (fun (b, n) -> Printf.sprintf "0x%02X:%s" b n) l))

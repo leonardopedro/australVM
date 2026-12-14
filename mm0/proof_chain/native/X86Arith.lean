@@ -1,17 +1,17 @@
 /-
-  X86Arith.lean — the arithmetic core of PC08's `arith` and `add` fragments,
-  modelled and checked. This is the "one reviewed instruction semantics" PC08
-  was waiting for, restricted to what the captured fragments actually execute.
+  X86Arith.lean — the arithmetic core of PC08's `arith` fragment, modelled and
+  checked. This is the "one reviewed instruction semantics" PC08 was waiting
+  for, restricted to what the captured fragment actually executes.
 
   Normative source for the four instructions (Intel SDM, reviewed and cited by
   section, not re-derived here):
 
     * SUB — Subtract (Vol. 2B): `DEST := DEST - SRC`; OF is set when the
       subtraction of two signed operands overflows the destination width.
-    * ADD — Add (Vol. 2B): `DEST := DEST + SRC`; OF is set when the addition of
-      two signed operands overflows the destination width. The `add` fragment
-      uses it inline (its `Int64` addition is the bridge's `add` opcode) and
-      falls back to `trappingAdd` when the flag is set.
+    * ADD — Add (Vol. 2B): `DEST := DEST + SRC`; OF is set when the sum of two
+      signed operands overflows the destination width. Modelled since
+      `18a519757` made `+` a native opcode, so the `add` fragment carries it
+      inline exactly as the `sub` fragment carries SUB.
     * IMUL — Signed Multiply (Vol. 2B), two-operand form: `DEST := DEST * SRC`
       truncated to the destination width; OF is set when the full product does
       not fit.
@@ -21,8 +21,7 @@
   What the model is, and is not. A register holds a mathematical `Int` here, not
   sixty-four bits. That is enough for the case the fragment's guard admits: the
   inline path runs only when the true result is representable, and that is the
-  case proved below (`sub_in_range_value`, `add_in_range_value`,
-  `mul_in_range_value`). The
+  case proved below (`sub_in_range_value`, `mul_in_range_value`). The
   out-of-range case is *not* modelled bit-accurately — only its flag is, by
   `fits`, and `sub_overflow_takes_the_trap` shows it leaves the fragment. So
   this is a checked model of the arithmetic core and its guard, not a
@@ -84,6 +83,22 @@ def movRaxR12 (s : State) : State := { s with rax := s.r12 }
     `sub r12, rsi` + `seto`; `mov rax, r12`. -/
 def inlineSub (s : State) : State :=
   movRaxR12 (subR12Rsi (movR12Rdi s))
+
+/-- `add r12, rsi`: the same shape as `subR12Rsi`, with ADD's rule and its
+    `jo` branch on the same overflow flag. -/
+def addR12Rsi (s : State) : State :=
+  { s with r12 := s.r12 + s.rsi, of := !(fits (s.r12 + s.rsi)) }
+
+/-- The inline `add` path: `mov r12, rdi`; `add r12, rsi`; `mov rax, r12`. -/
+def inlineAdd (s : State) : State :=
+  movRaxR12 (addR12Rsi (movR12Rdi s))
+
+/-- The guarded `add` path: `jo` sends an overflow to the `trappingAdd` call,
+    which is outside the fragment; a value is produced only when the flag is
+    clear. -/
+def guardedAdd (s : State) : Option Word :=
+  let s' := addR12Rsi (movR12Rdi s)
+  if s'.of then none else some (value (movRaxR12 s'))
 
 /-- The guarded path: `test r8b, r8b` / `jne` sends an overflow to the
     `trappingSubtract` call, which is outside the fragment; a value is produced
@@ -162,6 +177,49 @@ theorem guarded_sub_overflows_to_the_trap :
     sub_out_of_range_flag_set
   simp [guardedSub, hf]
 
+/-- **`add` computes the sum** on the inline path, for arguments whose true
+    sum is representable. -/
+theorem add_in_range_value (x y : Word) (_h : inRange (x + y)) :
+    value (inlineAdd (entry x y)) = x + y := by
+  simp [inlineAdd, movRaxR12, addR12Rsi, movR12Rdi, entry, value]
+
+/-- **`add`'s overflow flag is clear exactly in range**, so the `jo` to the
+    trap call is not taken. -/
+theorem add_in_range_flag_clear (x y : Word) (h : inRange (x + y)) :
+    (addR12Rsi (movR12Rdi (entry x y))).of = false := by
+  have hf : fits (x + y) = true := by
+    dsimp [fits]
+    exact decide_eq_true h
+  simp [addR12Rsi, movR12Rdi, entry, hf]
+
+/-- **The guarded `add` path yields the sum** in range. -/
+theorem guarded_add_value (x y : Word) (h : inRange (x + y)) :
+    guardedAdd (entry x y) = some (x + y) := by
+  have hf : fits (x + y) = true := by
+    dsimp [fits]
+    exact decide_eq_true h
+  simp [guardedAdd, movRaxR12, movR12Rdi, addR12Rsi, entry, value, hf]
+
+/-- **Out of range, `add` overflows**: `2^63` is not representable, so the flag
+    is set. This is ADD's counterpart to `sub_out_of_range_flag_set`. -/
+theorem add_out_of_range_flag_set :
+    (addR12Rsi (movR12Rdi (entry twoPow63 0))).of = true := by
+  have h : ¬ inRange twoPow63 := by
+    unfold inRange twoPow63
+    omega
+  have hf : fits twoPow63 = false := by
+    dsimp [fits]
+    exact decide_eq_false h
+  simp [addR12Rsi, movR12Rdi, entry, hf]
+
+/-- **Out of range, the guarded `add` path leaves the fragment** (`none` is the
+    `trappingAdd` call, which this model does not describe). -/
+theorem guarded_add_overflows_to_the_trap :
+    guardedAdd (entry twoPow63 0) = none := by
+  have hf : (addR12Rsi (movR12Rdi (entry twoPow63 0))).of = true :=
+    add_out_of_range_flag_set
+  simp [guardedAdd, hf]
+
 /-- **Out of range, `imul` overflows**: `2^62 * 4` is not representable. -/
 theorem mul_out_of_range_flag_set :
     (mulRdiRsi (entry 4611686018427387904 4)).of = true := by
@@ -172,78 +230,6 @@ theorem mul_out_of_range_flag_set :
     dsimp [fits]
     exact decide_eq_false h
   simp [mulRdiRsi, entry, hf]
-
-/-! ## `add`: the `add` fragment's inline core
-
-The `add` fragment used to end at its imported `trappingAdd` call. Since the
-lowering made `Int64` addition a native trapping opcode, the capture inlines
-`add r12, rsi` and its `jo` the same way the `arith` fragment inlines `sub`.
-This section proves the same three facts for it: the in-range value, the clear
-flag, and that an out-of-range sum leaves the fragment for `trappingAdd`.
--/
-
-/-- `add r12, rsi` together with the adjacent `jo`: one step, and the flag is
-    the addition's `OF`. -/
-def addR12Rsi (s : State) : State :=
-  { s with r12 := s.r12 + s.rsi, of := !(fits (s.r12 + s.rsi)) }
-
-/-- The inline (non-overflow) path of the `add` fragment: `mov r12, rdi`;
-    `add r12, rsi` + `jo`; `mov rax, r12`. -/
-def inlineAdd (s : State) : State :=
-  movRaxR12 (addR12Rsi (movR12Rdi s))
-
-/-- The guarded path: an overflow `jo` leaves for the `trappingAdd` call. -/
-def guardedAdd (s : State) : Option Word :=
-  let s' := addR12Rsi (movR12Rdi s)
-  if s'.of then none else some (value (movRaxR12 s'))
-
-/-- **`add` computes the sum** on the inline path, for arguments whose true sum
-    is representable. -/
-theorem add_in_range_value (x y : Word) (_h : inRange (x + y)) :
-    value (inlineAdd (entry x y)) = x + y := by
-  simp [inlineAdd, movRaxR12, addR12Rsi, movR12Rdi, entry, value]
-
-/-- **`add`'s `OF` is clear exactly in range**, so the `jo` to the trap call is
-    not taken. -/
-theorem add_in_range_flag_clear (x y : Word) (h : inRange (x + y)) :
-    (addR12Rsi (movR12Rdi (entry x y))).of = false := by
-  have hf : fits (x + y) = true := by
-    dsimp [fits]
-    exact decide_eq_true h
-  simp [addR12Rsi, movR12Rdi, entry, hf]
-
-/-- **The guarded path yields the sum** in range. -/
-theorem guarded_add_value (x y : Word) (h : inRange (x + y)) :
-    guardedAdd (entry x y) = some (x + y) := by
-  have hf : fits (x + y) = true := by
-    dsimp [fits]
-    exact decide_eq_true h
-  simp [guardedAdd, movRaxR12, movR12Rdi, addR12Rsi, entry, value, hf]
-
-/-- **Out of range, `add` overflows**: `2^62 + 2^62` is `2^63`, which a signed
-    64-bit register cannot hold. -/
-theorem add_out_of_range_flag_set :
-    (addR12Rsi (movR12Rdi (entry 4611686018427387904 4611686018427387904))).of
-      = true := by
-  have h : ¬ inRange 9223372036854775808 := by
-    unfold inRange twoPow63
-    omega
-  have hf : fits 9223372036854775808 = false := by
-    dsimp [fits]
-    exact decide_eq_false h
-  simp [addR12Rsi, movR12Rdi, entry, hf]
-
-/-- **Out of range, the `add` fragment leaves for the trap** (`none` is the
-    `trappingAdd` call, which this model does not describe). -/
-theorem guarded_add_overflows_to_the_trap :
-    guardedAdd (entry 4611686018427387904 4611686018427387904) = none := by
-  have h : ¬ inRange 9223372036854775808 := by
-    unfold inRange twoPow63
-    omega
-  have hf : fits 9223372036854775808 = false := by
-    dsimp [fits]
-    exact decide_eq_false h
-  simp [guardedAdd, addR12Rsi, movR12Rdi, entry, hf]
 
 /-! ## Bitvector words: what the destination register really holds
 
@@ -481,16 +467,16 @@ def THEOREMS : List String :=
   [ "sub_in_range_value"
   , "sub_in_range_flag_clear"
   , "guarded_sub_value"
-  , "mul_in_range_value"
-  , "mul_in_range_flag_clear"
-  , "sub_out_of_range_flag_set"
-  , "guarded_sub_overflows_to_the_trap"
-  , "mul_out_of_range_flag_set"
   , "add_in_range_value"
   , "add_in_range_flag_clear"
   , "guarded_add_value"
   , "add_out_of_range_flag_set"
   , "guarded_add_overflows_to_the_trap"
+  , "mul_in_range_value"
+  , "mul_in_range_flag_clear"
+  , "sub_out_of_range_flag_set"
+  , "guarded_sub_overflows_to_the_trap"
+  , "mul_out_of_range_flag_set"
   , "imul_low_is_truncation"
   , "imul_low_agrees_when_it_fits"
   , "imul_truncation_witness"
@@ -512,6 +498,6 @@ def THEOREMS : List String :=
 /-- The instruction forms this model covers, keyed exactly as the capture
     decodes them. A form in a capture but not here is an uncovered instruction,
     which `scripts/native-edge model` reports rather than ignores. -/
-def MODELED : List String := ["sub", "imul", "seto", "add"]
+def MODELED : List String := ["sub", "add", "imul", "seto"]
 
 end X86Arith

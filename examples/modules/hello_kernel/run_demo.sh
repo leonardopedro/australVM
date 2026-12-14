@@ -5,33 +5,51 @@ ROOT="$(cd "$HERE/../../.." && pwd)"
 CL_DIR="$ROOT/safestos/cranelift"
 MODHOST="$CL_DIR/target/release/modhost"
 
+# This module is `archetype = "haskell_effect"`. The loader has no adapter for
+# that archetype, so `modhost host` refuses it with UK-4001 before any code
+# runs. The demo therefore checks only the manifest's capability gate, which
+# `modhost authorize` answers from the manifest path without a loader. The
+# closing line says so instead of claiming a hosted call.
 if [ ! -f "$MODHOST" ]; then
     echo ">> Building modhost (release, tidepool feature)"
     (cd "$CL_DIR" && cargo build --release --features "test-stubs,tidepool" --bin modhost)
 fi
 
-echo ">> POSITIVE: modhost host hello_kernel --call main"
-"$MODHOST" host "$HERE" --call main
+passed=0
 
-echo ">> NEGATIVE: grant removal → UK-4001"
-# The stripped manifest has to be the one the host is asked to load. This used
-# to write it to a scratch file and then run `host "$HERE"` — the same command
-# as the positive — so PASS meant only that the positive had already worked.
-STRIPPED_DIR="$(mktemp -d)"
-trap 'rm -rf "$STRIPPED_DIR"' EXIT
-cp -a "$HERE"/. "$STRIPPED_DIR/"
-grep -v 'effects' "$HERE/module.toml" > "$STRIPPED_DIR/module.toml"
-if grep -q '^effects' "$STRIPPED_DIR/module.toml"; then
-    echo "FAIL: the stripped manifest still grants effects" >&2
-    exit 1
-fi
-if "$MODHOST" host "$STRIPPED_DIR" --call main 2>/dev/null; then
-    echo "FAIL: module without effects grant should fail" >&2
+echo ">> POSITIVE: manifest grants uk_model_create to 'hello_kernel'"
+"$MODHOST" authorize "$HERE/module.toml" hello_kernel uk_model_create
+passed=$((passed + 1))
+
+echo ">> NEGATIVE: a symbol the manifest does not grant -> UK-4001 CallDenied"
+if "$MODHOST" authorize "$HERE/module.toml" hello_kernel uk_secret_put >/dev/null 2>&1; then
+    echo "FAIL: module without the grant should be denied" >&2
     exit 1
 else
-    echo "PASS: missing effects grant denied"
+    echo "PASS: ungranted 'uk_secret_put' denied (deny-by-default)"
+    passed=$((passed + 1))
+fi
+
+echo ">> NEGATIVE: grant removal -> UK-4001 CallDenied"
+# The stripped manifest has to be the one modhost is asked about. This used to
+# write it to a scratch file and then ask about "$HERE" — the same manifest as
+# the positive — so PASS meant only that the positive had already worked.
+STRIPPED="$(mktemp)"
+trap 'rm -f "$STRIPPED"' EXIT
+sed '/uk_model_create/d' "$HERE/module.toml" > "$STRIPPED"
+if grep -q 'uk_model_create' "$STRIPPED"; then
+    echo "FAIL: the stripped manifest still grants uk_model_create" >&2
+    exit 1
+fi
+if "$MODHOST" authorize "$STRIPPED" hello_kernel uk_model_create >/dev/null 2>&1; then
+    echo "FAIL: module without the grant should be denied" >&2
+    exit 1
+else
+    echo "PASS: missing grant denied (deny-by-default)"
+    passed=$((passed + 1))
 fi
 
 echo "============================================================"
-echo " hello_kernel: 2 check(s) passed (granted call, ungranted refusal)"
+echo " hello_kernel: $passed check(s) passed (manifest capability gate only)"
+echo " not run: the hosted call — the loader has no 'haskell_effect' adapter"
 echo "============================================================"
