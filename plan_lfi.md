@@ -1679,8 +1679,28 @@ the worker does not own can hit a number Java has since reused. `worker::run`
 now works on `fcntl(F_DUPFD_CLOEXEC)` and logs `fd=67 (from 68)`; the fdsan line
 is gone from the run after it.
 
-Still open from this stage: the sealed-arena half of `../termux-app`'s own test
-set, which stays host-only.
+The same session records what the kernel *provides* for the sealed arena and the
+speculation controls, which the host-only suite cannot answer (`speculation` and
+`cpu` joined the daemon's `Entered session` line: the worker already reported
+them in its `sandbox.enter` reply and nothing read them):
+
+```
+OpenShellDaemonService: Entered session sess-943b0c…: arena bytes=8388608
+  base=… guards=[…] seals=7
+  speculation={"indirect-branch":"unsupported","store-bypass":"disabled-noexec"}
+  cpu=0
+```
+
+So `store-bypass` took `PR_SPEC_DISABLE_NOEXEC` on this Waydroid kernel — the
+Spectre v1 class is off for the worker and stays off across a later `exec` —
+while `indirect-branch` is `unsupported`: that kernel has no BHB mitigation, and
+the answer is recorded rather than assumed. `seals=7` is unchanged, the arena is
+8 MiB (`policy.arena_bytes`) with both guards, and the workload cases still
+answer `hello` / `/` with exit 0.
+
+Still open from this stage: the W^X transition and the guarded-mapping edge
+cases stay measured by `../termux-app`'s own suite on the host, since the
+device exercises them only through the workload.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
@@ -1726,11 +1746,13 @@ direction stays with `cps.rs::sandbox_audit_tests`, which builds the
 names another import — no Austral source can express an unclamped checked
 access, which is why (f) can only pin the accepting side.
 
-Still open, and stated by the script on every run: L7's *sealed*-arena half
-(`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
-`../termux-app` and needs a device; this host exercises the exec'd worker, not
-the seal. `verify-invariants` runs the script and reports a missing compiler,
-`modhost`, bridge `.so` or `cps_worker` as an explained `[gap]`.
+L7's *sealed*-arena half lives in `../termux-app`: the `memfd` seals, the
+speculation verdicts and the watchdog are measured on the device (L7's
+transcripts above), and the W^X transition plus the guarded-mapping edge cases
+are measured by that tree's own suite on the host. This script exercises the
+exec'd worker, not the seal, and says so on every run. `verify-invariants` runs
+it and reports a missing compiler, `modhost`, bridge `.so` or `cps_worker` as an
+explained `[gap]`.
 
 ---
 
