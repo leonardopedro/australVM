@@ -455,6 +455,14 @@ cmd_frontends() {
 
 TRAP_MESSAGE='Overflow in trappingMultiply (Nat64)'
 
+# G12.9: an `if` body compared at the CPS lowering. The compared function's body
+# must be identical, and so must the whole module's lowering: a candidate whose
+# `choose` is right and whose `main` calls it with another constant has the same
+# body and a different program, and a body-only comparison accepted it
+# (measured; selftest row 22 is that control). The comparison is structural
+# equality of the compiler's `CPS_DEBUG` text, so an equivalent body written
+# another way is refused, not judged.
+
 cmd_cps() {
     local reference='' candidate='' function=''
     while [ $# -gt 0 ]; do
@@ -487,16 +495,25 @@ cmd_cps() {
     body_cand=$(cps_body "$candidate" "$function" "$work/cand") \
         || gap "the candidate has no CPS body for $function (above)"
 
-    if [ "$body_ref" = "$body_cand" ]; then
-        printf '[pass] %s: %s lowers to the same CPS body as in %s\n' \
+    if [ "$body_ref" != "$body_cand" ]; then
+        printf '[FAIL] %s: %s lowers to a different CPS body than in %s\n' \
+            "$candidate" "$function" "$reference"
+        printf '       reference: %s\n' "$body_ref"
+        printf '       candidate: %s\n' "$body_cand"
+        return 1
+    fi
+    if cmp -s "$work/ref.lower" "$work/cand.lower"; then
+        printf '[pass] %s: %s lowers to the same CPS body as in %s, and both modules lower identically\n' \
             "$candidate" "$function" "$reference"
         printf '       %s\n' "$body_cand"
         return 0
     fi
-    printf '[FAIL] %s: %s lowers to a different CPS body than in %s\n' \
+    # The compared function agrees, the module does not: the candidate is a
+    # different program and must not pass on one matching function.
+    printf '[FAIL] %s: %s lowers to the same CPS body as in %s, but the modules differ outside it\n' \
         "$candidate" "$function" "$reference"
-    printf '       reference: %s\n' "$body_ref"
-    printf '       candidate: %s\n' "$body_cand"
+    diff -u "$work/ref.lower" "$work/cand.lower" | tail -n +3 | head -n 8 \
+        | sed 's/^/       /'
     return 1
 }
 
@@ -526,6 +543,19 @@ cps_body() { # file function work-prefix
     [ -s "$prefix.cps" ] \
         || {
             printf 'llm-translate: %s wrote no CPS artifact\n' "$file" >&2
+            return 2
+        }
+    # The whole lowering (every function's signature and body), which the caller
+    # compares as well as the named body: one matching function does not make
+    # the module the same program.
+    printf '%s\n' "$log" | awk '
+        /^CPS Functions: / { on = 1; print; next }
+        on && /^  / { print; next }
+        on { exit }
+    ' > "$prefix.lower"
+    [ -s "$prefix.lower" ] \
+        || {
+            printf 'llm-translate: %s printed no CPS lowering text\n' "$file" >&2
             return 2
         }
     printf '%s\n' "$log" | awk -v fn="$function" '
@@ -847,7 +877,7 @@ cmd_mir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Nineteen rows, each a property of the loop rather than of a model: a missing
+# Twenty-two rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -857,8 +887,9 @@ cmd_mir() {
 # MIR read (an `add`, an `if`, a loop the reader refuses as `loop`, and a
 # `bool` parameter it refuses as `parameter`), a `let` body the body gate
 # compares rather than refuses, a run that stops when the Rust reference is
-# outside the fragment, and the measured reason a sampled-input gate has no
-# output to read.
+# outside the fragment, the measured reason a sampled-input gate has no output
+# to read, and the CPS pair (two modules that lower identically, swapped arms,
+# and a candidate whose compared body matches while its `main` does not).
 
 SELFTEST_FAIL=0
 
@@ -878,7 +909,9 @@ cmd_selftest() {
     local loop_rust="$fixtures/LoopSum.rs"
     local bool_rust="$fixtures/BoolParam.rs"
     local if_same="$fixtures/IfSame.aum"
+    local if_renamed="$fixtures/IfRenamed.aum"
     local if_swapped="$fixtures/IfSwapped.aum"
+    local if_other="$fixtures/IfOther.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -893,7 +926,9 @@ cmd_selftest() {
     [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
     [ -r "$bool_rust" ] || die 2 "missing fixture: $bool_rust"
     [ -r "$if_same" ] || die 2 "missing fixture: $if_same"
+    [ -r "$if_renamed" ] || die 2 "missing fixture: $if_renamed"
     [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
+    [ -r "$if_other" ] || die 2 "missing fixture: $if_other"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1210,21 +1245,24 @@ cmd_selftest() {
 
         # 20. The second frontend compares an `if` body. The net layer refuses
         #     that body (row 10), so before this the CPS lowering was the only
-        #     thing that had looked at it. The two fixture modules differ in
-        #     name and in what `main` calls; the compared function is one body.
-        out=$("$SELF" cps --reference "$ifcontrol" --candidate "$if_same" \
+        #     thing that had looked at it. `IfRenamed` is `IfSame` under another
+        #     module name, so the check must agree on the whole lowering and
+        #     the module name must not enter it.
+        out=$("$SELF" cps --reference "$if_same" --candidate "$if_renamed" \
             --function choose 2>&1)
         rc=$?
-        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'lowers to the same CPS body'; then
-            st_ok "cps gate: an if body lowers to the same CPS body in both modules"
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q 'lowers to the same CPS body' \
+            && printf '%s' "$out" | grep -q 'modules lower identically'; then
+            st_ok "cps gate: an if body lowers to the same CPS body, and the modules lower identically"
         else
-            st_no "cps gate: expected the two if bodies to lower identically (rc=$rc)"
+            st_no "cps gate: expected the two if bodies and both lowerings to agree (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
         # 21. The control: swapped arms are a different CPS body. Without this
         #     row a comparison that always said "same" would read green.
-        out=$("$SELF" cps --reference "$ifcontrol" --candidate "$if_swapped" \
+        out=$("$SELF" cps --reference "$if_same" --candidate "$if_swapped" \
             --function choose 2>&1)
         rc=$?
         if [ "$rc" -eq 1 ] && printf '%s' "$out" | grep -q 'lowers to a different CPS body' \
@@ -1232,6 +1270,23 @@ cmd_selftest() {
             st_ok "cps gate control: swapped arms are refused, with both bodies shown"
         else
             st_no "cps gate control: expected exit 1 + different bodies (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 22. The second control, measured on the gate as first written: a
+        #     candidate whose `choose` is identical and whose `main` calls it
+        #     with another constant passed a body-only comparison. The whole
+        #     lowering must agree, so this must be refused and name the line
+        #     that differs outside the compared function.
+        out=$("$SELF" cps --reference "$if_same" --candidate "$if_other" \
+            --function choose 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q 'but the modules differ outside it' \
+            && printf '%s' "$out" | grep -q 'return choose(4)'; then
+            st_ok "cps gate control: a matching body with a different main is refused"
+        else
+            st_no "cps gate control: expected exit 1 naming the difference outside choose (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi

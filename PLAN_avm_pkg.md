@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, twenty-one-row
+  shipped the loop and three gates for one fragment (`§12.1b`, twenty-two-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,7 +3376,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a twenty-one-row
+`examples/rust-translate/` implement §12.3's loop and pass a twenty-two-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3466,7 +3466,7 @@ The three gates, in order:
   the function itself, parameters unknown, so the digests compare the program
   and not one of its values.
 
-`scripts/llm-translate selftest` — twenty-one rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — twenty-two rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3489,8 +3489,9 @@ The three gates, in order:
 | 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
 | 18 | the Rust read runs first: a reference outside the fragment (`LoopSum.rs`) stops `run` as a gap, and no candidate is compared |
 | 19 | G12.8, measured: an `Int64` entrypoint is refused by name, and `ExitCode` has two payload-free cases — the reason there is no sampled-input gate yet |
-| 20 | G12.9: an `if` body lowers to the same CPS body in two modules, the second frontend comparing what the net layer refuses |
+| 20 | G12.9: an `if` body lowers to the same CPS body in two modules (the second frontend comparing what the net layer refuses), and the module name does not enter the comparison |
 | 21 | G12.9 control: swapped `if` arms are refused, with both bodies shown |
+| 22 | G12.9 control: a candidate whose compared body matches and whose `main` differs is refused, so the check covers the whole lowering and not one function |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3705,14 +3706,17 @@ belongs here as `scripts/llm-translate` with its fixtures under
 * **G12.9** an `if` body is compared one layer below the nets: `scripts/llm-translate
   cps --reference … --candidate … --function …` lowers both modules with
   `--use-cps-jit --emit-cps-only`, reads each function's CPS body from the
-  compiler's own `CPS_DEBUG` text, and requires the two bodies to be identical.
-  This is the only comparison an `if` body has — the net layer refuses it (row
-  10) and the body gate cannot hash it. *Shipped; selftest rows 20 and 21 — row
-  21 is `IfSwapped.aum`, whose swapped arms must read `different`, so a
-  comparison that always agreed is red.* The limit is stated in the gate: two
-  modules with different names were measured to print the same text for the same
-  body (temporary names included), so the check is structural equality and it
-  refuses an equivalent body written another way.
+  compiler's own `CPS_DEBUG` text, and requires the two bodies to be identical —
+  and the two whole lowerings too, every function's signature and body. This is
+  the only comparison an `if` body has — the net layer refuses it (row 10) and
+  the body gate cannot hash it. *Shipped; selftest rows 20, 21 and 22 — row 21
+  is `IfSwapped.aum`, whose swapped arms must read `different`, so a comparison
+  that always agreed is red, and row 22 is the hole measured on the gate as
+  first written: `IfOther.aum`'s `choose` is identical to `IfSame.aum`'s and its
+  `main` calls it with another constant, which a body-only comparison passed.*
+  The limit is stated in the gate: the module name does not enter the text and a
+  rename leaves it unchanged (`IfRenamed.aum`, row 20), so the check is
+  structural equality and it refuses an equivalent body written another way.
 
 ### §12.7 What this section does not claim
 
@@ -3723,7 +3727,8 @@ reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
 is one arithmetic op or one `if`, not that any net describes it. Loops,
 `u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
 the reader and refused by the net layer; G12.9 compares it one layer down, at
-the CPS lowering, and that comparison is structural — a differently shaped but
+the CPS lowering, over the whole module's lowering, and that comparison is
+structural — a differently shaped but
 equivalent `if` is refused, not judged — the
 behavioural gate of §12.3 step 5 does not exist yet (G12.8: the Austral side
 reports `ExitCode`, success or failure, so there is no value to compare), and

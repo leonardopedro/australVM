@@ -139,23 +139,31 @@ or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 The net layer refuses an `if` body (row 10), so the CPS lowering is the only
 layer that sees it. `scripts/llm-translate cps` lowers both modules with
 `--use-cps-jit --emit-cps-only`, reads each function's body from the compiler's
-`CPS_DEBUG` text, and requires the two bodies to be equal:
+`CPS_DEBUG` text, and requires the two bodies to be equal — and the two whole
+lowerings too:
 
 ```sh
 ./scripts/llm-translate cps \
-  --reference examples/rust-translate/IfBranch.aum \
-  --candidate examples/rust-translate/IfSame.aum \
+  --reference examples/rust-translate/IfSame.aum \
+  --candidate examples/rust-translate/IfRenamed.aum \
   --function choose
-# [pass] …IfSame.aum: choose lowers to the same CPS body as in …IfBranch.aum
+# [pass] …IfRenamed.aum: choose lowers to the same CPS body as in …IfSame.aum, and both modules lower identically
 #        let _t132 = (n < 2); skip; if _t132 { return 1 } else { return 2 }
 ```
 
-The text is comparable across modules: two modules with different names were
-measured to print the same body, temporary names included. The check is
+The whole-lowering half was measured on the gate as first written: a candidate
+whose `choose` was identical and whose `main` called it with `4` instead of `3`
+had the same body and passed a body-only check. `IfOther.aum` is that fixture
+and row 22 requires it to fail, naming the line that differs outside the
+compared function. `IfRenamed.aum` is `IfSame.aum` under another module name,
+so the module name is not part of the comparison.
+
+The text is comparable across modules: the module name does not enter it, and
+temporary names are unchanged by a rename. The check is
 structural equality, so an equivalent `if` written another way reads as
 different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
-0 means equal, 1 means different, 2 means a module did not lower or has no such
-function.
+0 means equal, 1 means different (body, or the rest of the module), 2 means a
+module did not lower or has no such function.
 
 ## The trap pair (G12.5)
 
@@ -184,7 +192,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twenty-one rows over the fixtures, no model involved
+# the whole selftest: twenty-two rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
