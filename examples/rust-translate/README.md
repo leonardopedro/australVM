@@ -20,24 +20,29 @@ only when three gates agree.
 | `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
 | `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
 | `IfChoose.aum` | the same `choose` in the `let` + `return (if … then … else …)` form, for the `coreir` differential |
+| `IfExpr.rs` / `IfExpr.aum` | the expression-`if` pair for the `rust-cps` differential (typed parameters so the compiler accepts the reference) |
+| `LetSum.rs` / `LetSum.aum` | the `let` pair for the `rust-cps` differential |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
 | `TuplePair.aum` | the same pair in the `Tag200(y, x)` wire form, for the `coreir` differential |
+| `TuplePairCps.aum` | the same pair as a compiler-valid union, for the `rust-cps` differential |
 | `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
 | `BumpMut.rs` | the G12.7 `&mut i64` fixture: one `&mut i64` parameter read as the returned `(i64, i64)` pair |
 | `BumpMut.aum` | the same returned pair in the `Tag200` wire form, for the `coreir` differential |
+| `BumpMutCps.aum` | the same pair as a compiler-valid union, for the `rust-cps` differential |
 | `MutWrong.rs` | the G12.7 control: a second `&mut` parameter the reader refuses as `parameter` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
 `AddPair.rs` has a Rust→CoreIR lowering in `../unfer/logos` (`rust_front`, M2 of
-§12) but no lowering to the compiler's CPS yet. On this side a MIR reader
-(`scripts/llm-translate mir`) names the ops of a Rust body (arithmetic, the `if`
-shape, the tuple return) and refuses any other construct, so the Rust file is
-read rather than quoted, and `coreir` (below) lowers it through logos and
-compares the normal form with the Austral reference. `AddPair.aum` stays the
-human-authored ground truth the gates compare against.
+§12) and a Rust→CPS lowering built from it (`logos rust-cps`). On this side a
+MIR reader (`scripts/llm-translate mir`) names the ops of a Rust body
+(arithmetic, the `if` shape, the tuple return) and refuses any other construct,
+so the Rust file is read rather than quoted; `coreir` and `rust-cps` (below)
+lower it through logos and compare it with the Austral reference and with the
+compiler's own CPS lowering. `AddPair.aum` stays the human-authored ground
+truth the gates compare against.
 
 ## The three gates
 
@@ -187,8 +192,8 @@ The binary is found through
 `UNFER_LOGOS_BIN`, else `../unfer/target/{release,debug}/logos`; without it the
 rows are `[gap]`, and the subcommand exits 2. A changed operator is refused
 with both normal forms shown (row 29). This compares the Rust front end with
-the Austral one, not with the compiler's CPS lowering: that lowering and the
-differential against it are still missing.
+the Austral one; the differential against the compiler's CPS lowering is
+`rust-cps` (below).
 
 `run` uses the same comparison as its stage 0c, before the generator is called.
 An agreeing pair is recorded in `reference_gate` as `equivalent`; a pair that
@@ -196,6 +201,34 @@ lowers to different normal forms stops the run with exit 1 before any candidate
 is written (row 31); and a host without the logos binary or a reference the
 logos parser cannot read records `not covered` (rows 32 and 23), the same way
 `behavioural_gate` records what the loop cannot compare.
+
+## The Rust→CPS lowering (`rust-cps`)
+
+`logos rust-cps FILE.rs --entry NAME` composes the Rust→CoreIR lowering with a
+CoreIR→CPS lowering and prints the body in the compiler's own CPS text shape.
+`scripts/llm-translate rust-cps --rust … --austral … --function …` compares
+that body with the compiler's `CPS_DEBUG` body for the Austral reference:
+
+```sh
+./scripts/llm-translate rust-cps \
+  --rust examples/rust-translate/BumpMut.rs \
+  --austral examples/rust-translate/BumpMutCps.aum \
+  --function bump
+# [pass] …BumpMut.rs: bump lowers to the same CPS body as …BumpMutCps.aum: let v1 = 0; v1 = (x + y); return __union_new(24, 0, v1, v1)
+```
+
+The conventions are the compiler's, measured on its `CPS_DEBUG` output: a
+local is declared zeroed and assigned (`let s = 0; s = (x + y);`), an expression
+`if` is `__if_expr(cond, yes, no)`, the returned pair is
+`__union_new(24, 0, a, b)` (two fields, first case), and linearity's
+`Clone`/`Drop` nodes are erased because CPS variables are not linear. The two
+bodies are compared literally after renaming the locals bound by `let`, since
+the Rust lowering picks its own names (`__x__1` for the `&mut` pair) while the
+compiler prints the Austral source's names; parameters must match by name.
+Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
+`&mut i64` pair, and row 46 changes `x + y` to `x - y` in the reference and
+expects the refusal with both bodies shown. A `rust-cps` comparison needs both
+`logos` and `austral`; a missing either is exit 2, `[gap]`.
 
 ## The CPS pair (G12.9)
 
@@ -271,7 +304,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: forty rows over the fixtures, no model involved
+# the whole selftest: forty-six rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

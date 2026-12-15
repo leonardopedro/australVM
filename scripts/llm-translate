@@ -24,6 +24,7 @@
 #   scripts/llm-translate mir --rust FILE [--function NAME] [--rustc PATH]
 #   scripts/llm-translate cps --reference FILE --candidate FILE --function NAME
 #   scripts/llm-translate coreir --rust FILE --austral FILE --function NAME
+#   scripts/llm-translate rust-cps --rust FILE --austral FILE --function NAME
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
@@ -1157,9 +1158,106 @@ cmd_coreir() {
     return 1
 }
 
+# ── rust-cps ────────────────────────────────────────────────────────────────
+#
+# M2's Rust→CPS lowering: logos lowers the Rust source to CoreIR and then to
+# the CPS body text the compiler's `CpsGen.string_of_stmt` prints (CPS_DEBUG
+# shape), and the compiler lowers the Austral reference to its own CPS body.
+# The two bodies must match after renaming the locals bound by `let`: the Rust
+# lowering picks its own local names (`__x__1` for the `&mut` pair) while the
+# compiler prints the Austral source's names. Everything else is compared
+# literally — the same lowering conventions (zeroed local + assignment,
+# `__if_expr`, `__union_new(24, 0, a, b)`, Clone/Drop erased) are the point.
+
+normalize_cps_body() { # body text -> text with `let` locals renamed in order
+    printf '%s\n' "$1" | awk '
+    function is_start(c) { return c ~ /[A-Za-z_]/ }
+    function is_ident(c) { return c ~ /[A-Za-z0-9_]/ }
+    {
+        line = $0; out = ""; i = 1; n = length(line); next_bind = 0
+        while (i <= n) {
+            c = substr(line, i, 1)
+            if (is_start(c)) {
+                j = i
+                while (j <= n && is_ident(substr(line, j, 1))) j++
+                w = substr(line, i, j - i)
+                if (w == "let") {
+                    out = out w; next_bind = 1
+                } else if (next_bind) {
+                    if (!(w in map)) { count++; map[w] = "v" count }
+                    out = out map[w]; next_bind = 0
+                } else if (w in map) {
+                    out = out map[w]
+                } else {
+                    out = out w
+                }
+                i = j
+            } else {
+                if (c != " " && c != "\t") next_bind = 0
+                out = out c; i++
+            }
+        }
+        print out
+    }'
+}
+
+cmd_rust_cps() {
+    local rust='' austral='' function=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral reference: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+
+    local logos_bin
+    logos_bin=$(find_logos) \
+        || gap "no logos binary: the Rust->CPS lowering cannot run (set UNFER_LOGOS_BIN)"
+    local rust_body rc
+    rust_body=$("$logos_bin" rust-cps "$rust" --entry "$function" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        gap "logos could not lower the Rust source to CPS: $rust_body"
+    fi
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the CPS lowering cannot run"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+    local work ref_body n_rust n_ref
+    work=$(mktemp -d)
+    ref_body=$(cps_body "$austral" "$function" "$work/ref")
+    rc=$?
+    rm -rf "$work"
+    if [ "$rc" -ne 0 ]; then
+        gap "the Austral reference has no CPS body for $function (above)"
+    fi
+    n_rust=$(normalize_cps_body "$rust_body")
+    n_ref=$(normalize_cps_body "$ref_body")
+    if [ "$n_rust" = "$n_ref" ]; then
+        printf '[pass] %s: %s lowers to the same CPS body as %s: %s\n' \
+            "$rust" "$function" "$austral" "$n_ref"
+        return 0
+    fi
+    printf '[FAIL] %s: %s lowers to a different CPS body than %s\n' \
+        "$rust" "$function" "$austral"
+    printf '       rust:    %s\n' "$n_rust"
+    printf '       austral: %s\n' "$n_ref"
+    return 1
+}
+
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Forty rows, each a property of the loop rather than of a model: a missing
+# Forty-six rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1187,7 +1285,9 @@ cmd_coreir() {
 # routed to the CPS gate rather than stopped as a gap, and its swapped-arms
 # control refused there; and the differential over M2's tuple pair (the
 # `(i64, i64)` return and the `&mut i64` pair compared through `coreir`, with a
-# swapped pair refused).
+# swapped pair refused), and the Rust->CPS lowering against the compiler on the
+# same function (`rust-cps`: straight-line, expression if, let, tuple return
+# and the `&mut i64` pair, with a changed operator refused).
 
 SELFTEST_FAIL=0
 
@@ -1215,9 +1315,15 @@ cmd_selftest() {
     local tuple_rust="$fixtures/TuplePair.rs"
     local tuple_wrong="$fixtures/TupleWrong.rs"
     local tuple_ref="$fixtures/TuplePair.aum"
+    local tuple_cps="$fixtures/TuplePairCps.aum"
     local mut_rust="$fixtures/BumpMut.rs"
     local mut_wrong="$fixtures/MutWrong.rs"
     local mut_ref="$fixtures/BumpMut.aum"
+    local mut_cps="$fixtures/BumpMutCps.aum"
+    local if_expr_rust="$fixtures/IfExpr.rs"
+    local if_expr="$fixtures/IfExpr.aum"
+    local let_rust="$fixtures/LetSum.rs"
+    local let_ref="$fixtures/LetSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -1243,6 +1349,12 @@ cmd_selftest() {
     [ -r "$mut_rust" ] || die 2 "missing fixture: $mut_rust"
     [ -r "$mut_wrong" ] || die 2 "missing fixture: $mut_wrong"
     [ -r "$mut_ref" ] || die 2 "missing fixture: $mut_ref"
+    [ -r "$tuple_cps" ] || die 2 "missing fixture: $tuple_cps"
+    [ -r "$mut_cps" ] || die 2 "missing fixture: $mut_cps"
+    [ -r "$if_expr_rust" ] || die 2 "missing fixture: $if_expr_rust"
+    [ -r "$if_expr" ] || die 2 "missing fixture: $if_expr"
+    [ -r "$let_rust" ] || die 2 "missing fixture: $let_rust"
+    [ -r "$let_ref" ] || die 2 "missing fixture: $let_ref"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1709,7 +1821,7 @@ cmd_selftest() {
             done
         fi
         if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
-            st_gap "rows 27-31, 34-35, 38-40 not made: no logos binary (set UNFER_LOGOS_BIN)"
+            st_gap "rows 27-31, 34-35, 38-46 not made: no logos binary (set UNFER_LOGOS_BIN)"
         else
             # 27. M2's differential check: the Rust reference is lowered, not
             #     only named, and its normal form matches the Austral
@@ -1793,6 +1905,80 @@ cmd_selftest() {
             else
                 st_no "coreir control: expected exit 1 naming Tag200(x, y) (rc=$rc)"
                 printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            if [ -x "$austral" ]; then
+                # 41. M2's Rust->CPS lowering against the compiler on the same
+                #     function: the straight-line body reads identically.
+                out=$("$SELF" rust-cps --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair lowers to the same CPS body as .*AddPair.aum: return (x + y)'; then
+                    st_ok "rust-cps: the straight-line body lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming return (x + y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 42. The expression `if` fragment: Rust Ite and the compiler's
+                #     `__if_expr` agree on the condition and both arms.
+                out=$("$SELF" rust-cps --rust "$if_expr_rust" --austral "$if_expr" --function choose 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*IfExpr.rs: choose lowers to the same CPS body as .*IfExpr.aum: return __if_expr((n < 2), one, two)'; then
+                    st_ok "rust-cps: an expression if lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming __if_expr((n < 2), one, two) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 43. A `let`: both sides declare the local zeroed, assign it,
+                #     and read it; the local name is normalised because the Rust
+                #     lowering and the Austral source pick different names.
+                out=$("$SELF" rust-cps --rust "$let_rust" --austral "$let_ref" --function double 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LetSum.rs: double lowers to the same CPS body as .*LetSum.aum: let v1 = 0; v1 = (x + y); return (v1 \* 2)'; then
+                    st_ok "rust-cps: a let lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming let v1 = 0; v1 = (x + y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 44. The tuple return: Rust's `(y, x)` and the compiler's union
+                #     constructor are the same `__union_new(24, 0, y, x)` call.
+                out=$("$SELF" rust-cps --rust "$tuple_rust" --austral "$tuple_cps" --function swap_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair lowers to the same CPS body as .*TuplePairCps.aum: return __union_new(24, 0, y, x)'; then
+                    st_ok "rust-cps: a tuple return lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming __union_new(24, 0, y, x) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 45. The `&mut i64` pair: Clone/Drop are erased in CPS, so both
+                #     sides read the returned pair with the new value twice.
+                out=$("$SELF" rust-cps --rust "$mut_rust" --austral "$mut_cps" --function bump 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump lowers to the same CPS body as .*BumpMutCps.aum: let v1 = 0; v1 = (x + y); return __union_new(24, 0, v1, v1)'; then
+                    st_ok "rust-cps: the &mut i64 pair lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming let v1 = 0; ... __union_new(24, 0, v1, v1) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 46. The control: one operator changed in the Austral reference
+                #     is a different CPS body and must be reported with both.
+                sed 's/x + y/x - y/' "$ref" > "$tmp/cps-sub.aum"
+                out=$("$SELF" rust-cps --rust "$rust" --austral "$tmp/cps-sub.aum" --function add_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'austral: return (x - y)'; then
+                    st_ok "rust-cps control: a changed operator is a different CPS body, with both shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming return (x - y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+            else
+                st_gap "rows 41-46 not made: the compiler and logos are both needed"
             fi
 
             # 30. G12.10 wired into `run`: before the generator is called, the
@@ -1906,6 +2092,7 @@ case ${1:-} in
     cps) shift; cmd_cps "$@" ;;
     mir) shift; cmd_mir "$@" ;;
     coreir) shift; cmd_coreir "$@" ;;
+    rust-cps) shift; cmd_rust_cps "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

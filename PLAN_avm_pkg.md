@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, forty-row
+  shipped the loop and three gates for one fragment (`§12.1b`, forty-six-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3377,17 +3377,17 @@ same-architecture Linux kernel instead of a device.
 ## §12 Rust ↔ AustralVM translation, LLM-assisted and net-checked
 
 **Status (2026-12-15): the loop and its three gates are shipped for one
-fragment; the Rust→CoreIR lowering exists in `../unfer/logos`, the CPS lowering
-is not built.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a forty-row
+fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
+`scripts/llm-translate` and
+`examples/rust-translate/` implement §12.3's loop and pass a forty-six-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
 `rustc -Zunpretty=mir`: its arithmetic, its `if` shape, its tuple return and
 its one `&mut i64` parameter are named, and any
 other construct — a `loop`, a `match`, a call — is refused (G12.7). The Rust
-source is also lowered to CoreIR and compared with the Austral reference
-(G12.10); its lowering to CPS is still missing.
+source is also lowered to CoreIR and to CPS and compared with the Austral
+reference and with the compiler's CPS lowering (G12.10).
 The generic sketch this adapts treats the model as an untrusted code generator
 and a normal-form comparison as the oracle. Those two roles are kept. Its
 mechanisms are not, because this tree already has better ones for the same
@@ -3474,9 +3474,10 @@ The three gates, in order:
   (G12.9), skips the closed-value gate as `not-covered`, and does not need the
   net oracle at all.
 
-`scripts/llm-translate selftest` — forty rows, all `[pass]` on this host
-(rows 27–31, 34–35 and 38–40 need the `../unfer` `logos` binary; they are `[gap]` on a host without
-it, and rows 32–33 name an absent one on purpose):
+`scripts/llm-translate selftest` — forty-six rows, all `[pass]` on this host
+(rows 27–31, 34–35 and 38–46 need the `../unfer` `logos` binary, and rows 41–46
+also need `austral`; they are `[gap]` on a host without them, and rows 32–33
+name an absent one on purpose):
 
 | row | what it pins |
 |---|---|
@@ -3520,6 +3521,12 @@ it, and rows 32–33 name an absent one on purpose):
 | 38 | G12.10 tuple return: `TuplePair.rs` and `TuplePair.aum` lower to the same `Tag200(y, x)` normal form through `coreir` |
 | 39 | G12.10 `&mut i64` pair: `BumpMut.rs` and `BumpMut.aum` lower to the same `Tag200((Add64 …), (Add64 …))` normal form through `coreir` |
 | 40 | G12.10 control: the tuple with its elements swapped (`Tag200(x, y)`) is reported different, with both normal forms shown |
+| 41 | G12.10 `rust-cps`: `AddPair.rs` lowers to the same CPS body as the compiler lowers `AddPair.aum` to (`return (x + y)`) |
+| 42 | G12.10 `rust-cps`: the expression `if` pair agrees (`return __if_expr((n < 2), one, two)`) |
+| 43 | G12.10 `rust-cps`: the `let` pair agrees after `let`-local renaming (`let v1 = 0; v1 = (x + y); return (v1 * 2)`) |
+| 44 | G12.10 `rust-cps`: the tuple return agrees (`__union_new(24, 0, y, x)`) |
+| 45 | G12.10 `rust-cps`: the `&mut i64` pair agrees with Clone/Drop erased (`let v1 = 0; v1 = (x + y); return __union_new(24, 0, v1, v1)`) |
+| 46 | G12.10 `rust-cps` control: a changed operator in the Austral reference (`x - y`) is reported different, with both CPS bodies shown |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3604,8 +3611,19 @@ chain linearity needs for two uses, so they compare the same CoreIR term the
 Rust lowering builds. `IfChoose.aum` is the `if` reference in the `let` + `return (if … then … else …)` form, which `austral
 compile` accepts and the logos parser reads. The same check runs inside `run`
 as stage 0c (rows 30–32, 34–35), so a candidate is not verified against a reference
-that contradicts the Rust source. The lowering is M2's Rust→CoreIR half only:
-no CPS lowering exists, so nothing here compares with the compiler's output.
+that contradicts the Rust source.
+
+The CPS half of that lowering is `scripts/llm-translate rust-cps` (G12.10,
+rows 41–46): `logos rust-cps` composes the Rust→CoreIR lowering with a
+CoreIR→CPS lowering and prints the body in the compiler's `CPS_DEBUG` shape;
+the gate compares that text with the compiler's own CPS body for the Austral
+reference, after renaming `let`-bound locals. The conventions are measured on
+the compiler's output: locals are zeroed then assigned, an expression `if` is
+`__if_expr`, the returned pair is `__union_new(24, 0, a, b)`, and linearity's
+`Clone`/`Drop` are erased in CPS. The compiler-valid references are
+`IfExpr.aum`, `LetSum.aum`, `TuplePairCps.aum` and `BumpMutCps.aum`; row 46
+changes an operator and requires both bodies shown. The loop's own body gate
+still compares a human-written candidate module, not this lowering.
 
 The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
 that already built `austral` and the pinned `dnx-verify`) runs
@@ -3682,7 +3700,7 @@ a message, not a value. The record says so in `behavioural_gate`.
 | milestone | content | status |
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
-| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. Since 2026-12-15 the Rust→CoreIR half exists on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name; it also lowers one `&mut i64` parameter as the returned `(i64, i64)` pair (`*x` reads the current value, `*x = EXPR;` rebinds it, a write inside an `if` arm is refused), and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's.   A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, including the tuple return and `&mut i64` pair (rows 38–40), and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The lowering to CPS and the differential against the compiler are still missing; the reader means the Rust side is measured, not that it is translated |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **built 2026-12-15 for the bounded subset**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. The Rust→CoreIR half is on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name; it also lowers one `&mut i64` parameter as the returned `(i64, i64)` pair (`*x` reads the current value, `*x = EXPR;` rebinds it, a write inside an `if` arm is refused), and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's.   A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, including the tuple return and `&mut i64` pair (rows 38–40), and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The Rust→CPS half is `logos rust-cps` and `scripts/llm-translate rust-cps` (G12.10, rows 41–46): the Rust lowering's body text is compared with the compiler's own CPS body for the compiler-valid Austral reference (straight-line, expression `if`, `let`, tuple return, `&mut i64` pair; `let`-local names renamed on both sides), with a changed operator refused. The `run` loop still compares a human-written reference module and has not been run with a model |
 | M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2, and its behavioural gate depends on G12.8's output channel |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
@@ -3765,8 +3783,14 @@ belongs here as `scripts/llm-translate` with its fixtures under
   `rust_front` lowering in `../unfer/logos`) over both sources and requires the
   two CoreIR normal forms to match by UNF hash plus the isomorphism witness.
   `IfChoose.aum` is the `if` reference in the `let` + `return (if … then … else
-  …)` form that both `austral` and the logos parser accept. Nothing is claimed
-  about the compiler's CPS lowering; this compares the two front ends.
+  …)` form that both `austral` and the logos parser accept. This compares the
+  two CoreIR front ends; the Rust→CPS lowering and its differential against the
+  compiler's CPS body are `scripts/llm-translate rust-cps` (rows 41–46), which
+  composes `logos rust-cps` with the compiler's `CPS_DEBUG` body for
+  `AddPair.aum`, `IfExpr.aum`, `LetSum.aum`, `TuplePairCps.aum` and
+  `BumpMutCps.aum`, comparing after renaming `let`-bound locals (the Rust
+  lowering picks its own local names). Row 46 changes an operator and expects
+  both bodies shown; a missing `logos` or `austral` is exit 2, `[gap]`.
   `run` calls the same comparison as its stage 0c, before the generator: an
   agreeing pair is recorded in `reference_gate` as `equivalent`, a pair that
   disagrees stops the run (exit 1) before any candidate is written, and a host
@@ -3776,7 +3800,8 @@ belongs here as `scripts/llm-translate` with its fixtures under
   31 is the same disagreement through `run`, row 32 records the missing binary,
   and row 33 pins it as a gap for `coreir`. Rows 38–40 extend the differential
   to M2's tuple pair: `TuplePair.aum` and `BumpMut.aum` match the Rust lowering
-  on `Tag200` terms, and a swapped pair is refused (row 40). The binary is found through
+  on `Tag200` terms, and a swapped pair is refused (row 40). Rows 41–46 are the
+  Rust→CPS differential against the compiler, described above. The binary is found through
   `UNFER_LOGOS_BIN` or `../unfer/target/{release,debug}/logos`.*
 * **G12.9** an `if` body is compared one layer below the nets: `scripts/llm-translate
   cps --reference … --candidate … --function …` lowers both modules with
@@ -3812,11 +3837,14 @@ two bodies agree in that fragment and the candidate compiles linearly. G12.7
 reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
 is one arithmetic op or one `if`, not that any net describes it. The CoreIR
 lowering of that fragment exists in `../unfer/logos` (`rust_front.rs`, 2026-12-15)
-for the same shapes, but `run` does not call it and no CPS lowering exists yet,
-so the loop still compares a human-written reference module. `coreir` (G12.10)
-puts the Rust source and that reference through `logos iso-rust` and compares
-their normal forms, which checks the lowering exists and agrees with the
-Austral reference, not that the compiler's CPS is reproduced. Loops,
+for the same shapes, and `coreir` (G12.10) puts the Rust source and that
+reference through `logos iso-rust` to compare their normal forms. `rust-cps`
+composes that lowering with a CoreIR→CPS lowering and compares the body with
+the compiler's own CPS body (`IfExpr.aum`, `LetSum.aum`, `TuplePairCps.aum`,
+`BumpMutCps.aum`) after renaming `let`-bound locals. That checks the bounded
+fragment's lowering against the compiler, but the loop's `run` stage still
+compares a human-written reference module, not the Rust lowering's output, and
+no model has been run. Loops,
 `u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
 the reader and refused by the net layer; G12.9 compares it one layer down, at
 the CPS lowering, over the whole module's lowering, and that comparison is

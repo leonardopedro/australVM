@@ -1,0 +1,15 @@
+module body TuplePairCps is
+    union Pair: Free is
+        case Mk is
+            a: Int64;
+            b: Int64;
+    end;
+
+    function swap_pair(x: Int64, y: Int64): Pair is
+        return Mk(a => y, b => x);
+    end;
+
+    function main(): Int64 is
+        return 0;
+    end;
+end module body.
