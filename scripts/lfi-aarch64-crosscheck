@@ -197,7 +197,8 @@ disassemble() {
             # `asr #0`), a variable shift by zero or `ror #0`, `csel` with
             # both sources the same register, and any conditional select whose
             # condition is `al`/`nv` (which copies the first source whatever
-            # the second is). A zero source writes no provenance.
+            # the second is), and a multiply-add/sub with a zero multiplicand
+            # (which copies its addend). A zero source writes no provenance.
             copy_dst = ""; copy_src = ""
             # An optional shift after a three-operand form prints as two more
             # tokens (`lsl`, `#3`); only an explicit nonzero amount is a shift.
@@ -235,6 +236,15 @@ disassemble() {
                        $(k + 3) ~ /^[xw][0-9]+,$/ &&
                        ($(k + 4) == "al" || $(k + 4) == "nv")) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m ~ /^(madd|msub|smaddl|smsubl|umaddl|umsubl)$/ &&
+                       $(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 2) ~ /^[xw][0-9]+,$/ || zero($(k + 2))) &&
+                       ($(k + 3) ~ /^[xw][0-9]+,$/ || zero($(k + 3))) &&
+                       $(k + 4) ~ /^[xw][0-9]+,?$/ &&
+                       (zero($(k + 2)) || zero($(k + 3))) && !zero($(k + 4))) {
+                # A zero multiplicand makes the product zero, so the addend
+                # (the fourth operand) is copied to the destination.
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 4))
             } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
                        ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)) || $(k + 3) ~ /^#0x?0?,?$/)) {
                 if ($(k + 3) ~ /^#0x?0?,?$/) {

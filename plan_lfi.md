@@ -1577,6 +1577,24 @@ Done (elevated, 2026-12-05):
   reads **compared=50 clean=11 forbidden=37 leaves=2 skipped=3 mismatched=0**
   (39 fixtures blinded) with the four aarch64 real cells still clean. The same
   L4 shape check pins the new mask, condition check and the two fixture names.
+- **L4 (a zero multiplicand copies the addend, 2026-12-15):** in the
+  data-processing (3 source) multiply-add/sub group, a zero multiplicand (Rn or
+  Rm = the zero register) makes the product zero, so `madd`/`msub` and the long
+  `smaddl`/`smsubl`/`umaddl`/`umsubl` copy their addend Ra whatever the other
+  factor is. Measured on the aarch64 host: all six returned the addend's value
+  (`0x1234`) in 64-bit and 32-bit forms, in both zero-operand positions, while
+  the high-half multiplies `smulh`/`umulh` returned zero with a zero factor.
+  The copy pass now decodes that group with op31 in `{0, 1, 5}` (the last two
+  only in the 64-bit form) and a zero Rn or Rm. The alias test now holds
+  **sixty-seven** encodings and the near-miss test **twenty-seven** (a nonzero
+  product, a zero addend and both high-half multiplies added).
+  `lfi-verify --selftest` holds **55 cases (10 admitted, 45 refused)** with the
+  fixtures `branch-through-a-multiply-add-copy-of-the-arena-base` and
+  `store-through-a-multiply-sub-copy-of-the-arena-base`. The crosscheck's own
+  decoder follows the same rule, so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=52 clean=11 forbidden=39 leaves=2 skipped=3 mismatched=0**
+  (41 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the new mask, op31 condition and the two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

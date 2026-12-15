@@ -459,6 +459,15 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-multiply-add-copy-of-the-arena-base",
+            "aarch64",
+            // madd x5, x20, xzr, x21; br x5 (a zero factor copies the addend)
+            &[BTI_C, 0x9B1F_5685, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "store-through-a-conditional-select-copy-of-the-arena-base",
             "aarch64",
             // csel x5, x21, x21, eq; str x5, [x0]
@@ -472,6 +481,15 @@ fn fixtures() -> Vec<Fixture> {
             "aarch64",
             // csneg x5, x21, x20, nv; str x5, [x0] (the condition is always true)
             &[BTI_C, 0xDA94_F6A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-multiply-sub-copy-of-the-arena-base",
+            "aarch64",
+            // msub x5, xzr, x20, x21; str x5, [x0] (a zero factor copies the addend)
+            &[BTI_C, 0x9B14_D7E5, 0xF900_0005],
             vec![],
             vec![],
             Expect::Refuse("contains a store of x"),

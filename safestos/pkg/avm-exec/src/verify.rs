@@ -764,6 +764,31 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
+    // Data processing (3 source) multiply-add/sub: `madd`/`msub` and the
+    // long `smaddl`/`smsubl`/`umaddl`/`umsubl` compute `Ra ± Rn * Rm`. A zero
+    // multiplicand (Rn or Rm = 31, the zero register) makes the product zero,
+    // so the instruction copies Ra whatever the other factor is. The high-half
+    // multiplies (`smulh`/`umulh`) have no addend and are not this shape; their
+    // Ra field is the zero register, so with a zero factor they write zero.
+    if word & 0x7F00_0000 == 0x1B00_0000 {
+        let op31 = (word >> 21) & 7;
+        let wide = word & 0x8000_0000 != 0;
+        if op31 == 0 || (wide && (op31 == 1 || op31 == 5)) {
+            let rn = (word >> 5) & 0x1F;
+            let rm = (word >> 16) & 0x1F;
+            if rn == 31 || rm == 31 {
+                let ra = (word >> 10) & 0x1F;
+                return Some(if ra == 31 {
+                    Effect::Writes { dst }
+                } else {
+                    Effect::Copy {
+                        dst,
+                        src: ra as usize,
+                    }
+                });
+            }
+        }
+    }
     // `extr xd, xn, xm, #0` extracts the whole low register of the pair, so it
     // copies xm whatever xn is (`ror #0` is the same when both are the same).
     // N must match the width (sf) and the lsb must be 0.
@@ -1333,8 +1358,9 @@ mod tests {
     /// operands (`and`/`ands`/`orr xd, xn, xn`), the variable shifts by zero,
     /// `csel` with both sources the same register, `al`/`nv` conditional
     /// selects in all four operations (which copy the first source whatever
-    /// the second is), and `extr`/`ror #0` (which copies the second source,
-    /// whatever the first is). Each encoding is assembled with
+    /// the second is), a multiply-add/sub with a zero multiplicand (which
+    /// copies its addend), and `extr`/`ror #0` (which copies the second
+    /// source, whatever the first is). Each encoding is assembled with
     /// `aarch64-linux-gnu-as` and read back with `objdump`.
     #[test]
     fn a_copy_alias_is_followed_to_a_branch_and_a_store() {
@@ -1393,6 +1419,19 @@ mod tests {
             0xDA94_F6A5,    // csneg x5, x21, x20, nv
             0x1A94_E2A5,    // csel w5, w21, w20, al
             0x5A94_F6A5,    // csneg w5, w21, w20, nv
+            0x9B1F_5685,    // madd x5, x20, xzr, x21
+            0x9B14_57E5,    // madd x5, xzr, x20, x21
+            0x9B1F_D685,    // msub x5, x20, xzr, x21
+            0x9B14_D7E5,    // msub x5, xzr, x20, x21
+            0x1B1F_5685,    // madd w5, w20, wzr, w21
+            0x1B14_57E5,    // madd w5, wzr, w20, w21
+            0x9B3F_5685,    // smaddl x5, w20, wzr, x21
+            0x9B34_57E5,    // smaddl x5, wzr, w20, x21
+            0x9B3F_D685,    // smsubl x5, w20, wzr, x21
+            0x9BBF_5685,    // umaddl x5, w20, wzr, x21
+            0x9BB4_57E5,    // umaddl x5, wzr, w20, x21
+            0x9BBF_D685,    // umsubl x5, w20, wzr, x21
+            0x9B1F_57E5,    // madd x5, xzr, xzr, x21
         ];
         for alias in aliases {
             // alias; br x5
@@ -1462,6 +1501,10 @@ mod tests {
             0xDA95_06A5,    // csneg x5, x21, x21, eq (prints as cneg)
             0x9A95_E3E5,    // csel x5, xzr, x21, al (zero source)
             0x9A95_F7E5,    // csinc x5, xzr, x21, nv (zero source)
+            0x9B14_5685,    // madd x5, x20, x20, x21 (nonzero product)
+            0x9B15_7E85,    // madd x5, x20, x21, xzr (zero addend)
+            0x9B5F_7E85,    // smulh x5, x20, xzr (high half is zero)
+            0x9BDF_7E85,    // umulh x5, x20, xzr (high half is zero)
             0x8A35_02A5,    // bic x5, x21, x21 (zero)
             0xCA15_02A5,    // eor x5, x21, x21 (zero)
         ] {

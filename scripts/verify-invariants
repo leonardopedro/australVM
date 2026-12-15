@@ -5159,11 +5159,16 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"store-through-an-extended-zero-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-an-al-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-through-an-nv-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-multiply-add-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-multiply-sub-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x7FE0_0C00 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3FE0_0800 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'let cond = (word >> 12) & 0xF;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'cond == 0xE || cond == 0xF' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x7F00_0000 == 0x1B00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let op31 = (word >> 21) & 7;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'op31 == 0 || (wide && (op31 == 1 || op31 == 5))' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0x1380_0000 | (((word >> 31) & 1) << 22)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
