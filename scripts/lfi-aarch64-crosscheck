@@ -222,7 +222,7 @@ disassemble() {
             # value of that register, so the scan decodes them too and this
             # side; only the 64-bit `str`/`stur` through `sp` is a slot there,
             # which is why a narrowed store to `sp` is still read here.
-            store_word = (m == "str" || m == "stur" || m == "stp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr")
+            store_word = (m == "str" || m == "stur" || m == "stp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
             slot_store = slot_base && (m == "str" || m == "stur")
             if (store_word && !slot_store) {
                 # `stxr`/`stlxr` name a status register first and the stored
@@ -257,6 +257,22 @@ disassemble() {
                     src = $j; sub(/,/, "", src)
                     if (src ~ /^w[0-9]+$/) src = "x" substr(src, 2)
                     if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                }
+            }
+            # The 64-byte stores write the eight registers starting at the
+            # operand that names the base (operand 1 for `st64b`, operand 2 for
+            # `st64bv` and `st64bv0`; operand 1 there is the status result,
+            # which is written, not stored). Its load twin `ld64b` is not in
+            # this list.
+            if (m == "st64b" || m == "st64bv" || m == "st64bv0") {
+                base_op = (m == "st64b") ? k + 1 : k + 2
+                src = $base_op; sub(/,/, "", src)
+                if (src ~ /^x[0-9]+$/) {
+                    start = substr(src, 2) + 0
+                    for (j = 0; j < 8; j++) {
+                        r = "x" ((start + j) % 32)
+                        if (r == "x21" || r == "x18" || (r in copy)) bad = 1
+                    }
                 }
             }
             # A direct branch prints its target as a bare hex operand

@@ -5093,12 +5093,17 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"store-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-narrowed-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordered-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn block_store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"store-release-unprivileged-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-64-byte-block-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-exclusive-pair-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-atomic-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-compare-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordinary-value-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'word & 0x3F20_0C00 == 0x3820_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FE0_0C00 == 0x1900_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_CC00 == 0xF820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

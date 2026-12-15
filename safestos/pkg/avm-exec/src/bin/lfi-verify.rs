@@ -477,6 +477,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("contains a store of x"),
         ),
         single(
+            "store-release-unprivileged-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stlur x5, [x0, #8]
+            &[BTI_C, 0xAA15_03E5, 0xD900_8005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-64-byte-block-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; st64b x0, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF83F_9000],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "store-exclusive-pair-arena-base-to-memory",
             "aarch64",
             // mov x5, x21; stxp w6, x5, x7, [x0]

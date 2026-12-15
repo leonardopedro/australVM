@@ -420,31 +420,47 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // into a register the branch check above cannot see. So the
                 // store itself is the last place it can be refused, and it is:
                 // `str`/`stur` in every addressing form and size (byte,
-                // half-word, 32- and 64-bit) and the store pair are decoded
-                // far enough to name the registers they write to memory.
-                if let Some((first, pair)) = store_sources(word) {
-                    if !matches!(effect(word), Some(Effect::StoreStack { .. })) {
-                        let state = states[index].unwrap_or(State::empty());
-                        for src in std::iter::once(first).chain(pair) {
-                            // The register itself, or the register it copied.
-                            let (named, copy) = match state.regs[src] {
-                                Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
-                                None => (src as u32, None),
-                            };
-                            let Some(why) = named_register(named) else {
-                                continue;
-                            };
-                            let copied = match copy {
-                                Some(copied_at) => {
-                                    format!(": it was copied from x{named} at offset {copied_at}")
-                                }
-                                None => String::new(),
-                            };
-                            return Err(refuse(format!(
-                                "{} contains a store of x{src} at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and a store anywhere but the `sp`-relative slot this scan follows would let a later load branch to it",
-                                owner(offset)
-                            )));
+                // half-word, 32- and 64-bit), the store pair, the exclusive
+                // and atomic stores, the unprivileged-release `stlur` and the
+                // 64-byte `st64b` family are decoded far enough to name the
+                // registers they write to memory.
+                if !matches!(effect(word), Some(Effect::StoreStack { .. })) {
+                    let mut sources = [0usize; 10];
+                    let mut count = 0;
+                    if let Some((first, pair)) = store_sources(word) {
+                        sources[count] = first;
+                        count += 1;
+                        if let Some(second) = pair {
+                            sources[count] = second;
+                            count += 1;
                         }
+                    }
+                    if let Some((first, span)) = block_store_sources(word) {
+                        for step in 0..span {
+                            sources[count] = (first + step) & 0x1F;
+                            count += 1;
+                        }
+                    }
+                    let state = states[index].unwrap_or(State::empty());
+                    for &src in &sources[..count] {
+                        // The register itself, or the register it copied.
+                        let (named, copy) = match state.regs[src] {
+                            Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
+                            None => (src as u32, None),
+                        };
+                        let Some(why) = named_register(named) else {
+                            continue;
+                        };
+                        let copied = match copy {
+                            Some(copied_at) => {
+                                format!(": it was copied from x{named} at offset {copied_at}")
+                            }
+                            None => String::new(),
+                        };
+                        return Err(refuse(format!(
+                            "{} contains a store of x{src} at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and a store anywhere but the `sp`-relative slot this scan follows would let a later load branch to it",
+                            owner(offset)
+                        )));
                     }
                 }
                 // A direct branch is the one place an immediate names an
@@ -752,13 +768,22 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     // `stumax`/`ldumax`, `stumin`/`ldumin`, `stset`/`ldset`) take their operand
     // from Rs (bits 20:16), not Rt: for `swp` Rs is the value written and Rt
     // the old value read back, and for the arithmetic forms the value written
-    // includes Rs. The mask keeps the opcode bits and the acquire bit (15), so
-    // both the store-only `st*` and the returning `ld*` spellings are read, in
-    // every size. The opc field (14:12) is dropped, because every arithmetic
-    // form writes memory; the plain load/store register-offset forms have a
-    // nonzero option/shift in bits 14:10 and do not match.
-    if word & 0x3F20_0C00 == 0x3820_0000 {
+    // includes Rs. The mask keeps the class bits and bit 11:10, so both the
+    // store-only `st*` and the returning `ld*` spellings are read, in every
+    // size. The opc field (15:12) is checked to be one of the LSE opcodes
+    // (0..=8): the 64-byte store class shares the class bits but its opcode
+    // field is 9, A, B (or D for `ld64b`), and is read by
+    // `block_store_sources` instead. The plain load/store register-offset forms
+    // have a nonzero option/shift in bits 14:10 and do not match.
+    if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
         return Some((((word >> 16) & 0x1F) as usize, None));
+    }
+    // The unprivileged release stores (`stlur`/`stlurb`/`stlurh`, FEAT_LRCPC)
+    // name their source in bits 4:0 like the unscaled store. The mask keeps the
+    // load/store bit (22), so their acquire twins `ldapur`/`ldapurb`/`ldapurh`
+    // are not read as stores.
+    if word & 0x3FE0_0C00 == 0x1900_0000 {
+        return Some((rt, None));
     }
     // `stp Wt, Wt2, [Xn, …]` in the 64-bit and the 32-bit size — no-allocate,
     // signed offset, pre- and post-index. The addressing mode lives in bits
@@ -766,6 +791,18 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     // store pair from a load pair, and drops the size (31:30).
     if word & 0x3E40_0000 == 0x2800_0000 {
         return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
+    }
+    None
+}
+
+/// The registers a 64-byte store writes to memory: `st64b`, `st64bv` and
+/// `st64bv0` store the eight registers starting at Rt (bits 4:0). Their load
+/// twin `ld64b` has opcode 0xD in bits 15:12 where the stores have 0x9/0xB/0xA,
+/// so the mask excludes it. `st64bv`/`st64bv0` name their status result in
+/// Rs (bits 20:16), which is written rather than stored and is not a source.
+fn block_store_sources(word: u32) -> Option<(usize, usize)> {
+    if word & 0xFFE0_CC00 == 0xF820_8000 {
+        return Some(((word & 0x1F) as usize, 8));
     }
     None
 }
@@ -1280,6 +1317,19 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xC8A0_7C05],
             vec![BTI_C, 0xAA15_03E5, 0xC8E0_7C05],
             vec![BTI_C, 0xAA15_03E5, 0x4820_7C04],
+            // The unprivileged release stores read Rt from bits 4:0:
+            // mov x5, x21; stlur x5, [x0, #8]; stlurb w5, [x0, #1];
+            // stlurh w5, [x0, #2].
+            vec![BTI_C, 0xAA15_03E5, 0xD900_8005],
+            vec![BTI_C, 0xAA15_03E5, 0x1900_1005],
+            vec![BTI_C, 0xAA15_03E5, 0x5900_2005],
+            // The 64-byte stores write the eight registers from Rt: st64b
+            // x16, [x0] stores x16..x23 (x21 included); st64bv x8, x0, [x0]
+            // and st64bv0 x8, x0, [x0] store x0..x7 (the moved x5 included),
+            // and the status register x8 is not a source.
+            vec![BTI_C, 0xAA15_03E5, 0xF83F_9010],
+            vec![BTI_C, 0xAA15_03E5, 0xF828_B000],
+            vec![BTI_C, 0xAA15_03E5, 0xF828_A000],
         ] {
             let doc = avce(
                 "aarch64",
@@ -1302,7 +1352,8 @@ mod tests {
     fn a_store_of_an_ordinary_value_is_admitted() {
         // str x0, [x5]; mov x9, x0; str x9, [x5]; strb w0, [x5];
         // strh w9, [x5]; str w0, [x5]; stxp w6, x0, x9, [x5];
-        // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5]
+        // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5];
+        // stlur x0, [x5, #8]; st64b x0, [x5]; st64bv x8, x0, [x5]
         let words = vec![
             BTI_C,
             0xF900_00A0,
@@ -1315,6 +1366,9 @@ mod tests {
             0xF820_80A9,
             0xC8A9_7CA0,
             0x4820_7CA2,
+            0xD900_80A0,
+            0xF83F_90A0,
+            0xF828_B0A0,
             0xD65F03C0,
         ];
         let doc = avce(
@@ -1330,9 +1384,9 @@ mod tests {
             .expect("a store of a value with no provenance is not this rule's concern");
     }
 
-    /// The load twins of the exclusive and ordered stores name their bits 4:0
-    /// as a destination, so they are not read as stores: a register whose old
-    /// value was a copy of x21 is overwritten by the load, not stored.
+    /// The load twins of the exclusive, ordered and 64-byte stores name their
+    /// bits 4:0 as a destination, so they are not read as stores: a register
+    /// whose old value was a copy of x21 is overwritten by the load, not stored.
     #[test]
     fn an_exclusive_load_is_not_read_as_a_store() {
         for load in [
@@ -1348,6 +1402,10 @@ mod tests {
             0xC87F_1C05,
             // mov x5, x21; ldaxp x5, x7, [x0]
             0xC87F_9C05,
+            // mov x5, x21; ldapur x5, [x0, #8]
+            0xD940_8005,
+            // mov x5, x21; ld64b x0, [x0]
+            0xF83F_D000,
         ] {
             let doc = avce(
                 "aarch64",

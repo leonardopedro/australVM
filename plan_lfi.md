@@ -1382,8 +1382,8 @@ Done (elevated, 2026-12-05):
   zero cell would receive the address itself. `store_sources` now decodes all
   of those classes (the pair and CASP include the size/acquire bits in the
   mask so `ldxp`/`ldaxp` and an `stxp` with `xzr` as Rt2 are not misread; the
-  LSE mask drops the opc field so every arithmetic form matches, and the plain
-  register-offset load/store forms have a nonzero option there and do not).
+  LSE mask keeps the class bits and bits 11:10, and the plain register-offset
+  load/store forms have a nonzero option there and do not).
   Measured: the refusal test now holds **thirty forms** (the ten new ones are
   `stxp`, `stlxp`, `swp`, `swpb`, `stadd`, `ldadd`, `stset`, `cas`, `casa`,
   `casp`), `an_exclusive_load_is_not_read_as_a_store` adds `ldxp`/`ldaxp`, the
@@ -1398,6 +1398,38 @@ Done (elevated, 2026-12-05):
   leaves=2** over the fixtures (21 of which the blinded checker must catch),
   with the four aarch64 real cells still clean. The wiring is pinned by the
   same L4 shape check (the three fixture names and the two new mask lines).
+- **L4 (the unprivileged-release and 64-byte stores are read too, 2026-12-15):**
+  the store rule still missed two GPR store classes. The unprivileged release
+  stores `stlur`/`stlurb`/`stlurh` (FEAT_LRCPC) are a distinct unscaled form
+  (`word & 0x3FE0_0C00 == 0x1900_0000`) whose source is Rt in bits 4:0, so
+  `mov x5, x21; stlur x5, [x0, #8]` was admitted; the 64-byte `st64b`,
+  `st64bv` and `st64bv0` stores write the **eight** registers starting at Rt
+  (bits 4:0), so `st64b x16, [x0]` stores x16..x23 (x21 included) and
+  `st64b x0, [x0]` after `mov x5, x21` stores the copy. Worse, those three
+  words matched the old LSE mask with Rs (bits 20:16) read as the source: for
+  `st64b` that field is `xzr`, and for `st64bv`/`st64bv0` it is the status
+  result the store **writes**, not a value it stores, so the eight registers
+  were missed and a status register of x18/x21 would have been a false
+  refusal. `store_sources` now reads `stlur`/`stlurb`/`stlurh` (the mask keeps
+  bit 22, so the acquire twins `ldapur`/`ldapurb`/`ldapurh` are not stores),
+  the LSE rule now requires the opc field (bits 15:12) to be one of the LSE
+  opcodes 0..=8 (the 64-byte class is 9/A/B, and `ld64b` is D), and the new
+  `block_store_sources` returns `(Rt, 8)` for the 64-byte stores (mask
+  `0xFFE0_CC00 == 0xF820_8000`, which excludes `ld64b`). The store check reads
+  both lists before refusing. Measured: the refusal test now holds **thirty-six
+  forms** (six new: `stlur`, `stlurb`, `stlurh`, `st64b x16`, `st64bv`,
+  `st64bv0`), `an_exclusive_load_is_not_read_as_a_store` adds `ldapur` and
+  `ld64b`, the ordinary-value test adds `stlur`/`st64b`/`st64bv`, and
+  `lfi-verify --selftest` holds **37 cases (10 admitted, 27 refused)** with
+  the two new fixtures `store-release-unprivileged-arena-base-to-memory` and
+  `store-64-byte-block-arena-base-to-memory`; the crosscheck's own decoder
+  reads `stlur`/`stlurb`/`stlurh` and the eight registers from Rt for the
+  three 64-byte stores, so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=34 clean=11 forbidden=21 leaves=2** over the fixtures (23 of
+  which the blinded checker must catch), with the four aarch64 real cells
+  still clean. The same L4 shape check pins the two fixture names,
+  `block_store_sources`, the refined LSE condition (with its opc range), and
+  the `stlur` and 64-byte masks.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
@@ -1408,11 +1440,13 @@ Done (elevated, 2026-12-05):
   refused (the bullets above), so the value cannot reach memory untracked by a
   store the decode names: the plain store in every size and addressing form,
   the store pair, the unprivileged `sttr`, the exclusive/ordered stores
-  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`), and
-  the compare-and-swap and atomic read-modify-write stores (`cas`/`casp`,
-  `swp`, `stadd`/`ldadd` and the rest of the LSE family, 2026-12-15) are all
-  read, and the load twin of each is excluded by its load bit, so a load into
-  a register that held a copy is not read as a store of that copy. What stays outside the pass: a value passed through
+  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`), the
+  compare-and-swap and atomic read-modify-write stores (`cas`/`casp`, `swp`,
+  `stadd`/`ldadd` and the rest of the LSE family), the unprivileged release
+  stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
+  `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
+  twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
+  load into a register that held a copy is not read as a store of that copy. What stays outside the pass: a value passed through
   an instruction the pass does not decode (which clears the state, pinned by
   `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
   own data, where a branch through a register whose origin the decode cannot
@@ -1443,8 +1477,9 @@ Blocked:
   the two named registers cannot reach memory by a store it can name. What is
   left is the general case: a value the pass never attributed (loaded from   the cell's own data), a store form the decode does not name (the memory-tag
   `stg`/`stzgm`/`st2g`/`stz2g` write a tag, not the register's value, and the
-  SIMD stores read vector registers; `stset` is now read as the LSE bit-set
-  store, whose Rs operand is a source), and a value assembled from
+  SIMD/SVE stores read vector registers; `stset` is now read as the LSE
+  bit-set store, whose Rs operand is a source, and `stlur`/`st64b` are read
+  too), and a value assembled from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does
