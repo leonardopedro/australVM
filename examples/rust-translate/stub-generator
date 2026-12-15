@@ -19,6 +19,10 @@
 #           the body
 #   ifother the same `choose` and a `main` that calls it with another
 #           constant, refused by that gate because the whole module differs
+#   ifchoose IfChoose.aum's expression-form `if` body: verified by the CPS
+#           lowering gate, and the reference pair agrees through logos (G12.10)
+#   ifchoose-swap the same body with the arms swapped, refused by the CPS
+#           lowering gate
 #
 # It is a fixture, not a translator: `cheat` exists to prove the loop's third
 # gate earns its place, and nothing here reads the prompt.
@@ -38,6 +42,8 @@ cat >/dev/null
 
 case $mode in
     clean) cat "$dir/AddPair.aum" ;;
+    ifchoose) cat "$dir/IfChoose.aum" ;;
+    ifchoose-swap) sed 's/then one else two/then two else one/' "$dir/IfChoose.aum" ;;
     twostmt)
         sed 's/return (x + y);/let s: Int64 := x + y;\n        return s;/' "$dir/AddPair.aum"
         ;;
@@ -64,7 +70,7 @@ case $mode in
         printf 'module body AddPair is\n    function add_pair(x: Int64, y: Int64): Int64 is\n        return (x + ;\n    end;\nend module body.\n'
         ;;
     *)
-        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually|ifbody|ifother)\n' "$mode" >&2
+        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually|ifbody|ifother|ifchoose|ifchoose-swap)\n' "$mode" >&2
         exit 2
         ;;
 esac

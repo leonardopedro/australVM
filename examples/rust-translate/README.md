@@ -12,7 +12,7 @@ only when three gates agree.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
 | `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
@@ -212,11 +212,20 @@ different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
 module did not lower or has no such function.
 
 `run` uses the same comparison, so an `if` candidate is compared and not
-refused. When the reference body is one `if`, the run selects the CPS gate, the
-closed-value gate is recorded as `not-covered`, and the net oracle is not
-needed at all — a host without `dnx-verify` still gets a verdict. Row 23 makes
-that run with an absent oracle named; row 24 is its control, the candidate
-`IfOther.aum` refused through `run` because the whole lowering differs.
+refused. When the reference body contains an `if`, the run selects the CPS
+gate, the closed-value gate is recorded as `not-covered`, and the net oracle is
+not needed at all — a host without `dnx-verify` still gets a verdict. Row 23
+makes that run with an absent oracle named; row 24 is its control, the
+candidate `IfOther.aum` refused through `run` because the whole lowering
+differs.
+
+That routing covers both `if` forms. `IfChoose.aum` writes the `if` inside the
+`return`, so it passed the `let`/`return` shape and the net oracle then refused
+the `if` inside the return (`expected )` at byte 59) — the run stopped as a gap
+there. The `if` test now comes first, so `IfChoose.aum` goes to the CPS gate
+and the reference pair agrees through logos (`reference_gate` says
+`equivalent`); row 34 pins that run, and row 35 pins the swapped-arms control
+refused by the CPS gate.
 
 ## The trap pair (G12.5)
 
@@ -245,7 +254,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: thirty-three rows over the fixtures, no model involved
+# the whole selftest: thirty-five rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

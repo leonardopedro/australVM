@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, thirty-three-row
+  shipped the loop and three gates for one fragment (`§12.1b`, thirty-five-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3378,7 +3378,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a thirty-three-row
+`examples/rust-translate/` implement §12.3's loop and pass a thirty-five-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3471,8 +3471,8 @@ The three gates, in order:
   (G12.9), skips the closed-value gate as `not-covered`, and does not need the
   net oracle at all.
 
-`scripts/llm-translate selftest` — thirty-three rows, all `[pass]` on this host
-(rows 27–31 need the `../unfer` `logos` binary; they are `[gap]` on a host without
+`scripts/llm-translate selftest` — thirty-five rows, all `[pass]` on this host
+(rows 27–31 and 34–35 need the `../unfer` `logos` binary; they are `[gap]` on a host without
 it, and rows 32–33 name an absent one on purpose):
 
 | row | what it pins |
@@ -3510,6 +3510,8 @@ it, and rows 32–33 name an absent one on purpose):
 | 31 | G12.10 wiring control: a Rust reference (`x - y`) that disagrees with the Austral reference stops `run` (exit 1) before any candidate is written |
 | 32 | G12.10 in `run`: an absent logos binary is recorded as `not covered`, not a gap and not a silent pass |
 | 33 | G12.10: an absent logos binary (`UNFER_LOGOS_BIN`) is exit 2, `[gap]`, not a pass |
+| 34 | an expression-form `if` reference (`IfChoose.aum`) takes the CPS gate: `reference_gate` is `equivalent` through logos, `body_gate` is CPS, and the run no longer stops as a gap at the net hash of the `if` inside the return |
+| 35 | control: the same expression-form `if` with swapped arms (`ifchoose-swap`) is refused by the CPS gate through `run` |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3577,12 +3579,12 @@ vocabulary, and no net is compared there. A stable `rustc` prints MIR only with
 rows 11-16 gaps.
 
 The lowering of that same fragment is `scripts/llm-translate coreir` (G12.10,
-rows 27–30): it runs `logos iso-rust` in `../unfer/logos`, which lowers the Rust
+rows 27–29): it runs `logos iso-rust` in `../unfer/logos`, which lowers the Rust
 source through `rust_front` and the Austral reference through the Austral
 parser, and requires their CoreIR normal forms to match (`(Add64 x y)` for
 `AddPair.rs`, `(ite (Lt64 n 2) 1 2)` for `IfChoose.rs`). `IfChoose.aum` is the `if` reference in the `let` + `return (if … then … else …)` form, which `austral
 compile` accepts and the logos parser reads. The same check runs inside `run`
-as stage 0c (row 30–32), so a candidate is not verified against a reference
+as stage 0c (rows 30–32, 34–35), so a candidate is not verified against a reference
 that contradicts the Rust source. The lowering is M2's Rust→CoreIR half only:
 no CPS lowering exists, so nothing here compares with the compiler's output.
 
@@ -3766,12 +3768,17 @@ belongs here as `scripts/llm-translate` with its fixtures under
   The limit is stated in the gate: the module name does not enter the text and a
   rename leaves it unchanged (`IfRenamed.aum`, row 20), so the check is
   structural equality and it refuses an equivalent body written another way.
-  `run` now selects this gate itself: a reference body that is one `if` used to
-  stop the run as a gap at the body extraction, and is compared instead, with
-  the record naming `body_gate` and the closed-value gate `not-covered`. The
-  net oracle is not consulted for it, so a host without `dnx-verify` gets a
-  verdict — rows 23 and 24, the second the same whole-module control through
-  `run`.
+  `run` now selects this gate itself: a reference body that contains an `if`
+  used to stop the run as a gap — at the body extraction for the statement
+  form, and at the net hash for the expression form, which passes the
+  `let`/`return` shape and then has the `if` inside its return refused
+  (`expected )` at byte 59). The `if` test comes first now, so both forms are
+  compared at the CPS gate, with the record naming `body_gate` and the
+  closed-value gate `not-covered`. The net oracle is not consulted for it, so a
+  host without `dnx-verify` gets a verdict — rows 23 and 24 for the statement
+  form, rows 34 and 35 for the expression form (an agreeing `IfChoose.aum` run
+  with `reference_gate` `equivalent` through logos, and its swapped-arms
+  control refused by the CPS gate).
 
 ### §12.7 What this section does not claim
 

@@ -152,7 +152,7 @@ uses_if() { # file function
             next
         }
         /^[ \t]*end;[ \t]*$/ { exit }
-        /(^|[ \t])if[ \t]/ { found = 1; exit }
+        /(^|[^A-Za-z0-9_])if[ \t]/ { found = 1; exit }
         END { exit(found ? 0 : 1) }
     ' "$1"
 }
@@ -483,14 +483,21 @@ cmd_run() {
     fi
     printf 'llm-translate: reference gate: %s\n' "$REF_GATE"
 
-    # Stage 0b: which body gate can compare this reference? A `let`/`return`
-    # body goes to the net layer. An `if` body is refused there (its statement
-    # bodies are let/return/clone/destroy, G12.2), so G12.9's CPS lowering gate
-    # compares it and the net oracle is not needed at all. A body that is
-    # neither stops the run as a gap: nothing compared it.
+    # Stage 0b: which body gate can compare this reference? An `if` in the
+    # body — a statement `if` the net layer refuses (G12.2) or an expression
+    # `if` its hash refused to read — goes to G12.9's CPS lowering gate, which
+    # compares the whole module and needs no net oracle. That test comes first
+    # because the expression form passes the `let`/`return` shape and the net
+    # oracle then stops at the `if` inside the return (measured: `expected )` at
+    # the `if`). A straight `let`/`return` body goes to the net layer. A body
+    # that is neither stops the run as a gap: nothing compared it.
     local body_err
     body_err=$(mktemp)
-    if REF_BODY=$(body_of "$REFERENCE" "$FUNCTION" 2> "$body_err"); then
+    if uses_if "$REFERENCE" "$FUNCTION"; then
+        BODY_GATE=cps
+        REF_BODY=
+        printf "llm-translate: the reference body contains an \`if\`, which the net layer refuses or cannot hash; the CPS lowering gate compares it (G12.9)\n"
+    elif REF_BODY=$(body_of "$REFERENCE" "$FUNCTION" 2> "$body_err"); then
         BODY_GATE=net
         if [ -z "$ORACLE" ]; then
             ORACLE=$(pick "dnx-verify" \
@@ -499,10 +506,6 @@ cmd_run() {
                 || gap "no dnx-verify: the net gates cannot run (see examples/nix-pkg/run.sh for the sibling checkout)"
         fi
         [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
-    elif uses_if "$REFERENCE" "$FUNCTION"; then
-        BODY_GATE=cps
-        REF_BODY=
-        printf "llm-translate: the reference body is an \`if\`, which the net layer refuses; the CPS lowering gate compares it (G12.9)\n"
     else
         cat "$body_err" >&2
         rm -f "$body_err"
@@ -1115,7 +1118,7 @@ cmd_coreir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Thirty-three rows, each a property of the loop rather than of a model: a missing
+# Thirty-five rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1137,7 +1140,9 @@ cmd_coreir() {
 # the Austral reference, a changed operator refused, an absent logos binary a
 # gap — and that same comparison wired into `run`, which records an agreeing
 # pair, refuses a disagreeing one before generation, and records a missing
-# binary as not covered.
+# binary as not covered; and the expression-form `if` reference `IfChoose.aum`
+# routed to the CPS gate rather than stopped as a gap, and its swapped-arms
+# control refused there.
 
 SELFTEST_FAIL=0
 
@@ -1625,7 +1630,7 @@ cmd_selftest() {
             done
         fi
         if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
-            st_gap "rows 27-31 not made: no logos binary (set UNFER_LOGOS_BIN)"
+            st_gap "rows 27-31, 34-35 not made: no logos binary (set UNFER_LOGOS_BIN)"
         else
             # 27. M2's differential check: the Rust reference is lowered, not
             #     only named, and its normal form matches the Austral
@@ -1699,6 +1704,43 @@ cmd_selftest() {
                 st_ok "run control: a Rust and an Austral reference that disagree are refused before generation"
             else
                 st_no "run control: expected exit 1 and no candidate written (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 34. An expression-form `if` reference: `IfChoose.aum` passes the
+            #     `let`/`return` shape, then the net hash refuses the `if`
+            #     inside the return, and the run used to stop there as a gap.
+            #     The `if` test comes first now, so the run takes the CPS
+            #     lowering gate and the reference pair agrees through logos.
+            out=$("$SELF" run --rust "$if_rust" --reference "$if_choose" \
+                --function choose --candidate "$tmp/ifchoose.aum" \
+                --generator "$stub ifchoose" --record "$tmp/ifchoose.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/ifchoose.json" \
+                && grep -q '"reference_gate": "equivalent' "$tmp/ifchoose.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/ifchoose.json" \
+                && grep -q '"closed_value_gate": "not-covered"' "$tmp/ifchoose.json"; then
+                st_ok "run: an expression-form if reference takes the CPS gate, with the reference pair agreeing through logos"
+            else
+                st_no "run: expected verified + reference_gate equivalent + CPS gate for IfChoose.aum (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 35. The control: the same expression-form `if` with swapped arms
+            #     is refused by the CPS lowering gate, so the routed gate still
+            #     compares the program.
+            out=$("$SELF" run --rust "$if_rust" --reference "$if_choose" \
+                --function choose --candidate "$tmp/ifchoose-swap.aum" \
+                --generator "$stub ifchoose-swap" --max-retries 0 \
+                --record "$tmp/ifchoose-swap.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && grep -q '"body_gate": "cps lowering' "$tmp/ifchoose-swap.json" \
+                && grep -q '"open_body_gate": "different"' "$tmp/ifchoose-swap.json" \
+                && printf '%s' "$out" | grep -q 'lower to different CPS bodies\|lowers to a different CPS body'; then
+                st_ok "run control: an expression-form if with swapped arms is refused by the CPS gate"
+            else
+                st_no "run control: expected exit 1 + a CPS difference for the swapped arms (rc=$rc)"
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
         fi
