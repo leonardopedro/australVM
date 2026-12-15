@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, thirty-five-row
+  shipped the loop and three gates for one fragment (`§12.1b`, thirty-seven-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3376,15 +3376,18 @@ same-architecture Linux kernel instead of a device.
 
 ## §12 Rust ↔ AustralVM translation, LLM-assisted and net-checked
 
-**Status (2026-12-14): the loop and its three gates are shipped for one
-fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a thirty-five-row
+**Status (2026-12-15): the loop and its three gates are shipped for one
+fragment; the Rust→CoreIR lowering exists in `../unfer/logos`, the CPS lowering
+is not built.** `scripts/llm-translate` and
+`examples/rust-translate/` implement §12.3's loop and pass a thirty-seven-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
-`rustc -Zunpretty=mir`: its arithmetic and its `if` shape are named, and any
-other construct — a `loop`, a `match`, a call — is refused (G12.7); writing the
-lowering itself is M2 and is unbuilt.
+`rustc -Zunpretty=mir`: its arithmetic, its `if` shape, its tuple return and
+its one `&mut i64` parameter are named, and any
+other construct — a `loop`, a `match`, a call — is refused (G12.7). The Rust
+source is also lowered to CoreIR and compared with the Austral reference
+(G12.10); its lowering to CPS is still missing.
 The generic sketch this adapts treats the model as an untrusted code generator
 and a normal-form comparison as the oracle. Those two roles are kept. Its
 mechanisms are not, because this tree already has better ones for the same
@@ -3471,7 +3474,7 @@ The three gates, in order:
   (G12.9), skips the closed-value gate as `not-covered`, and does not need the
   net oracle at all.
 
-`scripts/llm-translate selftest` — thirty-five rows, all `[pass]` on this host
+`scripts/llm-translate selftest` — thirty-seven rows, all `[pass]` on this host
 (rows 27–31 and 34–35 need the `../unfer` `logos` binary; they are `[gap]` on a host without
 it, and rows 32–33 name an absent one on purpose):
 
@@ -3512,6 +3515,8 @@ it, and rows 32–33 name an absent one on purpose):
 | 33 | G12.10: an absent logos binary (`UNFER_LOGOS_BIN`) is exit 2, `[gap]`, not a pass |
 | 34 | an expression-form `if` reference (`IfChoose.aum`) takes the CPS gate: `reference_gate` is `equivalent` through logos, `body_gate` is CPS, and the run no longer stops as a gap at the net hash of the `if` inside the return |
 | 35 | control: the same expression-form `if` with swapped arms (`ifchoose-swap`) is refused by the CPS gate through `run` |
+| 36 | G12.7 `&mut i64`: `BumpMut.rs`'s one `&mut i64` parameter reads as the returned `(i64, i64)` pair, with the write and the read through it accepted |
+| 37 | G12.7 control: `MutWrong.rs`'s second `&mut` parameter is refused as `parameter`, not counted as zero `i64` parameters |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3573,7 +3578,14 @@ be `i64` or M2's returned pair `(i64, i64)` (`&mut T` becomes a returned
 `(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
 another shape is refused with its type shown — `examples/rust-translate/TupleWrong.rs`
 (`(i64, bool)`) is that control, with a body that is otherwise in the fragment
-(selftest rows 25 and 26). That is the reader: the ops are *named* in the CPS
+(selftest rows 25 and 26). M2's `&mut T` convention has its own pair of rows:
+one `&mut i64` parameter is accepted and reported as the returned pair
+`(i64, i64)`, with `*x` and `*x = EXPR;` through that place named
+(`examples/rust-translate/BumpMut.rs`, row 36), and a second `&mut` parameter
+is refused as `parameter` (`MutWrong.rs`, row 37). The Rust→CoreIR lowering
+implements the same convention: `*x` reads the current value, `*x = EXPR;`
+rebinds it, and the returned pair is `(new x, Rust result)`; a write inside an
+`if` arm is refused. That is the reader: the ops are *named* in the CPS
 vocabulary, and no net is compared there. A stable `rustc` prints MIR only with
 `RUSTC_BOOTSTRAP=1`, so the row says which compiler it used; no `rustc` makes
 rows 11-16 gaps.
@@ -3663,7 +3675,7 @@ a message, not a value. The record says so in `behavioural_gate`.
 | milestone | content | status |
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
-| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. Since 2026-12-15 the Rust→CoreIR half exists on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name, and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's. A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The lowering to CPS and the differential against the compiler are still missing; the reader means the Rust side is measured, not that it is translated |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. Since 2026-12-15 the Rust→CoreIR half exists on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name; it also lowers one `&mut i64` parameter as the returned `(i64, i64)` pair (`*x` reads the current value, `*x = EXPR;` rebinds it, a write inside an `if` arm is refused), and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's. A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The lowering to CPS and the differential against the compiler are still missing; the reader means the Rust side is measured, not that it is translated |
 | M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2, and its behavioural gate depends on G12.8's output channel |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
@@ -3727,7 +3739,10 @@ belongs here as `scripts/llm-translate` with its fixtures under
   back edge is the only thing that separates it from that `if`, row 16 is
   `BoolParam.rs`, whose `bool` parameter must be refused as `parameter`, and
   row 18 wires the read into `run` itself: a reference outside the fragment
-  stops the run as a gap before a candidate is compared.*
+  stops the run as a gap before a candidate is compared; rows 36 and 37 are the
+  `&mut i64` pair — `BumpMut.rs`'s one `&mut i64` parameter reads as the
+  returned `(i64, i64)` pair, with `*x` and `*x = EXPR;` accepted, and
+  `MutWrong.rs`'s second `&mut` parameter is refused as `parameter`.*
   A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so the gate sets it
   and says which compiler it used; this names the ops, it does not lower them.*
 * **G12.8** a comparison this loop cannot run is *recorded as not covered*, not

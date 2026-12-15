@@ -835,7 +835,10 @@ cmd_trap() {
 # statement about what the file does. A back edge is refused as `loop`, and a
 # `switchInt` on a non-bool value as `match`, because both look like an `if` on
 # shape alone; a parameter that is not `i64` is refused as `parameter`, because
-# counting `: i64` in the header used to drop every other parameter. The
+# counting `: i64` in the header used to drop every other parameter. One
+# `&mut i64` parameter is accepted and reported as M2's returned pair
+# `(i64, i64)`, with a read or write through only that place named; a second
+# `&mut` parameter or a deref of another place is refused. The
 # return type must be `i64` or M2's returned pair `(i64, i64)`; any other type
 # — `(i64, bool)` included — is refused with the type shown. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
@@ -904,6 +907,12 @@ cmd_mir() {
                 rest = substr(rest, RSTART + RLENGTH)
             }
         }
+        # The index of the `(*_N)` place a deref line names, as a string.
+        function deref_index(s,   r) {
+            r = s
+            match(r, /\(\*_[0-9]+\)/)
+            return substr(r, RSTART + 3, RLENGTH - 4)
+        }
         function classify(s,   r, n) {
             if (s == "" || s == "}" || s == "{") return 1
             if (s ~ /^fn [A-Za-z0-9_]+\(/) return 1
@@ -923,6 +932,19 @@ cmd_mir() {
                 return 1
             }
             if (s == "return;") return 1
+            # A read or write through a `&mut` parameter. The M2 convention is
+            # one `&mut i64` parameter returned as the `(i64, i64)` pair, so
+            # only that place may be dereferenced or stored to.
+            if (s ~ /^_[0-9]+ = (copy|move) \(\*_[0-9]+\);$/) {
+                n = deref_index(s)
+                if (nmut == 1 && n == mutidx) return 1
+                bad("deref", s); return 1
+            }
+            if (s ~ /^\(\*_[0-9]+\) = /) {
+                n = deref_index(s)
+                if (nmut == 1 && n == mutidx) return 1
+                bad("deref", s); return 1
+            }
             if (s ~ /^_[0-9]+ = (move|copy) /) return 1
             if (s ~ /^_[0-9]+ = const [-]?[0-9]/) return 1
             # A returned pair — `&mut T` as a returned `(T, R)` pair in the M2
@@ -968,7 +990,7 @@ cmd_mir() {
             if (s ~ /^_[0-9]+ = /) { bad("operation", s); return 1 }
             bad("construct", s); return 1
         }
-        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0; params = "" }
+        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0; params = ""; nmut = 0; mutidx = "" }
         {
             line = $0
             if (!inside) {
@@ -985,13 +1007,22 @@ cmd_mir() {
                     if (match(params, /\(/)) params = substr(params, RSTART + 1)
                     sub(/\).*/, "", params)
                     nparams = 0
+                    nmut = 0
+                    mutidx = ""
                     np = split(params, plist, ",")
                     for (i = 1; i <= np; i++) {
                         pt = trim(plist[i])
                         if (pt == "") continue
-                        if (pt !~ /^_[0-9]+: i64$/) bad("parameter", header)
-                        else nparams++
+                        if (pt ~ /^_[0-9]+: i64$/) nparams++
+                        else if (pt ~ /^_[0-9]+: &mut i64$/) {
+                            nmut++
+                            r = pt
+                            sub(/^_/, "", r)
+                            sub(/:.*/, "", r)
+                            mutidx = r
+                        } else bad("parameter", header)
                     }
+                    if (nmut > 1) bad("parameter", header)
                 }
                 next
             }
@@ -1016,7 +1047,7 @@ cmd_mir() {
             for (i = 1; i <= 12; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
-            printf "\t%s\t%s\n", nparams, (ret == "" ? "?" : ret)
+            printf "\t%s\t%s\t%s\n", nparams, (ret == "" ? "?" : ret), nmut
         }
     ' "$mir")
     local rc=$?
@@ -1033,22 +1064,32 @@ cmd_mir() {
             | awk -F '\t' '{ printf "       %-9s %s\n", $1, $2 }'
         return 1
     fi
-    local ops nparams ret
+    local ops nparams ret nmut mutpart='' retkind
     ops=$(printf '%s\n' "$report" | head -n 1 | cut -f2)
     nparams=$(printf '%s\n' "$report" | head -n 1 | cut -f3)
     ret=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
-    local retkind
-    case $ret in
-        i64) retkind="i64 return" ;;
-        "(i64, i64)") retkind="(i64, i64) return" ;;
-        *)
-            printf '[FAIL] %s: %s returns %s; the compared fragment is i64 or the returned pair (i64, i64)\n' \
+    nmut=$(printf '%s\n' "$report" | head -n 1 | cut -f5)
+    if [ "$nmut" = 1 ]; then
+        mutpart=", $nmut &mut i64 parameter"
+        if [ "$ret" != i64 ]; then
+            printf "[FAIL] %s: %s returns %s; a \`&mut i64\` parameter is returned as the (i64, i64) pair, so the Rust return must be i64\n" \
                 "$rust" "$function" "$ret"
             return 1
-            ;;
-    esac
-    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s), %s)\n' \
-        "$rust" "$function" "$ops" "$nparams" "$retkind"
+        fi
+        retkind="(i64, i64) return — &mut i64 as the returned pair"
+    else
+        case $ret in
+            i64) retkind="i64 return" ;;
+            "(i64, i64)") retkind="(i64, i64) return" ;;
+            *)
+                printf '[FAIL] %s: %s returns %s; the compared fragment is i64 or the returned pair (i64, i64)\n' \
+                    "$rust" "$function" "$ret"
+                return 1
+                ;;
+        esac
+    fi
+    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s)%s, %s)\n' \
+        "$rust" "$function" "$ops" "$nparams" "$mutpart" "$retkind"
     return 0
 }
 
@@ -1118,7 +1159,7 @@ cmd_coreir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Thirty-five rows, each a property of the loop rather than of a model: a missing
+# Thirty-seven rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1135,7 +1176,9 @@ cmd_coreir() {
 # rather than refused by the net layer, with a candidate whose `main` differs
 # refused through `run` and not only through the `cps` subcommand, and the
 # tuple return M2's subset lists (an `(i64, i64)` read as `tuple`, and an
-# `(i64, bool)` return refused with its type shown), and the differential check
+# `(i64, bool)` return refused with its type shown), the `&mut i64` parameter
+# M2's subset lists as a returned `(i64, i64)` pair (a write and read through it
+# accepted, a second `&mut` parameter refused), and the differential check
 # through logos (`coreir`): the Rust source lowered to the same normal form as
 # the Austral reference, a changed operator refused, an absent logos binary a
 # gap — and that same comparison wired into `run`, which records an agreeing
@@ -1169,6 +1212,8 @@ cmd_selftest() {
     local if_choose="$fixtures/IfChoose.aum"
     local tuple_rust="$fixtures/TuplePair.rs"
     local tuple_wrong="$fixtures/TupleWrong.rs"
+    local mut_rust="$fixtures/BumpMut.rs"
+    local mut_wrong="$fixtures/MutWrong.rs"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -1190,6 +1235,8 @@ cmd_selftest() {
     [ -r "$if_choose" ] || die 2 "missing fixture: $if_choose"
     [ -r "$tuple_rust" ] || die 2 "missing fixture: $tuple_rust"
     [ -r "$tuple_wrong" ] || die 2 "missing fixture: $tuple_wrong"
+    [ -r "$mut_rust" ] || die 2 "missing fixture: $mut_rust"
+    [ -r "$mut_wrong" ] || die 2 "missing fixture: $mut_wrong"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1615,6 +1662,32 @@ cmd_selftest() {
             st_ok "mir control: a tuple return with a wrong element type is refused, with the type shown"
         else
             st_no "mir control: expected exit 1 naming the (i64, bool) return (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 36. M2's `&mut T` convention: one `&mut i64` parameter is lowered as
+        #     the returned `(i64, i64)` pair. The reader names the parameter and
+        #     accepts the write and the read through it.
+        out=$("$SELF" mir --rust "$mut_rust" --function bump 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump is in the fragment: add (1 i64 parameter(s), 1 &mut i64 parameter, (i64, i64) return'; then
+            st_ok "mir: a &mut i64 parameter reads as the returned (i64, i64) pair"
+        else
+            st_no "mir: expected exit 0 naming the &mut i64 parameter and the pair (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 37. The control: a second `&mut` parameter is not the one returned
+        #     pair, so the reader refuses it as `parameter` rather than
+        #     counting zero `i64` parameters and passing the body.
+        out=$("$SELF" mir --rust "$mut_wrong" --function pair_mut 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*MutWrong.rs: pair_mut is outside the compared fragment: parameter'; then
+            st_ok "mir control: a second &mut parameter is refused as parameter"
+        else
+            st_no "mir control: expected exit 1 naming the parameter refusal (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
