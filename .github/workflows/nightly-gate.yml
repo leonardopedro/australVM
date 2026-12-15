@@ -248,7 +248,20 @@ jobs:
                 printf '::notice title=drift-controls summary::%s\n' "${line//'%'/%25}"
               done
           if [ $status -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
+            # Who failed comes first. Run 49218288408 (2026-12-14) is the
+            # measurement: every case's `gate:` line contains "failed", so a
+            # `tail -n 40` of lines matching fail was all gate lines and dropped
+            # the sweep's own `w3-drift-controls: FAIL <case>` attribution;
+            # GitHub then truncated the message near 4 KB, before the tail
+            # section — the run was red, anonymously readable, and named no
+            # case. The step log answers 403 and the artifact 401 without a
+            # token, so the annotation is the only surface: the attribution has
+            # to survive both cuts, which means it goes first and the sections
+            # below it stay small.
+            attrib=$(printf '%s\n' "$out" \
+              | grep -E '^w3-drift-controls: (FAIL |at least one case did not hold)|^\[FAIL\] scripts/[a-z0-9_.-]+ exited |^[a-z0-9_.-]+(-drift-control|-control): FAIL |^FAIL: ' \
+              | tail -n 12)
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 12)
             # The refusal names the control but rarely the cause: a control that
             # refuses because the gate never reached its branch says so with a
             # `W5:` line above the FAIL, and the `---` header names the block
@@ -256,11 +269,12 @@ jobs:
             # not be attributed from the run page — the step log answers 403
             # anonymously and the artifact 401, so the annotation is the only
             # surface a reader without a token gets.
-            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 20)
-            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 12)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 18)
             reason=$( {
+                [ -z "$attrib" ] || printf '%s\n' '---- case ----' "$attrib"
                 printf '%s\n' '---- fail ----' "$fails"
-                printf '%s\n' '---- cause ----' "$context"
+                [ -z "$context" ] || printf '%s\n' '---- cause ----' "$context"
                 printf '%s\n' '---- tail ----' "$tail_lines"
               } | sed 's/%/%25/g' |
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
@@ -380,12 +394,20 @@ jobs:
           status=$?
           printf '%s\n' "$out"
           if [ $status -ne 0 ]; then
-            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 40)
-            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 20)
-            tail_lines=$(printf '%s\n' "$out" | tail -n 25)
+            # Same order as the parallel half, same measurement
+            # (49218288408): attribution first, then a small fail list, because
+            # an annotation over ~4 KB loses its tail and a header cannot tell a
+            # reader which control moved the tree.
+            attrib=$(printf '%s\n' "$out" \
+              | grep -E '^w3-drift-controls: (FAIL |at least one case did not hold)|^\[FAIL\] scripts/[a-z0-9_.-]+ exited |^[a-z0-9_.-]+(-drift-control|-control): FAIL |^FAIL: ' \
+              | tail -n 12)
+            fails=$(printf '%s\n' "$out" | grep -E '(^|[[:space:]])[Ff][Aa][Ii][Ll]' | tail -n 12)
+            context=$(printf '%s\n' "$out" | grep -E '^(--- |.*W5: )' | tail -n 12)
+            tail_lines=$(printf '%s\n' "$out" | tail -n 18)
             reason=$( {
+                [ -z "$attrib" ] || printf '%s\n' '---- case ----' "$attrib"
                 printf '%s\n' '---- fail ----' "$fails"
-                printf '%s\n' '---- cause ----' "$context"
+                [ -z "$context" ] || printf '%s\n' '---- cause ----' "$context"
                 printf '%s\n' '---- tail ----' "$tail_lines"
               } | sed 's/%/%25/g' |
               awk '{printf "%s%s", (NR>1?"%0A":""), $0}')

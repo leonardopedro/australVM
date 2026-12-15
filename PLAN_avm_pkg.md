@@ -21,6 +21,17 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   was withdrawn 2026-12-06, §9.11), `stdenv.build` executor, and the
   hermetic four-stage bootstrap chain (`tcc` → `musl` → `busybox` → `hello`,
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
+- **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
+  Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
+  shipped the loop and three gates for one fragment (`§12.1b`, twenty-two-row
+  selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
+  exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
+  changed the design — the net layer's closed comparison is a value check, and
+  the open-body gate is the one that compares programs. It adapts the generic
+  "Aeneas + Church-encoded bits + fold/fuel" sketch to the tools here: the
+  symbolic UNF and TED readback of `../unfer/logos`, `dnx-verify`'s three exit
+  codes, `lib/Totality.ml`'s fold-only rule set, and the bridge's real trap
+  contract.
 - **Cross-plan status & checkout sync caveats:**
   1. `avm-exec/src/loader.rs` carries LFI L4 BTI admission (`load_with_bti`,
      `LoadError::Bti`, `LFI-4002`, `AVM_CELL_BTI=1`) exercised by
@@ -136,7 +147,7 @@ the totality pass shipped as a flat `lib/Totality.ml` — see §2 and §4.8.
 | Capability gating (`EPERM` w/o `NetworkCap`) | blocked at type + OS level | **live build path**: `build --policy` on a policy that does not permit `Execute` exits 1 with `EPERM: capability denied for action Execute` and no builder process exists (a marker-writing stand-in compiler never runs; nothing is recorded in the store); the permit control reaches the compiler, so the refusal is Cedar's. A permitted build's compiler runs in the granted namespaces, where an outbound connect finds no route (`sandboxed_child_cannot_reach_outside`). **Live load path**: `avm-pkg load --policy` asks `Execute`, then one `Call:<symbol>` per declared import, against the cell's own table — a cell that may run but may not call `au_alloc` exits 1 with `EPERM: capability denied for action "Call:au_alloc"` before relocation, and the permit control links the image and runs it through the runner | pass (both paths; the loader's executor is named by the caller, §4.14) |
 | Language totality | 100 % of unbounded constructs rejected at compile time | **pass for the shipped v1 rule set** (while / call cycles / foreign, embed, fptr): rejected at compile time under `--pkg-totality=true` — red probe `BadDrv.aum` (`rule 1`) leaves `rotten` absent from plan.json, control without the flag compiles and records `unproven` | pass |
 
-Suite: `cargo test --workspace` → **399 passed, 0 failed, 6 ignored**, exit 0
+Suite: `cargo test --workspace` → **401 passed, 0 failed, 6 ignored**, exit 0
 (2026-12-14 run on this checkout: `e2da074c9` removed three `avm-exec`
 builder tests, and the channel, evidence and `avm-cli install` work added
 seven, so the figure is back at the 2026-12-12 number; it was 392 at the
@@ -256,7 +267,19 @@ stopped at its first stage with `source 55b85fce… not found` (run
 `sha256` pins (`de23af78…`, `a9a118bb…`, `b8cc24c9…`, `cf04af86…`), and
 ingesting them into two fresh stores printed the same four identities each
 time — `7dc71ad0…0609fa`, `0a42487e…75967f`, `a366c85f…3baf27`,
-`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` now names.
+`a9ea00d9…b6a1f6` — which are the values `Bootstrap.aum` named then.
+
+**Identity moved again with the packaging change (re-measured 2026-12-14).**
+The four upstream `sha256` pins still hold (`de23af78…`, `a9a118bb…`,
+`b8cc24c9…`, `cf04af86…`), the four tarballs were re-fetched and hashed, and
+two fresh stores printed the same four identities each time — but none of them
+was the pinned one, so the chain stopped at its first stage with
+`source 7dc71ad0… not found` (run `49240389338`, step 13). The `#[ignore]`d
+`real_bootstrap_payloads_resolve_and_round_trip` reproduced that with the real
+payloads in `target/pkg-sources` and `target/pkg-store` before the re-pin and
+passes after it. `Bootstrap.aum` now names `d68aa181…7e7db6` (tcc),
+`3fcd1907…dbcb39` (musl), `dc1d7523…29b757` (busybox) and `e6e7a109…0281ff`
+(hello).
 
 ```sh
 # from the repo root
@@ -902,6 +925,15 @@ puts the callee in another cell. CI runs the script after the linker control.
    do not work there). §11 fixes one prefix per deployment, keeps that path
    out of the hashed bytes, and adds the `android-*` profiles with their ELF
    audits, measured against the `../termux-app` installer's own checks.
+10. **Rust ↔ AustralVM translation, LLM-assisted (§12)** — the equivalence
+   oracle exists (`dnx-verify`, §4.16) but the Rust side of it does not: this
+   workspace has no `charon`, no `aeneas` and no MIR reader, so a Rust
+   function cannot currently reach a net at all. §12 fixes the order of work,
+   the adapted canonical form (CPS + TED, not Church-encoded bit-tuples), and
+   the gates that keep a green run from meaning "a model wrote something".
+   *(Update 2026-12-14: the loop and its three gates shipped for the
+   straight-line Int64 fragment — §12.1b. The Rust→net frontend is still the
+   missing half.)*
 
 ## §6 CI
 
@@ -3339,3 +3371,367 @@ Not claimed here: a run on a device. This host has no Android runtime, so 11.7
 is measured on the ELF the profile ships — the same substitution
 `../termux-app`'s `run-herdr-vm.sh` makes when it runs a staged asset on a
 same-architecture Linux kernel instead of a device.
+
+## §12 Rust ↔ AustralVM translation, LLM-assisted and net-checked
+
+**Status (2026-12-14): the loop and its three gates are shipped for one
+fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
+`examples/rust-translate/` implement §12.3's loop and pass a twenty-two-row
+selftest, and the runs settled one design question that the generic sketch got
+wrong for this tree: the net layer's *closed* comparison is a value check, so
+it needs an open-body comparison beside it (§12.1b). The Rust side is read from
+`rustc -Zunpretty=mir`: its arithmetic and its `if` shape are named, and any
+other construct — a `loop`, a `match`, a call — is refused (G12.7); writing the
+lowering itself is M2 and is unbuilt.
+The generic sketch this adapts treats the model as an untrusted code generator
+and a normal-form comparison as the oracle. Those two roles are kept. Its
+mechanisms are not, because this tree already has better ones for the same
+job; §12.2 is the row-by-row translation.
+
+### §12.1 What already exists, measured
+
+* **The oracle: `../dnx/crates/dnx-verify`.** `check --nix` / `--austral`
+  reduces both sides to DeltaNet normal form and compares SHA-256 digests
+  through one shared kernel serializer; `austral-check --reference-file`
+  compares two *Austral* sources structurally, entities included, which is
+  exactly "a candidate translation against a known-good module"; `scan --dir`
+  pairs `foo.nix` with `foo.aum` by stem and writes a starter manifest whose
+  `expect` field can require a mismatch. Exit status is the whole protocol: 0
+  equivalent, 1 not equivalent, 2 could not compare — and an unconvertible
+  net is reported `unsupported`, never as a mismatch. §4.16 records the
+  measured use: 14 pairs, 13 equivalent, 1 declared mismatch, 0 errors, and
+  all 13 equivalent cells executed to their Nix value.
+* **The AustralVM net side: `../unfer/logos`.** `translate_austral_module`
+  translates every function **with its parameters as unknowns**
+  (`ModuleTranslation.functions`) and links `main` for the closed case. Each
+  translation carries `sym_expr` (structured readback, e.g. `Add64(x, 3)`),
+  `infix`, `unf_hash`, the word-level `ted`/`ted_string`/`ted_hash` polynomial
+  normal form over ℤ/2⁶⁴, and a `verified` self-check (a second reduction
+  reproduces the same UNF). `compare_austral_sources` compares two sources
+  directly.
+  This is why §12.2 rejects Church-encoded bit-tuples: the problem they exist
+  to solve (`x + 1` versus `1 + x`) is already solved one layer down. Both
+  lower to the same `ted_string`, and a `Bool`/`F64` term that leaves the
+  polynomial fragment still has a canonical `unf_hash`.
+* **The limit of that frontend, read from its parser.**
+  `../unfer/logos/src/austral_codegen/parser.rs` accepts statement bodies of
+  `let` / `return` / `clone` / `destroy` only — no `if`, no `for`, no loop of
+  any kind — and `translate_austral_function` rejects self-calls outright. So
+  the net layer today compares **straight-line arithmetic and application**,
+  not whole modules. §12.3 draws the consequence: loops are checked at a
+  different layer, not pretended into this one.
+* **A second Austral frontend exists here.** `lib/Compiler.ml` →
+  `lib/Compiler_cps.ml` → CPS IR (`lib/Cps_codec.ml` is the opcode table,
+  `scripts/cps-fingerprint` digests the bytes) is the compiler that produces
+  the cells this engine stores. A module can therefore be accepted by one
+  frontend and rejected by the other. That is the largest soundness risk in
+  §12 and it is answered by §12.6's G12.2, not by prose.
+* **Totality already enforces the fold discipline.** `lib/Totality.ml` rules
+  1–5 (rule 1 rejects `while` outright; rule 2 admits only structurally
+  descending self-recursion; a finite-range `for` iterates), gated at
+  `--pkg-totality=true`, with `totality: proven | unproven` stamped into
+  plan.json by `lib/DerivAst.ml` (§4.8). The counting-`while` admission was
+  withdrawn on 2026-12-06 (§9.11).
+* **The trap contract is a process abort, not a value.** `emit_trapping_arith`
+  in `safestos/cranelift` aborts on overflow (`SIGABRT`, `Overflow in
+  trappingSubtract/Multiply (Int64)`), pinned by
+  `sub_opcode_traps_on_overflow` / `mul_opcode_traps_on_overflow`, which
+  re-exec the test binary as a child because the abort cannot be caught.
+* **Missing.** No `charon`, no `aeneas` — not in this workspace, not in
+  `../dnx`, not in `../unfer`. A MIR *reader* exists since 2026-12-14 and needs
+  no extra tool: the flake's stable `rustc` prints MIR with
+  `RUSTC_BOOTSTRAP=1 -Zunpretty=mir`, which is what `scripts/llm-translate mir`
+  reads (G12.7). Nothing in this repository calls a language model, and no
+  credentials for one are configured in CI.
+
+### §12.1b Shipped: the loop, the Rust read and its three gates (2026-12-14)
+
+`scripts/llm-translate` runs the loop of §12.3 for the fragment §12.1
+measures, over the fixtures in `examples/rust-translate/`. The Rust file is the
+*specification* the prompt carries; `AddPair.aum` is the human translation the
+gates compare against, because no Rust→net frontend exists (§12.4 M2). A body
+of `let` lines and one `return` is read as a statement list, so the two sides
+may differ in shape and still compare. Before any gate runs, the Rust
+reference is read from its MIR (row 18): a reference outside the fragment stops
+`run` as a gap, because a loop or a call on the Rust side would otherwise be
+"verified" against a straight-line Austral body.
+
+The three gates, in order:
+
+* **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
+  (an unused parameter is refused here) and the fold-only totality rules.
+* **Closed-value gate** — `dnx-verify austral-check --reference-file` over the
+  two modules: both `main`s reduce and their canonical nets are compared.
+* **Open-body gate** — `dnx-verify austral-hash --expr` over each side's body:
+  the function itself, parameters unknown, so the digests compare the program
+  and not one of its values.
+
+`scripts/llm-translate selftest` — twenty-two rows, all `[pass]` on this host:
+
+| row | what it pins |
+|---|---|
+| 1 | no `--generator`: exit 2, `[gap]`, no candidate file written |
+| 2 | clean candidate: verified, and the record names all three gates |
+| 3 | one literal changed: refused by the closed-value gate |
+| 4 | `((x - y) + 8)`: closed-value gate says equivalent, open-body gate refuses |
+| 5 | syntax error: refused by the static gate |
+| 6 | repair loop: refused once, verified on attempt 2 (record says `attempts: 2`) |
+| 7 | oracle path absent: exit 2, `[gap]` |
+| 8 | `let` + `return` body: read as one statement list, and a mutation statement refused |
+| 9 | G12.2: the shipped fixture is accepted by both Austral frontends |
+| 10 | G12.2 control: an `if` body is accepted by the compiler, refused by the net translator |
+| 11 | G12.5: the overflow pair stops both processes (SIGABRT on the Rust side, a non-zero stop with the message on the Austral side) |
+| 12 | G12.5 control: the same pair with a factor that fits returns, and the gate reports it as a failure |
+| 13 | G12.7: the Rust reference's MIR reads as one `add`, with no branch and no call |
+| 14 | G12.7: an `if` body's MIR reads as one `cmp_gt` and one `if` |
+| 15 | G12.7 control: a `while` body's MIR is refused with `loop` named (a back edge) |
+| 16 | G12.7 control: a `bool` parameter is refused as `parameter`, not dropped from the count |
+| 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
+| 18 | the Rust read runs first: a reference outside the fragment (`LoopSum.rs`) stops `run` as a gap, and no candidate is compared |
+| 19 | G12.8, measured: an `Int64` entrypoint is refused by name, and `ExitCode` has two payload-free cases — the reason there is no sampled-input gate yet |
+| 20 | G12.9: an `if` body lowers to the same CPS body in two modules (the second frontend comparing what the net layer refuses), and the module name does not enter the comparison |
+| 21 | G12.9 control: swapped `if` arms are refused, with both bodies shown |
+| 22 | G12.9 control: a candidate whose compared body matches and whose `main` differs is refused, so the check covers the whole lowering and not one function |
+
+Row 4 is the measurement that shaped the loop, and it corrects the sketch.
+`((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
+`austral-check` reports it `equivalent (canonical nets identical)`: the closed
+comparison reduces `main`, so it cannot see the function. The open-body
+digests of the same two bodies differ (`a38c7b8e…` against the reference's
+`a2c99368…`). The closed gate therefore stays as a cheap first filter and the
+body gate is the one that decides; a loop with only the first would report a
+wrong program as verified.
+
+The same runs fix what the loop may claim. `(y + x)` is reported *different*
+from `(x + y)` though both are the same function: the net layer does not
+normalize commutativity, and a gate stricter than semantics is acceptable
+where a weaker one is not. The record also says
+`"inputs": "the fixed call in main"` and `"step_bound": "none"`, because this
+fragment has no loop to bound.
+
+One smaller fact from the same runs: this compiler needs parentheses around a
+mixed-operator expression (`x - y + 8` is a parse error, `((x - y) + 8)` is
+not).
+
+Another fact became a capability: a `let` plus `return` body used to be outside
+the loop's enforced shape, though the net translator accepted it and found it
+equal to `(x + y)`. The body is now read as a statement list — `let NAME: TYPE
+:= <expr>;` lines, then one `return <expr>;` — and hashed as that list, which
+the net layer reduces to the same digest as the expression it names
+(`a2c99368…` for both). A mutation (`x = y;`), a second `return` or an `if` is
+still refused, because a half-parsed body could compare two different programs
+and call them equal.
+
+G12.2 has a command of its own, `scripts/llm-translate frontends FILE...`: it
+runs the compiler and the net translator over each file and exits 1 when
+exactly one accepts it. `examples/rust-translate/IfBranch.aum` is the control —
+an `if` body the compiler lowers to a match and the net translator refuses —
+and it is measured, not assumed: the check that accepted everything was run
+over it and reported exit 0, which row 10 refuses. The same run found a smaller
+limit: the net translator refuses a module whose first line is a comment, so
+the fixtures carry none.
+
+The Rust side is no longer only prompt text. `scripts/llm-translate mir --rust
+FILE [--function NAME]` runs the flake's `rustc` with `RUSTC_BOOTSTRAP=1
+-Zunpretty=mir`, takes the function's block out of the dump, and classifies every
+line against the compared fragment. `x + y` arrives as `AddWithOverflow` plus
+its `assert`, and that pair reads as one `add`; `sub` and `mul` are the same
+shape, which is what `examples/rust-translate/BranchSum.rs` produces: its `if`
+is `Gt` and `switchInt` over a `bool` temporary, read as one `cmp_gt` and one
+`if` — the `if` half of M2's subset. The classifier is a whitelist, so a
+construct it does not know is refused with its line rather than admitted, and
+that refinement was forced by a measurement: `examples/rust-translate/LoopSum.rs`
+(a `while`) has the same comparison and the same `switchInt`, so shape alone
+would read a loop as an `if`. Only a back edge separates them, and the reader
+refuses one as `loop`, naming the `goto` that closes the cycle; a `switchInt` on
+a value that is not a `bool` is refused as `match`. The header carries the same
+kind of hole and now closes it: counting the `: i64` in it dropped every other
+parameter, so `examples/rust-translate/BoolParam.rs` (`x: bool`) passed as `0
+i64 parameter(s)`; every parameter must be `i64` or the body is refused as
+`parameter`. This is a measured piece of
+M2 and only that: the ops are *named* in the CPS vocabulary, they are not
+lowered to CoreIR or CPS, and no net is compared. A stable `rustc` prints MIR
+only with `RUSTC_BOOTSTRAP=1`, so the row says which compiler it used; no `rustc`
+makes rows 11-16 gaps.
+
+The selftest is a CI step since 2026-12-14: `build-and-test-linux` (the job
+that already built `austral` and the pinned `dnx-verify`) runs
+`scripts/llm-translate selftest` with `DNX_VERIFY` naming the pin, right after
+the translation-pair step. The pin's `austral-hash`/`austral-check` are the
+same subcommands the script calls, so no second checkout is needed and no
+credential exists for a model the step does not use.
+
+What is *not* shipped: nothing here calls a model, so row 2's "generator" is a
+fixture that ignores its prompt, and no CI job runs the selftest against a
+pinned host other than the one above — a host without the oracle reports rows
+2–6 as gaps, which is what the step's own text says.
+
+### §12.2 The generic pipeline, adapted row by row
+
+| generic proposal | what this tree does instead | why |
+|---|---|---|
+| Canonical λ-calculus with Church-encoded `BitVec<N>` for `u8`–`u64` | **Two canonical forms at two layers**: CPS IR (the compiler's own, opcode-tabled) and the net layer's `unf_hash`/`ted_string` | The bit-tuple encoding exists to make `x+1` and `1+x` identical. `ted` is already a canonical polynomial, and CPS is what the cell actually runs — encoding integers as booleans would add a translation step whose only check would be another translation |
+| `Step<Done, Cont>` + a shared `fold` combinator + `FuelExhausted` | `lib/Totality.ml`: `while` rejected, structural recursion or finite-range `for` admitted, result recorded in plan.json | There is no `FuelExhausted` constructor in the VM and no fuel in the JIT; inventing one would model a runtime that does not exist. Boundedness is a *compile-time admission* here, which is stronger: a function is either proven total or not compared |
+| `Result::Err(Overflow)` shared by both sides | Both sides must **abort**: the VM traps as above; the Rust side is built with `overflow-checks=on` so its panic aborts too | Mapping a trap to a returned value would compare two programs that behave differently at the only interesting input |
+| Aeneas `foo_fwd`/`foo_back` tuple pairing for `&mut` | One rule on the Rust side: `&mut T` becomes a returned `(T, R)` pair; Austral threads the same value linearly | Aeneas is not installed and is a large dependency; the *shape* it produces is what matters and can be required by the prompt and checked by the gate |
+| Symbolic input injection | Already present: `translate_austral_module` keeps parameters as unknowns and reads back `sym_expr` | No new code |
+| Parallel optimal β-reduction + α-equivalence readback | Already present: `translate_coreir`'s reducer, `isomorphism_witness`, `verified` | No new code |
+| Counterexample extraction from the differing subgraph | **Not built.** `dnx-verify` returns `Verdict::Different { left, right }` with each side's digest, live-agent count, value and entity list — not a node-level diff | A node-level diff needs new code in `dnx-verify`; the plan sizes it as M4 rather than claiming it |
+| LLM controller with retries | A script with a `--generator` command (stdin = prompt, stdout = source), no vendor SDK | The repo's other tools are wired the same way (`AVM_AUSTRAL`, `AVM_CPS2CELL`); a model choice must not become a build dependency, and CI must run the loop with a stub generator |
+
+### §12.3 The loop, as it would run
+
+One function at a time, in one direction, with the model untrusted at every
+step:
+
+1. **Describe the target.** Emit a prompt with the reference body, the
+   totality rules (no `while`, folds only, explicit `Int64`), the linear
+   return-tuple convention for `&mut`, and the build flags the gates will use.
+2. **Generate.** `scripts/llm-translate` runs the generator command and writes
+   the candidate `Candidate.aum`. With no generator set the script exits 2 and
+   says so; it does not fall back to anything.
+3. **Static gate.** `austral compile` the candidate with `--pkg-totality=true`
+   (linearity is the compiler's own) and `rustc --emit=metadata
+   -C overflow-checks=on` for the Rust side. A rejection is fed back verbatim.
+4. **Structural gate.** `dnx-verify austral-check --reference-file
+   Ref.aum --austral-file Candidate.aum`. Today this compares straight-line
+   `Int64`/`F64`/`Bool` bodies; a candidate outside that fragment comes back
+   exit 2 / `unsupported`, which the loop reports as *not covered*, never as
+   a pass.
+5. **Behavioural gate (the one that covers loops).** Both functions are
+   compiled and executed on the same bounded input set: the Rust side through
+   `rustc`, the Austral side as a cell through `avm-pkg load --exec` (the
+   shape `examples/nix-pkg/run.sh` already uses). An input whose outputs differ
+   — including "both abort" for the trap cases — is a counterexample. The step
+   bound and the input list are part of the record, so the result reads
+   "equivalent on N inputs up to step bound B", never "equivalent".
+6. **Repair.** A failure from 3, 4 or 5 goes back to step 2 as a new prompt,
+   at most three times; a run that ends on a refusal is recorded as a refusal.
+
+Shipped today (§12.1b): steps 1–3 and the repair loop, plus a fourth gate that
+compares the two *bodies* rather than the two `main` values. Before step 1 the
+reference is read from its MIR (G12.7), so the Rust file is read rather than
+quoted and a body outside the fragment stops the run. An `if` body, which the
+net layer refuses, is compared at the CPS lowering (G12.9). Step 5 — the behavioural
+gate that is the only cover for loops — is unbuilt, and **G12.8** records why:
+the Austral entrypoint returns `ExitCode`, which is success or failure and
+carries no value, so a run has no channel to read a computed `Int64` from.
+Measured two ways (selftest row 19): `austral compile` refuses an `Int64` `main`
+with "The type of the entrypoint function must be `ExitCode`", and
+`lib/builtin/Pervasive.aui` gives `ExitCode` exactly two payload-free cases.
+Step 5 therefore needs a runtime output channel before it can be built; until
+then the trap pair is the only executed comparison, and it compares a stop and
+a message, not a value. The record says so in `behavioural_gate`.
+
+### §12.4 Milestones (M1 and M2 shipped in part; the sizes are the intended work)
+
+| milestone | content | status |
+|---|---|---|
+| M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. The lowering to CoreIR/CPS and the differential test are still missing; the reader means the Rust side is measured, not that it is translated |
+| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2, and its behavioural gate depends on G12.8's output channel |
+| M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
+
+### §12.5 Boundaries (enforced, not promised)
+
+| feature | handling |
+|---|---|
+| `Int64`/`Float64`/`Bool` straight-line bodies | comparable at the net layer today |
+| `u8`–`u32`, tuples, enums | a compile-level concern first: `austral` must accept the candidate, then M2's lowering decides whether the net layer sees it; today it does not |
+| loops | behavioural gate only; the structural gate refuses (exit 2, `unsupported`) |
+| `&mut T` | returned `(T, R)` tuple; a candidate that leaves it borrowed fails the static gate |
+| `Vec`/`Box`, heap, I/O, FFI | out of scope. FFI is refused twice over: `Totality` rule 3 rejects foreign calls in package modules, and the loader's per-symbol `Call:<symbol>` gate refuses the call at load time (§4.14) |
+
+### §12.6 Files, and the gates that keep it honest
+
+Proposed placement, following the existing seams: the Rust→CoreIR lowering
+belongs beside the Austral one in `../unfer/logos` (it owns `CoreIR`; the
+`dnx-verify` path dep already versions that crate), while the orchestrator
+belongs here as `scripts/llm-translate` with its fixtures under
+`examples/rust-translate/`.
+
+* **G12.1** the orchestrator with **no** generator exits 2 and writes nothing —
+  a model that is absent is not a model that agreed. *Shipped; selftest row 1.*
+* **G12.2** the two Austral frontends agree: every fixture is fed to both
+  `austral compile --pkg-totality=true` and `translate_austral_module`; a
+  fixture one accepts and the other rejects fails the gate, so a widening
+  subset cannot go unnoticed. *Shipped as `scripts/llm-translate frontends`;
+  selftest rows 9 and 10 — row 10 is `IfBranch.aum`, which the compiler accepts
+  and the net translator refuses, so a check that accepted everything reads
+  red.*
+* **G12.3** the stub generator's control: a candidate with one literal changed
+  must be reported exit 1 by the closed-value gate; a candidate with the same
+  value and a different body must be reported exit 1 by the body gate. *Shipped;
+  selftest rows 3 and 4 — row 4 is the one that fails if the body gate is
+  unwired.*
+* **G12.4** `dnx-verify` absent (`../dnx` not checked out) → the net stages
+  report `[gap]`, exit 2, and the record says not covered. This is the same rule
+  as `examples/nix-pkg/run.sh --x86-only`. *Shipped; selftest rows 7 and the
+  `can_net=0` path, which turns rows 2-6 into gaps rather than failures.*
+* **G12.5** the trap pair: a `u64`-overflow fixture must abort on both sides and
+  the gate must assert the abort and the message, out of process (the shape of
+  the two `cps_tests.rs` re-exec tests), not a returned error value. *Shipped as
+  `scripts/llm-translate trap`; selftest rows 11 and 12 — row 12 changes the
+  factor so the product fits, and the gate must report the return as a failure.
+  The pair is `examples/rust-translate/OverflowMul.{rs,aum}`: the Rust side is
+  built with `-C panic=abort` and dies by SIGABRT, the Austral side is built
+  with `--target-type=exe` and stops the process with status 255 after
+  `trappingMultiply`'s message. Both fixtures carry an `unreachable` marker, so
+  a trap and a returned value cannot be confused; the gate refuses a fixture
+  without it (exit 2). The JIT's own uncatchable abort is still pinned by the
+  `cps_tests.rs` re-exec tests — this gate measures the two executables.*
+* **G12.6** every recorded run names its bounds: generator command, retry
+  count, input set and step bound. A run that does not name them is not a
+  result. *Shipped; the record carries `inputs`, `step_bound`, `attempts` and
+  `max_retries`.*
+* **G12.7** the Rust side is read, not quoted: the reference function's MIR must
+  be inside the compared fragment, and every other construct is refused with the
+  line that carries it. *Shipped as `scripts/llm-translate mir`; selftest rows
+  13-16 and 18 — row 14 is `BranchSum.rs`, whose `if` must read `cmp_gt` and `if`, and
+  row 15 is `LoopSum.rs`, whose `while` must be refused as `loop` because its
+  back edge is the only thing that separates it from that `if`, row 16 is
+  `BoolParam.rs`, whose `bool` parameter must be refused as `parameter`, and
+  row 18 wires the read into `run` itself: a reference outside the fragment
+  stops the run as a gap before a candidate is compared.*
+  A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1`, so the gate sets it
+  and says which compiler it used; this names the ops, it does not lower them.*
+* **G12.8** a comparison this loop cannot run is *recorded as not covered*, not
+  left out: §12.3 step 5 samples inputs and compares outputs, and the Austral
+  side has no output to compare. *Shipped as the record's `behavioural_gate`
+  field plus selftest row 19, which measures both halves of the reason: an
+  `Int64` entrypoint is refused by `austral compile` ("must be `ExitCode`"),
+  and `ExitCode` declares two payload-free cases. A runtime output channel makes
+  this field a comparison; until then `inputs` and `step_bound` describe a run
+  that compares bodies, not samples.*
+* **G12.9** an `if` body is compared one layer below the nets: `scripts/llm-translate
+  cps --reference … --candidate … --function …` lowers both modules with
+  `--use-cps-jit --emit-cps-only`, reads each function's CPS body from the
+  compiler's own `CPS_DEBUG` text, and requires the two bodies to be identical —
+  and the two whole lowerings too, every function's signature and body. This is
+  the only comparison an `if` body has — the net layer refuses it (row 10) and
+  the body gate cannot hash it. *Shipped; selftest rows 20, 21 and 22 — row 21
+  is `IfSwapped.aum`, whose swapped arms must read `different`, so a comparison
+  that always agreed is red, and row 22 is the hole measured on the gate as
+  first written: `IfOther.aum`'s `choose` is identical to `IfSame.aum`'s and its
+  `main` calls it with another constant, which a body-only comparison passed.*
+  The limit is stated in the gate: the module name does not enter the text and a
+  rename leaves it unchanged (`IfRenamed.aum`, row 20), so the check is
+  structural equality and it refuses an equivalent body written another way.
+
+### §12.7 What this section does not claim
+
+§12.1b's rows are measured; the translation itself is not. The oracle's
+coverage is narrow (straight-line `Int64`/`F64`/`Bool`), so a green run says
+two bodies agree in that fragment and the candidate compiles linearly. G12.7
+reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
+is one arithmetic op or one `if`, not that any net describes it. Loops,
+`u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
+the reader and refused by the net layer; G12.9 compares it one layer down, at
+the CPS lowering, over the whole module's lowering, and that comparison is
+structural — a differently shaped but
+equivalent `if` is refused, not judged — the
+behavioural gate of §12.3 step 5 does not exist yet (G12.8: the Austral side
+reports `ExitCode`, success or failure, so there is no value to compare), and
+every "verified" here compared a human-written reference against a fixture. The model's role stays
+what the generic sketch says it is: an untrusted source of candidates whose
+only standing is what the gates say about them.

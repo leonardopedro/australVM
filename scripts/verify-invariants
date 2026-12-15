@@ -119,11 +119,16 @@ check_py_gap_ok() {
         gap "$name (tooling absent: python3 not on PATH)"
         return 0
     fi
-    "$@" 2>&1 | sed 's/^/    /'
-    local rc=${PIPESTATUS[0]}
+    local out rc
+    out=$("$@" 2>&1)
+    rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /'
     case "$rc" in
         0) PASSED=$((PASSED + 1)); echo "[pass] $name" ;;
-        2) gap "$name (toolchain absent)" ;;
+        # The script's own last line is the reason (it names the missing tool and
+        # what was still measured), so the gap says which capability is gone
+        # instead of only that something was absent.
+        2) gap "$name (toolchain absent${out:+: ${out##*$'\n'}})" ;;
         # Not `fail`: there is no such helper in this script, so it used to print
         # "fail: command not found" and count neither a pass nor a failure — a
         # red check that read as a green one.
@@ -468,9 +473,9 @@ else
 fi
 check_py_gap_ok "UL7b: the three extracted .ml modules are byte-identical to why3 extract of their .mlw" \
     python3 "$repo_root/scripts/check-why3-extraction-pins"
-_ul7b_run "UL7b: every spec with integer arithmetic declares the A1 no-wrap bound" \
+check_py_gap_ok "UL7b: every spec with integer arithmetic declares the A1 no-wrap bound" \
     python3 "$repo_root/scripts/check-why3-a1-range"
-_ul7b_run "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
+check_py_gap_ok "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
     python3 "$repo_root/scripts/check-why3-a1-range" --selftest
 
 # --- Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5) ---
@@ -4509,7 +4514,13 @@ if command -v why3 >/dev/null 2>&1; then
         check "LFI: the CPS gate extracts with the existing driver" false
         check "LFI: the CPS gate extraction matches its pinned module" false
     fi
-    if why3 prove -P alt-ergo "$mlw" >"$tmp/prove" 2>&1; then
+    if ! command -v alt-ergo >/dev/null 2>&1; then
+        # Why3 without `alt-ergo` proves nothing, and "did not conclude" would
+        # read as a broken goal (the 2026-12-14 aarch64 host: every `-P
+        # alt-ergo` run failed there while the extraction above matched). The
+        # proof is a measurement this host does not have, so it is a gap.
+        gap "LFI: the CPS gate's proof goals not checked (tooling absent: alt-ergo not on PATH; the extraction above was still compared)"
+    elif why3 prove -P alt-ergo "$mlw" >"$tmp/prove" 2>&1; then
         check "LFI: the CPS gate's proof goals are Valid under alt-ergo" true
     else
         echo "  [detail] CPS gate proof did not conclude:" >&2
@@ -4784,8 +4795,23 @@ check "LFI: the checked clamp's spectre guard is a barrier, not a bare csel (L4)
 # only where it cannot run at all: a non-AArch64 host, or no rustc (which the
 # script reports as exit 2, the gate as an explained gap).
 if [ "$(uname -m)" = "aarch64" ] && command -v rustc >/dev/null 2>&1; then
-    check "LFI: the AArch64 executor maps cell text PROT_BTI and refuses unpadded entries (L4)" \
-        "$repo_root/examples/nix-pkg/bti-exec-selfcheck.sh"
+    # Exit 2 is the script's "this host cannot exercise BTI" code (its own
+    # header: a host without the CPU feature or the kernel's PROT_BTI support is
+    # reported, never passed). Measured on this aarch64 host: the executor's
+    # `mprotect` of the stub page returns EINVAL, so case 1 cannot run at all —
+    # that is an absent capability, and it used to read as a failure.
+    _bti_out=$("$repo_root/examples/nix-pkg/bti-exec-selfcheck.sh" 2>&1)
+    _bti_rc=$?
+    if [ "$_bti_rc" -eq 2 ]; then
+        gap "LFI: the AArch64 executor BTI self-check not run (${_bti_out##*$'\n'})"
+    else
+        [ -n "$_bti_out" ] && printf '%s\n' "$_bti_out" | sed 's/^/  /' >&2
+        # One `check` statement, counted by `scripts/check-census` the way the
+        # plan counts it: the verdict moves, the statement does not.
+        _bti_verdict=false
+        [ "$_bti_rc" -eq 0 ] && _bti_verdict=true
+        check "LFI: the AArch64 executor maps cell text PROT_BTI and refuses unpadded entries (L4)" "$_bti_verdict"
+    fi
 else
     gap "LFI: the AArch64 executor BTI self-check needs an AArch64 host and rustc"
 fi

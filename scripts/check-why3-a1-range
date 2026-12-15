@@ -39,7 +39,8 @@ Selftest: `--selftest` re-runs the rules over synthetic specs, one per way a
 spec can be wrong, and requires each to be refused. Default subject set is
 `lib/why3_plugin/*.mlw`.
 
-Exit codes: 0 ok, 1 failure.
+Exit codes: 0 ok, 1 failure, 2 the prover is missing (the band was still
+checked textually), which the gate reports as an explained gap.
 """
 
 from __future__ import annotations
@@ -232,13 +233,26 @@ def check_file(path: pathlib.Path) -> None:
     check_text(path.read_text(), str(path.relative_to(ROOT)))
 
 
-def prove(paths, note) -> int:
-    """Run the proofs when Why3 is available; report the gap when it is not."""
+def prove(paths, note) -> tuple[int, bool]:
+    """Run the proofs when the prover is available; report the gap when it is.
+
+    Returns `(failures, prover_absent)`. Why3 without its `alt-ergo` prover is
+    the same absent capability as no Why3 at all — this channel's `alt-ergo`
+    cannot be built on every host (measured 2026-12-14: an aarch64 host where
+    `why3 prove -P alt-ergo` reports "did not conclude" for every spec while
+    the specs and the extraction are fine). The textual band check above is the
+    half this script owns, and it still runs either way.
+    """
     why3 = shutil.which("why3")
     if why3 is None:
         note("why3 is not on PATH: the band was checked textually only, and "
              "the specs were not re-proved")
-        return 0
+        return 0, False
+    if shutil.which("alt-ergo") is None:
+        note("alt-ergo is not on PATH: why3 prove -P alt-ergo cannot run here, "
+             "so the band was checked textually only and the specs were not "
+             "re-proved")
+        return 0, True
     failed = 0
     env, tmp = why3_env(why3)
     try:
@@ -253,7 +267,7 @@ def prove(paths, note) -> int:
     finally:
         if tmp is not None:
             tmp.cleanup()
-    return failed
+    return failed, False
 
 
 GOOD = """module Good
@@ -343,7 +357,7 @@ def main(argv: list[str]) -> int:
             print(f"[FAIL] {why}")
     if failed:
         return 1
-    failed = prove(files, note)
+    failed, prover_absent = prove(files, note)
     for gap in gaps:
         print(f"[note] {gap}")
     if failed:
@@ -355,7 +369,9 @@ def main(argv: list[str]) -> int:
     print(f"[ok] A1 no-wrap band: {len(banded)} spec(s) with integer arithmetic "
           f"declare |v| < 2^62 and guard every operand ({', '.join(banded) or 'none'}); "
           f"{len(quiet)} spec(s) with none ({', '.join(quiet) or 'none'})")
-    return 0
+    # Exit 2 is the documented "toolchain absent" code, so the gate reports the
+    # skipped proof as an explained gap instead of reading it as a failure.
+    return 2 if prover_absent else 0
 
 
 if __name__ == "__main__":

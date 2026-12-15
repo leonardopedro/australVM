@@ -310,6 +310,19 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   uploads the rows and raw notices as a 90-day artifact plus the job summary,
   so the evidence outlives any one machine; it does not commit —
   `nightly-record --pending --write` is the one-command owner catch-up.
+  Run #11 (`49218288408`, 2026-12-14) exercised it end to end: the aggregate
+  line carried all 21 clocks, the reader turned it into both rows, and the
+  `record-clocks` job uploaded `nightly-clocks-49218288408-1` (148 B) while the
+  parallel half's 408 KB log artifact stayed behind a 401. It also measured
+  that the failure `::error` was not readable as an attribution: the ten-notice
+  cap had already dropped the per-case notices, and the message truncates near
+  4 KB, so the sweep's `w3-drift-controls: FAIL <case>` line — one of more than
+  40 matches for "fail", since every case's `gate:` line contains "failed" —
+  was cut before GitHub's cap and the red run named no case. Both halves now
+  print a `---- case ----` block first (the sweep's FAIL lines, a read-only
+  control's `[FAIL] scripts/… exited N`, a control's own `FAIL:`), and the
+  sections under it are cut to 12/12/18 lines so the attribution survives both
+  cuts.
 - `scripts/ci-logs` — reads a GitHub Actions job's log through the REST API
   with `GH_TOKEN` (or `GITHUB_TOKEN`) from the environment, because the web log
   needs admin rights. No arguments: the latest run on the current branch, its
@@ -1066,8 +1079,8 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   so `build-and-test.yml` runs it as its own `census` job (checkout + python3,
   seconds) rather than a step in the long gate job: adding a `check` to
   `scripts/verify-invariants` now fails a pull request until the plan quotes the
-  new numbers. Last measured 2026-12-12 at `d4372cfed`: `428 statements, 265
-  distinct, 39 probe rows (32 matched), 172 covered, 93 neither, copy 0`.
+  new numbers. Last measured 2026-12-14: `430 statements, 266 distinct, 41 probe
+  rows (33 matched), 173 covered, 93 neither, copy 0`.
 - `scripts/lib/arch.sh` — the one recorded-arch reader for the W5 object
   digest (`avm_recorded_arch`, `avm_host_arch`, `avm_arch_gap`), sourced by
   `verify-invariants`, `obj-drift-control` and `w5-arch-gap-control` so all
@@ -1160,7 +1173,14 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   again the same day after the derived artifacts were re-done (`clif2mm0
   --write`, the `flux1d` pin, the PC08 captures and the restored pkg prefix
   check): `333 passed, 14 explained gap(s), 0 failed`, recorded as
-  `docs/data/gate/2026-12-13-ocaml-shell-pc08-citations.log`.
+  `docs/data/gate/2026-12-13-ocaml-shell-pc08-citations.log`. After the `div`
+  opcode merged and its `isa` statements were re-approved (199, closure
+  `8c5f6560…`): `332 passed, 15 explained gap(s), 0 failed`, recorded as
+  `docs/data/gate/2026-12-13-ocaml-shell-div-approval.log` — the extra gap is
+  W5's object digest, recorded on another arch. On 2026-12-14, after the
+  egison/LFI/nix-pkg commits merged: `333 passed, 14 explained gap(s), 0 failed`
+  (`docs/data/gate/2026-12-14-ocaml-shell-egison-pkg.log`), where UL7b passes
+  because the sibling `unfer` checkout is present.
 - Entry points outside `scripts/`: the `Makefile` (`make all` / `make test` /
   `make test-suite` / `make test-drift` / `make test-all` / `make bridge`, all guarded by `check-bridge-fresh`; `make w9` for the two
   lean-shell checks below; `make chain-pair` for the two-root bootstrap
