@@ -16,7 +16,8 @@
 #
 #   scripts/llm-translate run --rust FILE --reference FILE --candidate FILE \
 #                            --generator CMD [--function NAME] \
-#                            [--max-retries N] [--record FILE]
+#                            [--max-retries N] [--record FILE] \
+#                            [--inputs "A B; C D"]
 #   scripts/llm-translate body FILE FUNCTION
 #   scripts/llm-translate frontends FILE...
 #   scripts/llm-translate trap --rust FILE --austral FILE [--function NAME]
@@ -25,12 +26,14 @@
 #   scripts/llm-translate cps --reference FILE --candidate FILE --function NAME
 #   scripts/llm-translate coreir --rust FILE --austral FILE --function NAME
 #   scripts/llm-translate rust-cps --rust FILE --austral FILE --function NAME
+#   scripts/llm-translate behaviour --rust FILE --austral FILE --function NAME \
+#                                  --inputs "A B; C D"
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
 # the candidate module on stdout. A CMD may name a model client or a stub.
 #
-# Exit 0: verified (all three gates passed). 1: the candidate was refused
+# Exit 0: verified (the gates passed). 1: the candidate was refused
 # (compile error, different value, different body, or an exhausted retry
 # budget). 2: the run could not be made (no generator, no `dnx-verify`, no
 # `austral`) or the input is not in the compared fragment — a gap, and the
@@ -173,6 +176,7 @@ RECORD=
 ORACLE=${DNX_VERIFY:-}
 AUSTRAL=${AVM_AUSTRAL:-}
 PROMPT_OUT=
+INPUTS=
 
 parse_run() {
     while [ $# -gt 0 ]; do
@@ -187,6 +191,7 @@ parse_run() {
             --oracle) ORACLE=$2; shift 2 ;;
             --austral) AUSTRAL=$2; shift 2 ;;
             --prompt-out) PROMPT_OUT=$2; shift 2 ;;
+            --inputs) INPUTS=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;
             *) die 2 "unknown argument: $1" ;;
         esac
@@ -259,6 +264,7 @@ run_loop() {
     [ -n "$PROMPT_OUT" ] && printf '%s\n' "$prompt" > "$PROMPT_OUT"
 
     local static=no gate_a=no gate_b=no digest_ref digest_cand
+    local behaviour_gate="not covered — no --inputs given; printLn gives the output channel (G12.8)"
     if [ "$BODY_GATE" = net ]; then
         digest_ref=$(digest_of_body "$REF_BODY")
         case $digest_ref in
@@ -376,7 +382,30 @@ form, not only its value."
             gate_b=identical
         fi
 
-        record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
+        # Stage 4: the behavioural gate (G12.8), when an input set was given.
+        # Both functions are compiled and run on the same bounded inputs; the
+        # Rust side prints its result, the Austral side prints through Pervasive
+        # `printLn` (stdout), and the two output lists must match. Without
+        # `--inputs` the record says not covered, never a pass.
+        if [ -n "$INPUTS" ]; then
+            local beh_out beh_rc
+            beh_out=$("$SELF" behaviour --rust "$RUST" --austral "$CANDIDATE" \
+                --function "$FUNCTION" --inputs "$INPUTS" 2>&1)
+            beh_rc=$?
+            if [ "$beh_rc" -eq 2 ]; then
+                gap "the behavioural gate could not run: $beh_out"
+            fi
+            if [ "$beh_rc" -ne 0 ]; then
+                printf '%s\n' "$beh_out" >&2
+                feedback="behavioural gate (compiled and run on the input set):\n$beh_out"
+                printf 'llm-translate: attempt %s: behavioural gate: different\n' "$attempt" >&2
+                prompt=$(prompt_text "$feedback")
+                continue
+            fi
+            behaviour_gate="agreed on inputs: $INPUTS"
+        fi
+
+        record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE" "$behaviour_gate"
         if [ "$BODY_GATE" = cps ]; then
             printf "llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses an \`if\` body, so the closed-value gate is not covered)\n"
             return 0
@@ -386,12 +415,12 @@ form, not only its value."
         return 0
     done
 
-    record "refused" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
+    record "refused" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE" "$behaviour_gate"
     printf 'llm-translate: refused after %s attempt(s)\n' "$attempt" >&2
     return 1
 }
 
-record() { # verdict, attempts, static, gate_a, gate_b, mir
+record() { # verdict, attempts, static, gate_a, gate_b, mir, behaviour
     [ -n "$RECORD" ] || return 0
     {
         printf '{\n'
@@ -408,9 +437,13 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "static_gate": "%s",\n' "$3"
         printf '  "closed_value_gate": "%s",\n' "$4"
         printf '  "open_body_gate": "%s",\n' "$5"
-        printf '  "inputs": "the fixed call in main (loop-free fixture; no sampled inputs)",\n'
+        if [ -n "$INPUTS" ]; then
+            printf '  "inputs": "%s",\n' "$INPUTS"
+        else
+            printf '  "inputs": "none given (--inputs; the fixed call in main is not a sample set)",\n'
+        fi
         printf '  "step_bound": "none (no loop in the compared fragment)",\n'
-        printf '  "behavioural_gate": "not covered — the Austral entrypoint returns ExitCode, which is success or failure and carries no value, so a sampled-input comparison has no output to read (G12.8)",\n'
+        printf '  "behavioural_gate": "%s",\n' "$7"
         printf '  "verdict": "%s"\n' "$1"
         printf '}\n'
     } > "$RECORD"
@@ -1255,9 +1288,220 @@ cmd_rust_cps() {
     return 1
 }
 
+# ── behaviour ───────────────────────────────────────────────────────────────
+#
+# Step 5 of §12.3 (G12.8): both functions are compiled and executed on the
+# same bounded input set. The output channel is Pervasive `printLn`, measured:
+# the compiler refuses an `Int64` entrypoint, but an `ExitCode` entrypoint can
+# print a computed `Int64` to stdout through `printLn`. The Rust side is an
+# `include!` driver built with `-C overflow-checks=on -C panic=abort`; the
+# Austral side is a driver module that imports the function and prints each
+# call with `printLn`. The two output lists must match; when both sides stop on
+# the input set (a trap), that input counts as equal, as step 5 says. Only
+# `i64`/`Int64` parameters and an `Int64` return are in this gate; anything
+# else is a gap.
+
+behaviour_signature() { # file function -> module|params|return
+    local file=$1 fn=$2 module sig
+    module=$(sed -n 's/^[ \t]*module body \([A-Za-z0-9_.]*\) is[ \t]*$/\1/p' "$file" \
+        | head -n 1)
+    [ -n "$module" ] || return 2
+    sig=$(awk -v fn="$fn" '
+        $0 ~ "^[ \t]*function[ \t]+" fn "\\(" {
+            line = $0
+            sub(/^[ \t]*function[ \t]+[A-Za-z0-9_]+\(/, "", line)
+            endpos = index(line, "):")
+            if (endpos == 0) next
+            params = substr(line, 1, endpos - 1)
+            rest = substr(line, endpos + 2)
+            sub(/^[ \t]*/, "", rest)
+            ret = rest
+            sub(/[ \t].*/, "", ret)
+            print params "|" ret
+            found = 1; exit
+        }
+        END { if (!found) exit 1 }
+    ' "$file") || return 3
+    printf '%s|%s\n' "$module" "$sig"
+}
+
+cmd_behaviour() {
+    local rust='' austral='' function='' inputs=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            --inputs) inputs=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral module: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+    [ -n "$inputs" ] \
+        || die 2 "--inputs is required (groups of integers separated by ';', values by a space)"
+
+    local sig_info module params ret rest
+    sig_info=$(behaviour_signature "$austral" "$function") \
+        || gap "cannot read the signature of $function in $austral"
+    module=${sig_info%%|*}
+    rest=${sig_info#*|}
+    params=${rest%|*}
+    ret=${rest#*|}
+    case $module in
+        *[!A-Za-z0-9_.]*) gap "not a module name: $module" ;;
+    esac
+    [ "$ret" = "Int64" ] \
+        || gap "the behavioural gate covers an Int64 return; $austral returns $ret"
+
+    local -a param_parts
+    IFS=',' read -ra param_parts <<< "$params"
+    local p pname arity=0 aui_params=''
+    for p in ${param_parts[@]+"${param_parts[@]}"}; do
+        p=$(printf '%s' "$p" | tr -d '[:space:]')
+        [ -n "$p" ] || gap "empty parameter in $austral's $function signature"
+        case $p in
+            *:Int64) ;;
+            *) gap "the behavioural gate covers Int64 parameters; $function has $p" ;;
+        esac
+        pname=${p%%:*}
+        valid_name "$pname" || gap "not a parameter name: $pname"
+        aui_params="${aui_params:+$aui_params, }$pname: Int64"
+        arity=$((arity + 1))
+    done
+
+    local -a rows input_rows
+    local row vals v args n_groups=0
+    IFS=';' read -ra rows <<< "$inputs"
+    for row in "${rows[@]}"; do
+        row=$(printf '%s' "$row" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        [ -n "$row" ] || continue
+        read -ra vals <<< "$row"
+        [ "${#vals[@]}" -eq "$arity" ] \
+            || die 2 "input '$row' has ${#vals[@]} value(s); $function takes $arity"
+        for v in "${vals[@]}"; do
+            printf '%s' "$v" | grep -Eq '^-?[0-9]+$' \
+                || die 2 "not an integer in input '$row': $v"
+        done
+        input_rows+=("$row")
+        n_groups=$((n_groups + 1))
+    done
+    [ "$n_groups" -gt 0 ] || die 2 "--inputs names no input"
+
+    local rustc_bin=${RUSTC:-}
+    if [ -z "$rustc_bin" ]; then
+        rustc_bin=$(command -v rustc 2>/dev/null || true)
+    fi
+    [ -n "$rustc_bin" ] && [ -x "$rustc_bin" ] \
+        || gap "no rustc: the Rust side of the behavioural gate cannot be built"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the Austral side cannot be built"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+
+    local work log rust_abs
+    work=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+    rust_abs=$(cd "$(dirname "$rust")" && pwd)/$(basename "$rust")
+
+    {
+        printf 'include!(r#"%s"#);\n\n' "$rust_abs"
+        printf 'fn main() {\n'
+        for row in "${input_rows[@]}"; do
+            read -ra vals <<< "$row"
+            args=''
+            for v in "${vals[@]}"; do
+                args="${args:+$args, }$v"
+            done
+            printf '    println!("{}", %s(%s));\n' "$function" "$args"
+        done
+        printf '}\n'
+    } > "$work/rust_driver.rs"
+    if ! log=$("$rustc_bin" -C overflow-checks=on -C panic=abort \
+        -o "$work/rust-bin" "$work/rust_driver.rs" 2>&1); then
+        gap "the Rust fixture does not build for the behavioural gate: $log"
+    fi
+
+    cp "$austral" "$work/$module.aum"
+    printf 'module %s is\n    function %s(%s): Int64;\nend module.\n' \
+        "$module" "$function" "$aui_params" > "$work/$module.aui"
+    {
+        printf 'import %s (%s);\n\n' "$module" "$function"
+        printf 'module body BehaviourDriver is\n    function main(): ExitCode is\n'
+        for row in "${input_rows[@]}"; do
+            read -ra vals <<< "$row"
+            args=''
+            for v in "${vals[@]}"; do
+                args="${args:+$args, }$v"
+            done
+            printf '        printLn(%s(%s));\n' "$function" "$args"
+        done
+        printf '        return ExitSuccess();\n    end;\nend module body.\n'
+    } > "$work/BehaviourDriver.aum"
+    if ! log=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$AUSTRAL" compile "$work/$module.aum" "$work/BehaviourDriver.aum" \
+        --use-cps-jit --target-type=exe --pkg-totality=true --allow-all \
+        --entrypoint=BehaviourDriver:main --output="$work/behaviour.bin" 2>&1); then
+        gap "the Austral module does not build for the behavioural gate: $log"
+    fi
+
+    # The Rust side runs in a shell of its own, so a trap's "Aborted (core
+    # dumped)" notice is that shell's to print and does not pollute this gate.
+    bash -c '"$1" > "$2" 2> "$3"' _ "$work/rust-bin" "$work/rust.out" "$work/rust.err" 2> /dev/null
+    local rstatus=$?
+    LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$work/behaviour.bin" > "$work/aus.out" 2> "$work/aus.err"
+    local astatus=$?
+
+    if [ "$rstatus" -ne 0 ] || [ "$astatus" -ne 0 ]; then
+        if [ "$rstatus" -ne 0 ] && [ "$astatus" -ne 0 ]; then
+            printf '[pass] %s: %s stops on the input set on both sides (rust status %s, austral status %s)\n' \
+                "$rust" "$function" "$rstatus" "$astatus"
+            return 0
+        fi
+        printf '[FAIL] %s: %s stops on the input set on one side only (rust status %s, austral status %s)\n' \
+            "$rust" "$function" "$rstatus" "$astatus"
+        return 1
+    fi
+
+    local -a rout aout
+    mapfile -t rout < "$work/rust.out"
+    mapfile -t aout < "$work/aus.out"
+    if [ "${#rout[@]}" -ne "$n_groups" ] || [ "${#aout[@]}" -ne "$n_groups" ]; then
+        printf '[FAIL] %s: %s printed %s line(s) from the Rust side and %s from the Austral side for %s input(s)\n' \
+            "$rust" "$function" "${#rout[@]}" "${#aout[@]}" "$n_groups"
+        return 1
+    fi
+    local i diffs=0
+    for ((i = 0; i < n_groups; i++)); do
+        if [ "${rout[$i]}" != "${aout[$i]}" ]; then
+            if [ "$diffs" -eq 0 ]; then
+                printf '[FAIL] %s: %s differs on the input set\n' "$rust" "$function"
+            fi
+            printf '       input %s: rust %s, austral %s\n' \
+                "${input_rows[$i]}" "${rout[$i]}" "${aout[$i]}"
+            diffs=$((diffs + 1))
+        fi
+    done
+    [ "$diffs" -eq 0 ] || return 1
+    printf '[pass] %s: %s agrees on %s input(s):' "$rust" "$function" "$n_groups"
+    for ((i = 0; i < n_groups; i++)); do
+        printf ' %s => %s;' "${input_rows[$i]}" "${rout[$i]}"
+    done
+    printf '\n'
+    return 0
+}
+
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Forty-six rows, each a property of the loop rather than of a model: a missing
+# Fifty rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1809,6 +2053,84 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 47-49. The behavioural gate (G12.8): both sides are compiled and run
+        #     on an explicit input set, and the output lists must match. The
+        #     output channel is Pervasive `printLn` (stdout), measured: an
+        #     `Int64` entrypoint is refused, but an `ExitCode` entrypoint can
+        #     print a computed `Int64`.
+        out=$("$SELF" behaviour --rust "$rust" --austral "$ref" --function add_pair \
+            --inputs "0 0;1 2;3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair agrees on 3 input(s): 0 0 => 0; 1 2 => 3; 3 4 => 7;'; then
+            st_ok "behaviour: both sides agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the three outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 48. The control: the cheat body agrees with `main`'s fixed call (and
+        #     with the closed-value gate) but differs on another input.
+        sed 's/return (x + y);/return ((x - y) + 8);/' "$ref" > "$tmp/behaviour-cheat.aum"
+        out=$("$SELF" behaviour --rust "$rust" --austral "$tmp/behaviour-cheat.aum" --function add_pair \
+            --inputs "1 2;3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair differs on the input set' \
+            && printf '%s' "$out" | grep -q 'input 1 2: rust 3, austral 7'; then
+            st_ok "behaviour control: a different output on an input is a counterexample"
+        else
+            st_no "behaviour control: expected exit 1 naming input 1 2 (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 49. The trap case: both sides stop on the overflowing input, and
+        #     step 5 counts "both abort" as equal (SIGABRT on the Rust side, a
+        #     non-zero stop on the Austral side).
+        cat > "$tmp/BehTrap.rs" <<'BEH_EOF'
+pub fn mul(a: i64, b: i64) -> i64 {
+    a * b
+}
+BEH_EOF
+        cat > "$tmp/BehTrap.aum" <<'BEH_EOF'
+module body BehTrap is
+    function mul(a: Int64, b: Int64): Int64 is
+        return trappingMultiply(a, b);
+    end;
+
+    function main(): Int64 is
+        return mul(2, 3);
+    end;
+end module body.
+BEH_EOF
+        out=$("$SELF" behaviour --rust "$tmp/BehTrap.rs" --austral "$tmp/BehTrap.aum" \
+            --function mul --inputs "9223372036854775807 2" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BehTrap.rs: mul stops on the input set on both sides (rust status 134, austral status 255)'; then
+            st_ok "behaviour: both sides stopping on the input set counts as equal"
+        else
+            st_no "behaviour: expected exit 0 naming both stops (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 50. `run --inputs`: the behavioural gate runs after the body gate and
+        #     the record names the input set and the verdict.
+        if [ ! -x "$oracle" ]; then
+            st_gap "row 50 not made: dnx-verify is needed for the net gates of run"
+        else
+            out=$("$SELF" run --rust "$rust" --reference "$ref" \
+                --candidate "$tmp/behaviour-run.aum" --generator "$stub clean" \
+                --inputs "0 0;1 2;3 4" --record "$tmp/behaviour-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && grep -q '"behavioural_gate": "agreed on inputs: 0 0;1 2;3 4"' "$tmp/behaviour-run.json" \
+                && grep -q '"inputs": "0 0;1 2;3 4"' "$tmp/behaviour-run.json"; then
+                st_ok "run --inputs: the behavioural gate runs and the record names the input set"
+            else
+                st_no "run --inputs: expected verified + behavioural_gate agreed + inputs (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+        fi
+
         # 27-31, 34-35 and 38-40 need the logos binary from ../unfer: the Rust->CoreIR lowering
         # lives there (`logos iso-rust`) and no other tool lowers the Rust side.
         local logos_bin=${UNFER_LOGOS_BIN:-} cand
@@ -2093,6 +2415,7 @@ case ${1:-} in
     mir) shift; cmd_mir "$@" ;;
     coreir) shift; cmd_coreir "$@" ;;
     rust-cps) shift; cmd_rust_cps "$@" ;;
+    behaviour) shift; cmd_behaviour "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

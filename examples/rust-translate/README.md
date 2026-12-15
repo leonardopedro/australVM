@@ -4,7 +4,7 @@ This directory is the fixture set for [`scripts/llm-translate`](../../scripts/ll
 the bounded translation loop of [PLAN_avm_pkg.md §12](../../PLAN_avm_pkg.md).
 A model, or `stub-generator` standing in for one, writes an Austral module; the
 loop first reads the Rust reference from its MIR and then accepts a candidate
-only when three gates agree.
+only when the gates agree. An explicit input set adds the behavioural gate.
 
 ## The pair
 
@@ -44,7 +44,7 @@ lower it through logos and compare it with the Austral reference and with the
 compiler's own CPS lowering. `AddPair.aum` stays the human-authored ground
 truth the gates compare against.
 
-## The three gates
+## The gates
 
 0. **The Rust read** — `scripts/llm-translate mir` reads the reference
    function out of `rustc -Zunpretty=mir` before anything is compared. A body
@@ -68,6 +68,17 @@ The third gate is not redundant. A body of `((x - y) + 8)` returns the
 reference's 7 on `main`'s fixed call and passes the second gate; only the third
 gate sees that the nets differ. `stub-generator cheat` is that body, and
 selftest row 4 pins it.
+
+4. **Behavioural gate** (step 5 of §12.3, G12.8) — with `--inputs`, both
+   functions are compiled and run on the same bounded input set. The Rust side
+   is an `include!` driver built with `-C overflow-checks=on -C panic=abort`;
+   the Austral side is a driver module that imports the function and prints
+   each call with `printLn`. The output channel is stdout through `printLn`:
+   the compiler refuses an `Int64` entrypoint, but an `ExitCode` entrypoint
+   can print a computed `Int64`. The two output lists must match; if both
+   sides stop on the input set (a trap), step 5 counts that as equal. The gate
+   covers `i64`/`Int64` parameters and an `Int64` return; anything else is a
+   gap. Without `--inputs` the record reads `not covered`, never a pass.
 
 ## What the compared fragment is
 
@@ -304,7 +315,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: forty-six rows over the fixtures, no model involved
+# the whole selftest: fifty rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -316,6 +327,12 @@ two executables and needs `rustc` and `austral`.
   --generator 'my-model-cli --temperature 0' \
   --record /tmp/run.json
 
+# compare both sides on an explicit bounded input set
+./scripts/llm-translate behaviour \
+  --rust examples/rust-translate/AddPair.rs \
+  --austral examples/rust-translate/AddPair.aum \
+  --function add_pair --inputs "0 0;1 2;3 4"
+
 # extract the compared body from a module
 ./scripts/llm-translate body examples/rust-translate/AddPair.aum add_pair
 ```
@@ -326,9 +343,10 @@ record), 2 means the run could not be made — no generator, no `dnx-verify`, no
 `[gap]` lines are not passes.
 
 `--record` writes the bounds with the verdict: `attempts`, `max_retries`,
-`inputs`, `step_bound`, and `behavioural_gate`. That last field reads
-`not covered`, and it is not modesty: an Austral entrypoint returns `ExitCode`,
-which is success or failure and carries no value, so a sampled-input comparison
-has nothing to read (G12.8). Selftest row 19 measures both halves of that
-reason. The trap pair is the only executed comparison today, and it compares a
-stop and a message, not a value.
+`inputs`, `step_bound`, and `behavioural_gate`. Without `--inputs` that last
+field reads `not covered — no --inputs given`, because no sample set was named;
+with `--inputs` it reads `agreed on inputs: ...` and `inputs` holds the set.
+The output channel is Pervasive `printLn` to stdout (G12.8): selftest rows 47–50
+pin an agreeing input set, a differing one, both sides stopping, and the record
+fields through `run`. The trap pair also compares a stop and a message, not a
+value.
