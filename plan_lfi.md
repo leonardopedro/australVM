@@ -1362,7 +1362,17 @@ Done (elevated, 2026-12-05):
   decoder reads the same mnemonics and the same 32-bit register numbers, so
   `scripts/lfi-aarch64-crosscheck` reads **compared=29 clean=11 forbidden=16
   leaves=2** over the fixtures (18 of which the blinded checker must catch),
-  with the four aarch64 real cells still clean.
+  with   the four aarch64 real cells still clean. `scripts/l4-store-drift-control`
+  measures this rule's weakening through **the gate**: it makes
+  `store_sources` return `None` for every word, rebuilds `lfi-verify`, and
+  requires the whole gate to exit non-zero with `[FAIL] LFI: an independent
+  AArch64 disassembly agrees with the scan (L4)` while the loader's L4 line
+  stays `[pass]`; it then restores the source bytes and the binary, checks the
+  digest, and re-runs the crosscheck green (measured 2026-12-15: exit 0 for the
+  control, the gate refused, the restored crosscheck held). Its wiring — the
+  script, the `return None; // l4-store-control: no store is attributed`
+  anchor and the expected `[FAIL]` line — is pinned by the same L4 shape check
+  as the copy control.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives

@@ -5115,6 +5115,9 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && test -x '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF 'state = State::empty(); // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
+        && test -x '$repo_root/scripts/l4-store-drift-control' \
+        && grep -qF 'return None; // l4-store-control: no store is attributed' '$repo_root/scripts/l4-store-drift-control' \
+        && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-store-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \
