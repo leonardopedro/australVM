@@ -14,10 +14,9 @@
 
 use austral_cranelift_bridge::cps;
 
-/// Installing an arena makes it the active one, and the active one is a
-/// process-wide fact shared by every test thread. These two tests allocate,
-/// so they take turns; otherwise one test's install could switch the arena
-/// another test is allocating from.
+/// Installing an arena makes it the calling thread's active one. The arena
+/// registry and the sandbox region are still process-wide, so tests that
+/// install or allocate take turns; a thread's active choice is its own.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -112,6 +111,38 @@ fn each_module_gets_its_own_region() {
         cps::arena_contains(b, from_b),
         "a refused switch changes nothing"
     );
+}
+
+/// L3/L6: two modules entered on two threads each allocate from their own
+/// arena. A process-wide active pointer would let the second entry steal the
+/// first thread's allocation, which is what the barrier makes visible.
+#[test]
+fn each_thread_has_its_own_active_arena() {
+    let _guard = serial();
+    let a = cps::install_arena(64 * 1024).expect("first thread arena");
+    let b = cps::install_arena(128 * 1024).expect("second thread arena");
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let run = |base: u64, other: u64, len: usize, barrier: std::sync::Arc<std::sync::Barrier>| {
+        std::thread::spawn(move || {
+            assert!(cps::set_active_arena(base), "select this thread's arena");
+            barrier.wait();
+            let ptr = austral_cranelift_bridge::au_alloc(32) as u64;
+            assert!(
+                cps::arena_contains(base, ptr),
+                "the allocation lands in this thread's arena, not a neighbour's"
+            );
+            assert!(
+                !cps::arena_contains(other, ptr),
+                "the other thread's arena is untouched"
+            );
+            assert_eq!(cps::arena_size(), Some(len));
+            barrier.wait();
+        })
+    };
+    let first = run(a, b, 64 * 1024, barrier.clone());
+    let second = run(b, a, 128 * 1024, barrier.clone());
+    first.join().expect("first thread");
+    second.join().expect("second thread");
 }
 
 /// L7: the region's own bounds are unreadable. The mapping is

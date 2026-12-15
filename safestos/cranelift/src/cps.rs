@@ -158,11 +158,13 @@ unsafe impl Sync for Arena {}
 /// point into its arena after another module loads).
 static ARENAS: std::sync::Mutex<Vec<&'static Arena>> = std::sync::Mutex::new(Vec::new());
 
-/// The arena `au_alloc` hands memory from. Set by every install and switched by
-/// [`set_active_arena`] at entry, so an allocation made by a running module
-/// lands in that module's region. Null before any install.
-static ACTIVE: std::sync::atomic::AtomicPtr<Arena> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+// The arena `au_alloc` hands memory from, one choice per thread. Set by an
+// install on that thread and switched by [`set_active_arena`] at entry, so a
+// module entered on another thread keeps its own region instead of racing on
+// a process-wide pointer. Null before any install on this thread.
+thread_local! {
+    static ACTIVE: Cell<*mut Arena> = const { Cell::new(std::ptr::null_mut()) };
+}
 
 fn arenas() -> std::sync::MutexGuard<'static, Vec<&'static Arena>> {
     ARENAS
@@ -171,11 +173,12 @@ fn arenas() -> std::sync::MutexGuard<'static, Vec<&'static Arena>> {
 }
 
 fn active_arena() -> Option<&'static Arena> {
-    let ptr = ACTIVE.load(std::sync::atomic::Ordering::Acquire);
+    let ptr = ACTIVE.with(|slot| slot.get());
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: every arena is leaked, so the pointer outlives the process state.
+    // SAFETY: every installed arena is leaked, so the pointer outlives the
+    // process state; the child-only stack arena is restored before it returns.
     Some(unsafe { &*ptr })
 }
 
@@ -343,10 +346,7 @@ fn install_arena_mapping(bytes: usize, shared: bool) -> Result<u64, String> {
     }));
     let base = arena.base;
     arenas().push(arena);
-    ACTIVE.store(
-        arena as *const Arena as *mut Arena,
-        std::sync::atomic::Ordering::Release,
-    );
+    ACTIVE.with(|slot| slot.set(arena as *const Arena as *mut Arena));
     set_sandbox_region(base, len as u64);
     Ok(base)
 }
@@ -538,8 +538,9 @@ pub fn set_arena_used(base: u64, used: usize) -> bool {
 /// This is the isolation child's entry path (L7): after `fork` a thread can
 /// hold any of this process's locks, so the child may not touch the arena
 /// registry, the allocator or anything else that locks. It installs a local
-/// [`Arena`] as ACTIVE, arms the fuel budget, and calls the function; the
-/// returned `used` is what the parent publishes with [`set_arena_used`].
+/// [`Arena`] as this thread's ACTIVE, arms the fuel budget, and calls the
+/// function, restoring the previous choice before the stack arena goes away;
+/// the returned `used` is what the parent publishes with [`set_arena_used`].
 pub fn enter_child_no_locks(
     base: u64,
     len: usize,
@@ -554,11 +555,9 @@ pub fn enter_child_no_locks(
         used: std::sync::atomic::AtomicUsize::new(used),
         fd: None,
     };
+    let previous = ACTIVE.with(|slot| slot.get());
     if base != 0 {
-        ACTIVE.store(
-            &mut arena as *mut Arena,
-            std::sync::atomic::Ordering::Release,
-        );
+        ACTIVE.with(|slot| slot.set(&mut arena as *mut Arena));
     }
     set_global_fuel(Some(fuel as i64));
     #[cfg(target_arch = "aarch64")]
@@ -569,6 +568,9 @@ pub fn enter_child_no_locks(
     };
     #[cfg(not(target_arch = "aarch64"))]
     let result = unsafe { crate::module::raw_call_jit_function(ptr, args) };
+    if base != 0 {
+        ACTIVE.with(|slot| slot.set(previous));
+    }
     (
         result,
         arena.used.load(std::sync::atomic::Ordering::Acquire),
@@ -584,10 +586,7 @@ pub fn set_active_arena(base: u64) -> bool {
     let found = arenas().iter().copied().find(|a| a.base == base);
     match found {
         Some(arena) => {
-            ACTIVE.store(
-                arena as *const Arena as *mut Arena,
-                std::sync::atomic::Ordering::Release,
-            );
+            ACTIVE.with(|slot| slot.set(arena as *const Arena as *mut Arena));
             true
         }
         None => false,

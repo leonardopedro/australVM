@@ -4854,7 +4854,8 @@ check "LFI: every hosted module runs against its own arena (L6)" \
         && grep -q 'runtime.arena_base()' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'crate::cps::install_arena(arena_bytes)?' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
-        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
+        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs' \
+        && grep -q 'fn each_thread_has_its_own_active_arena' '$repo_root/safestos/cranelift/tests/arena.rs'"
 
 # L7 (guards half): disjoint regions are not yet unreadable — a module that
 # computed a neighbour's base could still read it. Each arena is therefore

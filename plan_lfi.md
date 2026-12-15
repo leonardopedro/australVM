@@ -1054,10 +1054,15 @@ Remaining (found while measuring the above):
   barrier behind `select_spectre_guard` is
   measured now (see L4): the backend emitted a bare `csel` until
   `apply_isa_hardening` set the aarch64 `use_csdb` setting.
-- The override makes an interleaved compile *correct*, not *serialised*: two
-  compiles still share `arenas()` and the active-arena pointer, so a module
-  entered while another thread allocates from its own region is fine, but the
-  `au_alloc` fallback when no entry installed a base is a process-wide choice.
+- The override makes an interleaved compile *correct*, not *serialised*: the
+  active arena is per-thread now (2026-12-16), so two modules entered on two
+  threads allocate from their own regions; `tests/arena.rs::
+  each_thread_has_its_own_active_arena` puts both threads on a barrier between
+  `set_active_arena` and `au_alloc` and requires each allocation inside its own
+  arena and the matching `arena_size`. The `arenas()` registry and
+  `set_sandbox_region` stay process-wide, so installs and tests still
+  serialize; a thread that never entered or installed has no active arena,
+  instead of inheriting another thread's choice.
 
 ### L4 — AArch64 hardening and the second net (started)
 Done:
