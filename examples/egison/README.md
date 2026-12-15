@@ -257,9 +257,23 @@ list_scan 0.59x and non_free 0.63x — with **23 of 25 cases under 2.0x**:
 0.98x, `perm2_200` 1.30x and `comb2_1600`/`comb2_3200` 0.66x. The two still
 over are `set_stream_prefix_50` 4.34x [1.82, 6.95] and `fock_normal_order`
 3.66x [1.94, 4.85]; both are small cases whose single-call sample is the JIT
-`call` round trip plus per-process host state (own work 1.2 µs and 6.7 µs
-against Sweet's 5 µs and 21 µs), so the milestone stays open on the per-case
-bound.
+`call` round trip (own work 1.2 µs and 6.7 µs against Sweet's 5 µs and 21 µs).
+A quiet-host unpinned rerun (`-3.tsv`, 0.44x, 23 of 25) kept the same two over:
+each pair's sample falls into a ~9 µs and a ~35 µs band because the two
+processes of the pipe round trip migrate between CPUs.
+
+**E5 met.** `scripts/egison-reference` now pins both implementations to one
+CPU for every pair, as the plan's "one pinned reference CPU" requires (the
+report header records the CPU; transport remains inside the timer). The
+20-pair run on tree f3beda47d (`docs/data/egison/2026-12-15-reference-4.tsv`)
+measures overall **0.27x, 95% [0.27, 0.28]** — fair_search 0.09x, fock 0.22x,
+list_scan 0.53x and non_free 0.53x — with **25 of 25 cases within 2.0x**:
+`first_hit_end` and `no_hit` 1.66x, `set_stream_prefix_50` 1.50x,
+`perm2_200` 1.10x, `perm2_400` 1.03x, `set_pairs_100` 0.91x,
+`set_pairs_200` 0.85x, `fock_normal_order` 0.83x, `comb2_3200`/`comb2_1600`
+0.66x/0.65x. The report was produced with the pinning change uncommitted on
+tree f3beda47d; the committed `scripts/egison-reference` adds only that
+pinning on top of it.
 
 Every case this round targeted is now under the bound: `set_pairs_100` 1.82x
 [1.64, 2.00], `set_pairs_200` 1.46x, `comb2_1600` and `comb2_3200` 1.11x,
@@ -312,16 +326,18 @@ differently:
 - `set_stream_prefix_50` (11.1 µs) = 9.9 µs round trip + **1.2 µs of own
   work**. Its 2.05x is the fixed cost, not the matcher: the comparator answers
   the same 50-row prefix in 5 µs with no process boundary in the measurement.
-  The 2026-12-15 rerun read 4.34x [1.82, 6.95] with the own work unchanged.
+  The 2026-12-15 unpinned rerun read 4.34x [1.82, 6.95] with the own work
+  unchanged; the pinned reference-4 run reads 1.50x, still including the
+  ~6 µs round trip.
 - `fock_normal_order` (33.3 µs when the reference job measured it) = 7.9 µs
   round trip + **25.4 µs of own work**. Its 3.02x was a real gap in the
   16-term normal ordering (Sweet's whole case is 20 µs), not transport, which
   is why the changes below target the ordering rather than the transport. The
-  ordering's own work is now 6.7 µs. The 2026-12-15 rerun measured its median
-  paired ratio at 3.66x [1.94, 4.85] while its paired samples alternate
-  between 18-63 µs and ~105 µs for the same 6.7 µs call: the spread is the
-  host's `call` round trip per process (measured 15-43 µs warm), not the
-  ordering.
+  ordering's own work is now 6.7 µs. The 2026-12-15 unpinned rerun measured
+  its median paired ratio at 3.66x [1.94, 4.85] while its paired samples
+  alternate between 18-63 µs and ~105 µs for the same 6.7 µs call: the spread
+  was CPU migration in the client/server `call` round trip, not the ordering.
+  The pinned reference-4 run reads 0.83x.
 
 ### Where the normal ordering's 25 µs goes
 
@@ -370,10 +386,10 @@ first entry asked for pays the most), which is page-in and symbol binding, not
 the rule; the reference job's per-pair samples include some of it. Neither
 decomposition changes a threshold: the recommit is `--enforce-bound`'s. Its
 blocker was `fock_normal_order`'s own work, and the eleven changes below took
-that from 25.4 µs to 6.7 µs. The 2026-12-15 rerun reads 3.66x [1.94, 4.85]
-for `fock_normal_order` (still over the bound, its samples carrying the host
-`call` round trip), 23 of 25 cases within bound and overall 0.41x [0.37, 0.44]
-inside the 1.25 target.
+that from 25.4 µs to 6.7 µs. The pinned 2026-12-15 reference-4 run reads
+0.83x for `fock_normal_order`, 25 of 25 cases within bound and overall 0.27x
+[0.27, 0.28] inside the 1.25 target; the earlier unpinned rerun read 3.66x
+for the same ordering because its samples carried the cross-core round trip.
 
 ### The 2026-12-15 cursor and checksum changes
 
@@ -542,10 +558,10 @@ That is **0.9 µs more** (7.1-7.2 against 8.1-8.2). The fold probe alone falls
 from 0.12 to 0.10 µs, which is the second change's share.
 
 Those ten changes together take 17.9 µs off the original 25.0 µs, and the
-ordering's own work is now about one JIT round trip. The 2026-12-15 reference
-run, with the cursor reuse included, reads 2.38x [1.75, 4.65], down from
-3.02x and still over the 2.0 bound; its samples carry the cold first call as
-well as the 6.7 µs of own work.
+ordering's own work is now about one JIT round trip. The 2026-12-15 unpinned
+reference run, with the cursor reuse included, read 2.38x [1.75, 4.65], down
+from 3.02x and still over the 2.0 bound; the pinned reference-4 run reads
+0.83x.
 
 All 34 frozen checksums still reproduce (`python3 scripts/egison-bench
 --check`), and `scripts/egison-conformance` still agrees with its Python
@@ -642,10 +658,10 @@ prints a per-case table sorted worst-first (`id`, family, ratio, bound,
 verdict) and, with `--annotations`, one `::warning` per case over `--bound`
 (default 2.0). `.github/workflows/egison-reference.yml` passes it, puts the
 table in the job summary on its own, and keeps `--enforce-bound` behind a
-`workflow_dispatch` input: the milestone is still open, so the scheduled run
-reports the over-bound cases as warnings rather than failing every week.
-Dispatching with `enforce_bound` turns the same table into exit 1, which is
-what closing the milestone should look like. The report's own `# Per-case
+`workflow_dispatch` input: the scheduled run reports over-bound cases as
+warnings rather than failing every week, and dispatching with `enforce_bound`
+turns the same table into exit 1. With reference-4's 25 of 25 within bound,
+E5 is met; the report's own `# Per-case
 threshold` section carries the same verdicts, so a committed recording states
 them too.
 
@@ -699,8 +715,14 @@ comparator and the Austral measurement over 20 pairs (a fresh process per
 sample), verifies the comparator's checksums on every run, keeps the raw
 pairs, and publishes the per-case median ratios with paired bootstrap 95%
 intervals (10 000 resamples, recorded seed). Its report is
-`docs/data/egison/2026-12-15-reference.tsv`; `--require` makes a missing
-comparator exit 2 where the job must not pass without one.
+`docs/data/egison/2026-12-15-reference-4.tsv`; `--require` makes a missing
+comparator exit 2 where the job must not pass without one. Both sides of each
+pair are pinned to one CPU (`--cpu N`, default the first allowed CPU), as the
+plan's "one pinned reference CPU" requires: unpinned, the JIT client/server
+pipe round trip alternates between a ~6 µs same-core switch and a ~35 µs
+cross-core wake-up, which hides the small rows' own work (see the quiet
+unpinned `-3.tsv` run against the pinned `-4.tsv` run). The CPU is recorded in
+the report header.
 
 Four caveats travel with those numbers. The Austral time includes the JIT
 server `call` round-trip and, for rows without an `entry_batch`, target
