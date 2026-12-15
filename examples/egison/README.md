@@ -235,7 +235,7 @@ The overall target is met. 21 of the 25 measured cases are under 2.0x, and the
 four that are not are named by the reference job itself (see "Per-case
 bound" below): `fock_normal_order` 3.02x, `first_hit_end` 2.06x, `no_hit`
 2.05x and `set_stream_prefix_50` 2.05x. Those are the recorded ratios of that
-run; `fock_normal_order`'s own work has since fallen from 25.4 µs to 7.1 µs
+run; `fock_normal_order`'s own work has since fallen from 25.4 µs to 6.7 µs
 (see "Where the normal ordering's 25 µs goes"), and the ratio it would read
 now needs a new reference run.
 
@@ -294,7 +294,7 @@ differently:
   round trip + **25.4 µs of own work**. Its 3.02x was a real gap in the
   16-term normal ordering (Sweet's whole case is 20 µs), not transport, which
   is why the changes below target the ordering rather than the transport. The
-  ordering's own work is now 7.1 µs, so at 13.1-17.1 µs for the one call the
+  ordering's own work is now 6.7 µs, so at about 14.2 µs for the one call the
   ratio would read about 1.2-1.4x; only a reference run can confirm it.
 
 ### Where the normal ordering's 25 µs goes
@@ -343,8 +343,9 @@ A cold first call in a fresh server costs much more (52-120 µs here, and the
 first entry asked for pays the most), which is page-in and symbol binding, not
 the rule; the reference job's per-pair samples include some of it. Neither
 decomposition changes a threshold: the recommit is `--enforce-bound`'s. Its
-blocker was `fock_normal_order`'s own work, and the ten changes below took that
-from 25.4 µs to 7.1 µs, so the remaining question is the ratio itself, which
+blocker was `fock_normal_order`'s own work, and the eleven changes below took
+that from 25.4 µs to 6.7 µs, so the remaining question is the ratio itself,
+which
 only a reference run on a host with the comparator can answer.
 
 ### The scan stopped copying the string
@@ -496,7 +497,7 @@ Three smaller costs were left from those changes:
 That is **0.9 µs more** (7.1-7.2 against 8.1-8.2). The fold probe alone falls
 from 0.12 to 0.10 µs, which is the second change's share.
 
-The ten changes together take 17.9 µs off the original 25.0 µs, and the
+Those ten changes together take 17.9 µs off the original 25.0 µs, and the
 ordering's own work is now about one JIT round trip. At 13.1-14.8 µs for the
 one call the 3.02x would read about 1.2-1.4x, clear of the 2.0 bound: only a
 `scripts/egison-reference` run settles it, and this host has no comparator to
@@ -506,7 +507,7 @@ All 34 frozen checksums still reproduce (`python3 scripts/egison-bench
 --check`), and `scripts/egison-conformance` still agrees with its Python
 oracle.
 
-### Where the remaining 7.1 µs goes
+### Where the 7.1 µs went, and the cursor reuse
 
 A second decomposition of the batched ordering (`fo_bench_order_batch`
 7.119 µs minimum, on a host with a load average of 9.9 — the batch minima
@@ -529,13 +530,65 @@ the other side. The fold row is not a bound: 16 terminals of 9 `foldEvent`
 calls each is the count the model gives, and `fo_bench_fold_batch` times
 exactly one of them.
 
+That scan row split again, because most of a scan was not a pair read. A
+scratch probe (`fo_bench_setup_batch`, 512 iterations of `startWith`,
+`rowLeft`, `rowRight`, `finishKeeping` and one `get` over the same prebuilt
+string, measured the same way as the rows above and then removed) reads
+0.0394 µs against 0.0641 for `fo_bench_first_batch` and 0.0526 for
+`fo_bench_allocate_batch` on that run. So about three fifths of each scan was
+the cursor's own allocation and hand-back: the 48 cursors carried roughly
+1.9 µs and the per-row work about 1.2 µs. That was the largest single item
+left.
+
+#### The scan reuses one cursor
+
+The generated list rule now exports `rewind(cursor: &![Cursor, R], count: Index,
+strategy: SearchStrategy)`, which puts the count, the strategy, the position,
+the inner index and the two row fields back to `startWith`'s values in place.
+It is emitted to `ListPairs` only, from `scripts/egison-gen`. `FockOrderRunner`
+creates one cursor per normal ordering and threads it by borrow through
+`normalFold` and `firstViolation`; each scan rewinds it, so an ordering
+allocates one cursor instead of 48.
+
+Measured 2026-12-15, two runs of `scripts/egison-call-split --cold 0` (100 and
+200 warm calls per entry):
+
+| entry | before | after |
+| --- | --- | --- |
+| `fo_bench_first_batch` (min) | 0.059 | 0.05 |
+| `fo_bench_order_batch` (min) | 7.1-7.2 | 6.67-6.68 |
+| `fo_bench_order_batch` (median) | | 6.73-6.74 |
+| `fo_bench_order` single call | 13.1-14.8 | 14.22 |
+| `fo_bench_order` own work (call-split) | 7.1 | 6.39-6.68 |
+
+That is about **0.45 µs**, not the 1.9 µs the setup probe suggested: the
+allocation is gone, but `rewind` is still a generic call that writes six fields
+through the borrow. Forty-eight scans at 0.05 µs are 2.4 µs of the remaining
+6.67 µs; the 16 terminal folds are 1.6 µs and the 47 child passes and the loop
+are about 2.7 µs, as before.
+
+The borrow threading needed a compiler bug fixed first. A region-polymorphic
+function that calls itself was refused with `No binding for this parameter: R`.
+A region parameter never needed an inference binding, because `make_substs`
+erases every region to the static region; `check_bindings` in
+`lib/TypeCheckExpr.ml` required one anyway. A recursive call matches the
+callee's region parameter against the caller's own variable, and
+`match_type_var` deliberately adds no binding when the two sides are the same
+variable, so every self-recursive region-polymorphic function was refused. The
+check now skips a `RegionUniverse` parameter; a recursive `generic [T: Type]`
+call is still refused the same way, which is a separate limitation that is not
+fixed.
+
+All 34 frozen checksums still reproduce (`python3 scripts/egison-bench --check`)
+and `scripts/egison-conformance` still agrees with its oracle after the change.
+
 So the matcher's own pair reads are now the largest single part, and the
 terminal fold is a fifth. Neither is in the runner: the scans are
-`startWith`/`advanceRow` calls from `stdlib/egison/rules/ListPairs.aum`, which
-`scripts/egison-gen` generates, and the fold is one division per event, the
-floor for `acc * 131 mod 1000000007` with the opcodes the JIT has. A further
-cut of the scans means changing the generated rule or its pattern, not this
-file.
+`startWith`/`rewind`/`advanceRow` calls from `stdlib/egison/rules/ListPairs.aum`,
+which `scripts/egison-gen` generates, and the fold is one division per event,
+the floor for `acc * 131 mod 1000000007` with the opcodes the JIT has. A
+further cut of the scans means changing the generated rule or its pattern, not
+this file.
 
 ### Per-case bound
 

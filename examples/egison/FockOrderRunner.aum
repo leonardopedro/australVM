@@ -30,6 +30,7 @@ import Egison.Rules.ListPairs (
     Cursor,
     start,
     startWith,
+    rewind,
     advance,
     advanceRow,
     rowLeft,
@@ -90,19 +91,23 @@ module body Example.EgisonFockOrderRunner is
     instead of releasing it, and the 48 scans a normal ordering makes no longer
     copy the string once each.
 
+    The cursor is the caller's and is rewound in place, so the 48 scans of one
+    normal ordering allocate one cursor instead of 48.
+
     The scan asks for `BreadthFirst` rather than the rule's default depth-first
     order. Both find the same pair, because the predicate only accepts adjacent
     rows and both visit the adjacent rows in position order; breadth-first
     visits them first, so a scan that finds a violation stops before it reads a
     non-adjacent row.
     """
-    function firstViolation(cells: Target, count: Index): Int64 is
+    generic [R: Region]
+    function firstViolation(cursor: &![Cursor, R], count: Index): Int64 is
         if count < 2 then
             return 0 - 1;
         else
             skip;
         end if;
-        var cursor: Cursor := startWith(cells, count, BreadthFirst());
+        rewind(&~cursor, count, BreadthFirst());
         var answer: Int64 := 0 - 1;
         var running: Bool := true;
         --- A string of `count` cells has `count - 1` adjacent pairs. Once the
@@ -116,9 +121,9 @@ module body Example.EgisonFockOrderRunner is
         while running do
             --- `advanceRow` tests the row and leaves it in the cursor; `advance`
             --- builds a `Found` value instead, which is one allocation per row.
-            if advanceRow(&!cursor) then
-                let left: Int64 := rowLeft(&!cursor);
-                let right: Int64 := rowRight(&!cursor);
+            if advanceRow(&~cursor) then
+                let left: Int64 := rowLeft(&~cursor);
+                let right: Int64 := rowRight(&~cursor);
                 let leftPos: Int64 := left / 64;
                 let rightPos: Int64 := right / 64;
                 --- `and` lowers to opcode 0x16, which reads both sides, so the
@@ -151,7 +156,6 @@ module body Example.EgisonFockOrderRunner is
                 running := false;
             end if;
         end while;
-        let kept: Target := finishKeeping(cursor);
         return answer;
     end;
 
@@ -293,8 +297,9 @@ module body Example.EgisonFockOrderRunner is
     Each finished term appends its coefficient, its codes and a 100
     separator.
     """
-    function normalFold(cells: Target, count: Index, acc: Int64): Int64 is
-        let violation: Int64 := firstViolation(cells, count);
+    generic [R: Region]
+    function normalFold(cursor: &![Cursor, R], cells: Target, count: Index, acc: Int64): Int64 is
+        let violation: Int64 := firstViolation(&~cursor, count);
         if violation < 0 then
             var out: Int64 := foldEvent(acc, 1);
             var i: Index := 0;
@@ -320,13 +325,13 @@ module body Example.EgisonFockOrderRunner is
         var next: Int64 := acc;
         if m1 = m2 then
             let dropped: Int64 := dropPair(cells, count, pos);
-            next := normalFold(cells, count - 2, next);
+            next := normalFold(&~cursor, cells, count - 2, next);
             restorePair(cells, count, pos, dropped);
         else
             skip;
         end if;
         let kept: Int64 := swapPair(cells, count, pos);
-        let answer: Int64 := normalFold(cells, count, next);
+        let answer: Int64 := normalFold(&~cursor, cells, count, next);
         unswapPair(cells, count, pos, kept);
         return answer;
     end;
@@ -341,7 +346,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 1, 67 : Int64);
         put(target, 2, 132 : Int64);
         put(target, 3, 197 : Int64);
-        return normalFold(target, 4, 0);
+        var cursor: Cursor := startWith(target, 4, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -352,7 +361,11 @@ module body Example.EgisonFockOrderRunner is
         var target: Target := allocate(2);
         put(target, 0, 2 : Int64);
         put(target, 1, 69 : Int64);
-        return normalFold(target, 2, 0);
+        var cursor: Cursor := startWith(target, 2, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 2, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -365,7 +378,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 1, 69 : Int64);
         put(target, 2, 134 : Int64);
         put(target, 3, 199 : Int64);
-        return normalFold(target, 4, 0);
+        var cursor: Cursor := startWith(target, 4, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -373,7 +390,11 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_empty(): Int64 is
         var target: Target := allocate(1);
-        return normalFold(target, 0, 0);
+        var cursor: Cursor := startWith(target, 0, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 0, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -391,7 +412,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
-        return normalFold(target, 8, 0);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 8, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -408,8 +433,10 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
-        let answer: Int64 := firstViolation(target, 8);
-        release(target);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        let answer: Int64 := firstViolation(&!cursor, 8);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
         return answer;
     end;
 
@@ -430,14 +457,16 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
         var total: Int64 := 0;
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            total := total + firstViolation(target, 8);
+            total := total + firstViolation(&!cursor, 8);
             k := k + 1;
         end while;
-        release(target);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
         return total;
     end;
 
@@ -456,14 +485,16 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
         var total: Int64 := 0;
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            total := total + normalFold(target, 8, 0);
+            total := total + normalFold(&!cursor, target, 8, 0);
             k := k + 1;
         end while;
-        release(target);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
         return total;
     end;
 

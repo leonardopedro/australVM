@@ -104,6 +104,14 @@ module Egison.Rules.ListPairs is
     function finishKeeping(cursor: Cursor): Target;
 
     """
+    Reset the cursor in place to the start of the search over the first
+    `count` cells of its target under `strategy`, so repeated scans of the
+    same target reuse one cursor instead of allocating a new one.
+    """
+    generic [R: Region]
+    function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit;
+
+    """
     The first row, or `None` for an empty search. Consumes the target.
     """
     function firstRow(target: Target, count: Index): Option[Pair];

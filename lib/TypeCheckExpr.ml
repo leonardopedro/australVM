@@ -158,7 +158,15 @@ and check_bindings (typarams: typarams) (bindings: type_bindings): unit =
                ^ " and got "
                ^ (show_universe (type_universe ty)))
      | None ->
-        err ("No binding for this parameter: " ^ (ident_string n)))
+        (* A region parameter needs no inference binding: `make_substs` replaces
+           every region with the static region regardless, because regions are
+           erased by the lowering. A recursive call matches the callee's
+           parameter against the caller's own variable, and `match_type_var`
+           deliberately adds no binding when the two sides are the same
+           variable, so requiring one here refused every self-recursive
+           region-polymorphic function. *)
+        if u <> RegionUniverse then
+          err ("No binding for this parameter: " ^ (ident_string n)))
   in
   let _ = List.map check (typarams_as_list typarams) in
   ()
