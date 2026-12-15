@@ -393,6 +393,26 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("copied from x18"),
         ),
+        // The other spellings of a copy (`orr Xd, Xn, xzr` and the full-width
+        // bitfield move behind `lsr #0`) carry the same address to a branch.
+        single(
+            "branch-through-an-orr-copy-of-the-arena-base",
+            "aarch64",
+            // orr x5, x21, xzr; br x5
+            &[BTI_C, 0xAA1F_02A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-bitfield-copy-of-the-arena-base",
+            "aarch64",
+            // lsr x5, x21, #0; br x5
+            &[BTI_C, 0xD340_FEA5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
         single(
             "branch-through-copied-other-register",
             "aarch64",
@@ -454,6 +474,24 @@ fn fixtures() -> Vec<Fixture> {
             "aarch64",
             // mov x5, x21; str x5, [x0]
             &[BTI_C, 0xAA15_03E5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-an-add-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, #0; str x5, [x0]
+            &[BTI_C, 0x9100_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-narrowed-mov-of-the-arena-base",
+            "aarch64",
+            // mov w5, w21; strb w5, [x0]
+            &[BTI_C, 0x2A15_03E5, 0x3900_0005],
             vec![],
             vec![],
             Expect::Refuse("contains a store of x"),

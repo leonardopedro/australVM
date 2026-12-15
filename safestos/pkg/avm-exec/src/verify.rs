@@ -670,14 +670,98 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
-    // `mov Xd, Xm` is the `orr Xd, xzr, Xm` alias: fixed sf/opc/shift/N, a zero
-    // `imm6`, and `Rn` = 31. Checked before the logical group, which also
-    // matches the alias.
-    if word & 0xFFE0_FC00 == 0xAA00_0000 && (word >> 5) & 0x1F == 31 {
+    // Copies that are not spelled `mov`. The assembler accepts several
+    // identities and an attacker can write their encodings directly, so each
+    // is decoded: ORR (shifted register) with zero shift and one source the
+    // zero register (`mov Xd, Xm`, its 32-bit form, `orr Xd, Xn, xzr`), an
+    // ADD/SUB with a zero immediate or a zero shifted/extended operand, and a
+    // bitfield move that extracts the whole register (`lsl`/`lsr`/`asr #0`,
+    // the full-width `ubfm`/`sbfm`/`bfm`). A zero source clears the
+    // destination instead of copying, because register 31 is `sp` in some of
+    // these forms and the zero register in others.
+    let dst = (word & 0x1F) as usize;
+    if word & 0x7FE0_FC00 == 0x2A00_0000 {
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        if rn == 31 && rm == 31 {
+            return Some(Effect::Writes { dst });
+        }
+        if rn == 31 || rm == 31 {
+            let src = if rn == 31 { rm } else { rn };
+            return Some(Effect::Copy {
+                dst,
+                src: src as usize,
+            });
+        }
+    }
+    // ADD/SUB (immediate) with a zero immediate (`add`, `adds`, `sub`, `subs`,
+    // with or without the `lsl #12` shift). Rn=31 is `sp` here, so copying it
+    // is a copy of register 31.
+    if word & 0x1F80_0000 == 0x1100_0000 && (word >> 10) & 0xFFF == 0 {
         return Some(Effect::Copy {
-            dst: (word & 0x1F) as usize,
-            src: ((word >> 16) & 0x1F) as usize,
+            dst,
+            src: ((word >> 5) & 0x1F) as usize,
         });
+    }
+    // ADD/SUB (shifted register) with a zero operand and zero shift. Register
+    // 31 is the zero register in this form; `sub` with a zero *first* operand
+    // is a negation, not a copy.
+    if word & 0x5FE0_FC00 == 0x0B00_0000 || word & 0x5FE0_FC00 == 0x4B00_0000 {
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        let add = word & 0x4000_0000 == 0;
+        let src = if rm == 31 {
+            Some(rn)
+        } else if add && rn == 31 {
+            Some(rm)
+        } else {
+            None
+        };
+        if let Some(src) = src {
+            return Some(if src == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: src as usize,
+                }
+            });
+        }
+    }
+    // ADD/SUB (extended register) with Rm the zero register: extending zero is
+    // zero whatever the option and shift, so the word copies Rn. Rn=31 is `sp`
+    // in this form, not the zero register.
+    if word & 0x5F20_0000 == 0x0B20_0000 || word & 0x5F20_0000 == 0x4B20_0000 {
+        if (word >> 16) & 0x1F == 31 {
+            return Some(Effect::Copy {
+                dst,
+                src: ((word >> 5) & 0x1F) as usize,
+            });
+        }
+    }
+    // Bitfield move with immr=0 and imms=width-1 extracts the whole register.
+    // N must match the width and opc=11 is the reserved encoding.
+    if word & 0x1F80_0000 == 0x1300_0000 {
+        let wide = word & 0x8000_0000 != 0;
+        let opc = (word >> 29) & 0x3;
+        let n = (word >> 22) & 1;
+        let immr = (word >> 16) & 0x3F;
+        let imms = (word >> 10) & 0x3F;
+        if opc != 3
+            && n == u32::from(wide)
+            && immr == 0
+            && imms == if wide { 63 } else { 31 }
+        {
+            let rn = (word >> 5) & 0x1F;
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
     }
     // `bl` and `blr` write the link register; the other branches write none.
     if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
@@ -1156,6 +1240,93 @@ mod tests {
                 refused.contains(&format!("copied from {origin}")),
                 "{form}: the refusal must say where the value came from: {refused}"
             );
+        }
+    }
+
+    /// The other spellings of a register copy are followed too: the 32-bit
+    /// `mov`, `orr` with a zero operand, an ADD/SUB whose immediate or zero
+    /// register operand is zero, and the full-width bitfield moves (which
+    /// print as `lsl`/`lsr`/`asr #0`). Each encoding is assembled with
+    /// `aarch64-linux-gnu-as` and read back with `objdump`.
+    #[test]
+    fn a_copy_alias_is_followed_to_a_branch_and_a_store() {
+        let aliases = [
+            0x2A15_03E5u32, // mov w5, w21
+            0xAA1F_02A5,    // orr x5, x21, xzr
+            0x2A1F_02A5,    // orr w5, w21, wzr
+            0x9100_02A5,    // add x5, x21, #0
+            0xB100_02A5,    // adds x5, x21, #0
+            0xD100_02A5,    // sub x5, x21, #0
+            0xF100_02A5,    // subs x5, x21, #0
+            0x9140_02A5,    // add x5, x21, #0, lsl #12
+            0x8B1F_02A5,    // add x5, x21, xzr
+            0x0B1F_02A5,    // add w5, w21, wzr
+            0xCB1F_02A5,    // sub x5, x21, xzr
+            0x8B3F_62A5,    // add x5, x21, xzr, uxtx #0
+            0xD340_FEA5,    // lsr x5, x21, #0
+            0x5300_7EA5,    // lsr w5, w21, #0
+            0x9340_FEA5,    // asr x5, x21, #0
+        ];
+        for alias in aliases {
+            // alias; br x5
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, alias, 0xD61F_00A0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a copy alias of x21 must not reach an indirect branch");
+            assert!(
+                refused.contains("`br x5`") && refused.contains("copied from x21"),
+                "{alias:#010x}: {refused}"
+            );
+            // alias; str x5, [x0]
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, alias, 0xF900_0005]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a copy alias of x21 must not reach a store");
+            assert!(
+                refused.contains("contains a store of x5"),
+                "{alias:#010x}: {refused}"
+            );
+        }
+    }
+
+    /// Words that only look like a copy are not one: a nonzero immediate, a
+    /// negation (`sub x5, xzr, x21`), an `orr` with no zero operand, a
+    /// nonzero shift, and a move of the zero register itself all leave the
+    /// destination without a named origin, so the branch stays admitted.
+    #[test]
+    fn a_non_copy_arithmetic_is_not_read_as_a_copy() {
+        for word in [
+            0x9100_06A5u32, // add x5, x21, #1
+            0xCB15_03E5,    // sub x5, xzr, x21 (neg)
+            0xAA00_02A5,    // orr x5, x21, x0
+            0xAA1F_03E5,    // mov x5, xzr
+            0x8B1F_06A5,    // add x5, x21, xzr, lsl #1
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD61F_00A0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
         }
     }
 

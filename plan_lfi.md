@@ -1432,7 +1432,8 @@ Done (elevated, 2026-12-05):
   the `stlur` and 64-byte masks.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
-  is now a must-analysis over the control-flow graph — a `mov` chain survives
+  is now a must-analysis over the control-flow graph — a copy (`mov` or one of
+  the alias forms the last L4 bullet names) survives
   a branch target when every path agrees and is dropped where two arms do not
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
   copy that crosses a branch are both refused, and a spill through `sp` is
@@ -1481,6 +1482,35 @@ Done (elevated, 2026-12-05):
   admitted, 28 refused)** and the crosscheck reads **compared=35 clean=11
   forbidden=22 leaves=2**; the fixture name is pinned by the same L4 shape
   check.
+- **L4 (the copy aliases are followed too, 2026-12-15):** the copy pass read
+  one spelling of a register copy — the 64-bit `mov` alias `orr Xd, xzr, Xm` —
+  so `mov w5, w21`, `orr x5, x21, xzr`, `add x5, x21, #0` (and `adds`/`sub`/
+  `subs`, with or without the `lsl #12` shift), `add x5, x21, xzr`, `sub
+  x5, x21, xzr`, `add x5, x21, xzr, uxtx #0`, and the full-width bitfield
+  moves behind `lsl`/`lsr`/`asr #0` cleared the state and let the copy reach a
+  branch or a store admitted. `effect` now decodes each of those identities
+  (the ORR shifted form with a zero operand in either position and 32- or
+  64-bit, ADD/SUB immediate with a zero immediate, shifted-register with a
+  zero operand and zero shift, extended-register with Rm the zero register,
+  and BFM/SBFM/UBFM with `immr=0` and `imms=width-1`); a zero source clears
+  the destination instead of copying, and `sp` (register 31) is still read as
+  the stack pointer where the form means it. Measured:
+  `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **fifteen** alias
+  encodings against both a `br x5` and a `str x5, [x0]`, and
+  `a_non_copy_arithmetic_is_not_read_as_a_copy` holds five near misses
+  (a nonzero immediate, a negation, an `orr` with no zero operand, a nonzero
+  shift, and a move of the zero register) admitted; `lfi-verify --selftest`
+  holds **42 cases (10 admitted, 32 refused)** with the fixtures
+  `branch-through-an-orr-copy-of-the-arena-base`,
+  `branch-through-a-bitfield-copy-of-the-arena-base`,
+  `store-through-an-add-copy-of-the-arena-base` and
+  `store-through-a-narrowed-mov-of-the-arena-base`. The crosscheck's own
+  decoder follows the same aliases (`mov` of `w` registers, `orr` with a zero
+  operand, `add`/`sub` with `#0` or `xzr`, and `lsl`/`lsr`/`asr #0`), so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=39 clean=11 forbidden=26
+  leaves=2 skipped=3 mismatched=0** (28 fixtures blinded) with the four
+  aarch64 real cells still clean. The same L4 shape check pins the three new
+  mask lines, the test name and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

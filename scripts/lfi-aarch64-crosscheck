@@ -135,6 +135,14 @@ disassemble() {
             }
             return v
         }
+        function regof(tok,   r) {
+            r = tok; sub(/,/, "", r)
+            if (r ~ /^w[0-9]+$/) r = "x" substr(r, 2)
+            return r
+        }
+        function zero(tok) {
+            return tok == "xzr" || tok == "xzr," || tok == "wzr" || tok == "wzr,"
+        }
         BEGIN { bad = 0; leaves = 0; n = 0 }
         {
             m = ""; k = 0
@@ -182,12 +190,31 @@ disassemble() {
                 if (!immediate) bad = 1
             }
             tracked = 0
-            if (m == "mov" && $(k + 1) ~ /^x[0-9]+,$/) {
-                dst = $(k + 1); sub(/,/, "", dst)
-                src = $(k + 2)
-                if (src == "x21" || src == "x18") copy[dst] = src
-                else if (src in copy) copy[dst] = copy[src]
-                else delete copy[dst]
+            # The copy aliases the scan follows: `mov` (64- and 32-bit), `orr`
+            # with a zero operand, an ADD/SUB with a zero immediate or zero
+            # register operand, and a full-width bitfield move (`lsl`/`lsr`/
+            # `asr #0`). A zero source writes no provenance.
+            copy_dst = ""; copy_src = ""
+            if (m == "mov" && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+$/) {
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m == "orr" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 2) ~ /^[xw][0-9]+,$/ || zero($(k + 2))) &&
+                       ($(k + 3) ~ /^[xw][0-9]+$/ || zero($(k + 3)))) {
+                if (zero($(k + 2)) && !zero($(k + 3))) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 3)) }
+                else if (zero($(k + 3)) && !zero($(k + 2))) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 2)) }
+            } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/) {
+                if ($(k + 3) == "#0" || $(k + 3) == "#0x0" || zero($(k + 3))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                } else if ((m == "add" || m == "adds") && zero($(k + 2))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
+                }
+            } else if (m ~ /^(lsl|lsr|asr)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ && ($(k + 3) == "#0" || $(k + 3) == "#0x0")) {
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            }
+            if (copy_dst != "") {
+                if (copy_src == "x21" || copy_src == "x18") copy[copy_dst] = copy_src
+                else if (copy_src in copy) copy[copy_dst] = copy[copy_src]
+                else delete copy[copy_dst]
                 tracked = 1
             }
             # A spill is the other way a copied value outlives its register, and
