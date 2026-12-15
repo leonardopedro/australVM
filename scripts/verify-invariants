@@ -5075,7 +5075,17 @@ check "LFI: the umbrella front-end passes the hardening posture and keys it in t
         && grep -q '(\"lfi-allow\", hardening.allow.as_deref())' '$repo_root/umbrella/src/cache.rs' \
         && grep -q '(\"lfi-deny\", hardening.deny.as_deref())' '$repo_root/umbrella/src/cache.rs' \
         && grep -q 'fn the_hardening_posture_and_its_audit_policy_are_part_of_the_key' '$repo_root/umbrella/src/cache.rs' \
-        && grep -q 'doc.hardening()' '$repo_root/umbrella/src/main.rs'"
+        && grep -q 'std::env::var(\"AVM_LFI_ALLOW\").ok()' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'std::env::var(\"AVM_LFI_DENY\").ok()' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'pub compile: Option<Compile>' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'Some(compile) => compile.hardening(Hardening::none())' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn a_compile_block_requests_the_hardening_posture' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn a_document_without_a_compile_block_is_unhardened' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn an_empty_or_separator_bearing_policy_name_is_refused' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn an_unknown_compile_field_is_refused_by_section' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'let hardening = planned' '$repo_root/umbrella/src/main.rs' \
+        && grep -q '.map(|(doc, _)| doc.hardening())' '$repo_root/umbrella/src/main.rs' \
+        && grep -q 'unwrap_or_else(frontend::Hardening::none)' '$repo_root/umbrella/src/main.rs'"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is

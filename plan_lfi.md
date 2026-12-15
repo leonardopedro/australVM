@@ -2919,6 +2919,12 @@ refuses — and neither plan claims the other's evidence.
    two switches, the scrubbed and re-added variables, the policy fields, the
    cache schema and both test names — as
    `LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)`.
+   The same pin holds the document half: `umbrella/src/project.rs` parses the
+   strict `[compile]` block (unknown fields refused by section, an empty or
+   separator-bearing policy name refused), `Project::hardening` maps it to one
+   `Hardening` with omitted policy fields taken from `Hardening::none()`'s
+   ambient reads, and `main.rs` uses that one value for the cache key and the
+   compile. The four `project.rs` tests are pinned by name.
 4. **Memory-model boundary with host `cap-std` & adapter handles (`avm-adapter-rt`):**
    Under L6, `au_alloc`/`au_calloc` bump-allocate in `[arena_base, arena_base + arena_len)`
    with **`au_free` as a no-op** (`LFI-6001` on exhaustion). Host `cap-std`
