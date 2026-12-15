@@ -560,6 +560,51 @@ pub extern "C" fn au_store8(base: i64, at: i64, value: i64) -> i64 {
     0
 }
 
+/// `au_rem(a, b)` — the remainder `a % b`, the dual of opcode 0x0B (`div`).
+///
+/// The ISA has a division opcode and no remainder one (the opcode table is
+/// closed and `scripts/isa-census` pins it, so adding one is a larger change
+/// than this needs), and `Austral.Pervasive`'s `rem` instances are the embed
+/// `($1 % $2)`, which used to fall to an `__embed` the JIT cannot resolve. A
+/// zero divisor answers `0` rather than faulting: every `rem` instance checks
+/// its divisor first, and the write path that needs this one divides by a
+/// constant. `wrapping_rem` also makes `i64::MIN % -1` defined, which `rem`
+/// itself is not.
+#[no_mangle]
+pub extern "C" fn au_rem(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        a.wrapping_rem(b)
+    }
+}
+
+/// `au_udiv(a, b)` — the unsigned division the `Nat*`/`Index`/`ByteSize`
+/// instances of `trappingDivide` mean. Opcode 0x0B is `sdiv`, which is exact
+/// for `Int*` and differs above 2^63 for the unsigned types, so the lowering
+/// sends those here instead: the words are reinterpreted, divided and handed
+/// back, which is what the C backend renders for the same embed. A zero divisor
+/// answers `0` — the instance checks it and aborts before this call.
+#[no_mangle]
+pub extern "C" fn au_udiv(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        (a as u64).wrapping_div(b as u64) as i64
+    }
+}
+
+/// `au_urem(a, b)` — the unsigned twin of [`au_rem`], for the same reason: `%`
+/// on a `Nat64` with the high bit set is not the signed remainder.
+#[no_mangle]
+pub extern "C" fn au_urem(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        0
+    } else {
+        (a as u64).wrapping_rem(b as u64) as i64
+    }
+}
+
 /// Arena memory is never returned to the allocator (a bump arena has no free
 /// list); a pointer outside the arena is still the system allocator's, which is
 /// what keeps the compiler path and the unit tests' `au_free` correct.
@@ -1175,6 +1220,11 @@ pub extern "C" fn cranelift_init() -> i64 {
             // for a frame the word store (0x30) cannot frame.
             builder.symbol("au_ring_page", au_ring_page as *const u8);
             builder.symbol("au_store8", au_store8 as *const u8);
+            // The signed and unsigned division and remainder the `$1 / $2` and
+            // `($1 % $2)` embeds lower to; `div` (0x0B) covers signed only.
+            builder.symbol("au_rem", au_rem as *const u8);
+            builder.symbol("au_udiv", au_udiv as *const u8);
+            builder.symbol("au_urem", au_urem as *const u8);
 
             // Register CPS-level intrinsics (handled inline in cps.rs, but
             // need entries in the symbol table so Cranelift JIT finalization
@@ -2387,6 +2437,9 @@ fn cranelift_swap_binary_impl(ir_ptr: *const u8, ir_len: usize) -> *const c_void
         builder.symbol("au_make_span", au_make_span as *const u8);
         builder.symbol("au_ring_page", au_ring_page as *const u8);
         builder.symbol("au_store8", au_store8 as *const u8);
+        builder.symbol("au_rem", au_rem as *const u8);
+        builder.symbol("au_udiv", au_udiv as *const u8);
+        builder.symbol("au_urem", au_urem as *const u8);
         builder.symbol("__union_new", au_exit as *const u8);
         builder.symbol("__record_new", au_exit as *const u8);
         builder.symbol("__slot_get", au_exit as *const u8);

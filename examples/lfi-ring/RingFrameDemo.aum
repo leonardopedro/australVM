@@ -94,6 +94,40 @@ module body Example.RingFrameDemo is
         return nil;
     end;
 
+    -- L10 end to end: when a host handed this module a page (`au_ring_page`,
+    -- the L9 symbol `modhost --ring-page` installs), push the same two frames
+    -- into it, so the host's own drain (`ui::drain_from_ring`) is what decodes
+    -- them. The page's four words are read back from the control header the
+    -- host wrote (`ipc::RING_SLOTS` 24, `RING_SLOT_BYTES` 32,
+    -- `RING_GENERATION` 40). Each is read as its low 32 bits: the whole field for
+    -- any slot count, slot size or run counter this host stamps, and a larger
+    -- generation would make the check below say "not mine" rather than trust a
+    -- truncated one. A module is told the layout, so it never assumes the
+    -- demo's own. The patch names node 1 because that is the id the mount the
+    -- same frames describe issues for the child (`ui::walk` numbers from 0, so
+    -- `panel` is 0 and `label` 1).
+    function pushIntoHostPage(host_base: Int64): Bool is
+        if host_base = 0 then
+            return true;
+        end if;
+        let host_addr: Address[Nat8] := @embed(Address[Nat8], "(size_t)($1)", host_base);
+        case nullCheck(host_addr) of
+            when Some(value: Pointer[Nat8]) do
+                let host_page: Pointer[Nat8] := value;
+                let host_slots: Int64 := getU32(host_page, 24);
+                let host_slot_bytes: Int64 := getU32(host_page, 32);
+                let host_generation: Int64 := getU32(host_page, 40);
+                var host_ring: Ring := attachRing(host_addr, host_slots, host_slot_bytes, host_generation);
+                let describe_code: Int64 := pushDescribe(&!host_ring, "panel", "fg", 3, "label");
+                let patch_code: Int64 := pushPatch(&!host_ring, 1, "fg", 4);
+                let returned: Int64 := detachRing(host_ring);
+                let codes_ok: Bool := (describe_code = 0) and (patch_code = 0);
+                return codes_ok and (returned = host_generation);
+            when None do
+                return false;
+        end case;
+    end;
+
     function main(): ExitCode is
         let page_size: Index := @embed(Index, "(size_t)($1)", control_bytes + (slots * slot_bytes));
         let page_addr: Address[Nat8] := allocateBuffer(page_size);
@@ -141,7 +175,10 @@ module body Example.RingFrameDemo is
                 let left_ok: Bool := left_a and (header_ok and fresh_ok);
                 let right_a: Bool := (element_ok and kind_ok) and (token_ok and value_ok);
                 let right_ok: Bool := right_a and (child_ok and patch_ok);
-                let every_ok: Bool := left_ok and right_ok;
+                -- Only a page the host handed is pushed into the host's ring;
+                -- the module's own page already checked the bytes above.
+                let host_ok: Bool := pushIntoHostPage(@embed(Int64, "au_ring_page()"));
+                let every_ok: Bool := host_ok and (left_ok and right_ok);
                 deallocate(page);
                 if every_ok then
                     return ExitSuccess();

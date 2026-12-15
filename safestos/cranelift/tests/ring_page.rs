@@ -6,7 +6,11 @@
 //! runtime symbols rather than CPS opcodes: `store` (0x30) is one 8-byte word
 //! per call, and `ipc::Message`'s framing is byte-precise.
 //!
-//! The two tests live in their own binary because an install changes
+//! The arithmetic symbols the same lowering needs are measured here too: `rem`
+//! has no CPS opcode, and the signed `div` (0x0B) is not the unsigned division
+//! a `Nat64` means, so `au_rem`/`au_udiv`/`au_urem` carry those cases.
+//!
+//! The two ring tests live in their own binary because an install changes
 //! process-wide state — the installed arena, the active arena and the sandbox
 //! region — so a test that compiles JS-visible memory in the same process would
 //! see this one's arena instead of its own. Inside this binary they take one
@@ -111,6 +115,34 @@ fn au_ring_page_answers_the_page_recorded_for_the_active_arena() {
 
     // A page in no installed arena is refused rather than recorded.
     assert!(cps::set_ring_page(16, 512).is_err());
+}
+
+/// The remainder symbols answer where `div` has no opinion, and the unsigned
+/// pair differs from the signed one exactly above 2^63 — the case that makes
+/// sending `Nat64` division to a separate symbol worth a symbol.
+#[test]
+fn the_unsigned_division_and_remainder_symbols_handle_the_high_bit() {
+    let _serial = serial();
+
+    // 2^63 + 1: a `Nat64` above the signed range, `i64::MIN + 1` as a word.
+    let above = i64::MIN + 1;
+    let unsigned_rem = cps_call("urem_high", "au_urem", &[above, 10]);
+    let ptr = compile(&unsigned_rem, "urem_high");
+    assert_eq!(execute(ptr), 9, "2^63 + 1 is 9 modulo 10 as an unsigned word");
+    let signed_rem = cps_call("rem_high", "au_rem", &[above, 10]);
+    let ptr = compile(&signed_rem, "rem_high");
+    assert_eq!(execute(ptr), -7, "and -7 as a signed one");
+
+    // 2^63 / 2 is 2^62 unsigned; the signed `sdiv` would answer 2^62 - 1.
+    let unsigned_div = cps_call("udiv_high", "au_udiv", &[i64::MIN, 2]);
+    let ptr = compile(&unsigned_div, "udiv_high");
+    assert_eq!((execute(ptr) as u64), 1u64 << 62);
+
+    // A zero divisor answers 0 rather than faulting: every `rem`/`divide`
+    // instance checks its divisor before it calls the symbol.
+    let zero = cps_call("urem_zero", "au_urem", &[7, 0]);
+    let ptr = compile(&zero, "urem_zero");
+    assert_eq!(execute(ptr), 0);
 }
 
 /// A byte store writes one byte and leaves its neighbours: this is the width

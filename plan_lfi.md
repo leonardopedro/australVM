@@ -368,16 +368,44 @@ device), and reconciled with
       `tests/ring_page.rs` shows one byte written and its two neighbours
       untouched, a negative offset refused, and an address in no arena refused
       (`-1`, nothing written).
-    - **Still not measured end to end, and why.** The writer also needs the
-      `Span` accessors and the casts it is written with (`(uint64_t)($1)`,
-      `(size_t)($1)`, `$1.size`, `$1.data`), which have no CPS arm and fall to an
-      `__embed` the JIT cannot resolve — a probe module compiled, then failed to
-      link (`can't resolve symbol __embed$1`), which is what
-      `034-lfi-ring/003-push-a-tree` never sees: that suite compiles with
-      `--target-type=c`, where the same code is byte-exact. Closing it means
-      either those `@embed` arms under CPS or a writer that takes its text as
-      `(address, length)` pairs the module builds itself with `au_store8`. The
-      plan states that rather than claiming the run; the probe was reverted.
+    - *The writer's casts and `rem` had no CPS arm* (closed 2026-12-14). A
+      probe module compiled, then failed to link (`can't resolve symbol
+      __embed$1`), which `034-lfi-ring/003-push-a-tree` never sees: that suite
+      compiles with `--target-type=c`, where the same code is byte-exact. The
+      lowering now takes the shapes the writer is written with:
+      `(size_t)($1)`/`(uint64_t)($1)`/`(int64_t)($1)` are the word itself,
+      `(uint8_t)($1)` is a mask (`And`), `$1.size`/`$1.data` were already slot
+      loads and `(int64_t)($1.size)` is the same load, `((uint64_t)256)` is the
+      literal, and `au_ring_page()` is the symbol above. `rem` has **no** opcode
+      (the table is closed and `scripts/isa-census` pins it), and `div` (0x0B) is
+      the *signed* `sdiv`, which is not what a `Nat64` division means: `Nat*`,
+      `Index` and `ByteSize` take the bridge's `au_udiv`/`au_urem` instead, the
+      `Int*` types keep `Div`/`au_rem`, and all three symbols answer `0` for a
+      zero divisor (every instance checks it first). Measured:
+      `tests/ring_page.rs`'s
+      `the_unsigned_division_and_remainder_symbols_handle_the_high_bit` —
+      `2^63 + 1` is `9` modulo 10 unsigned and `-7` signed, `2^63 / 2` is `2^62`
+      unsigned, and a zero divisor is `0`; 3 tests in that binary.
+    - **Measured end to end (2026-12-14).** `examples/lfi-ring/RingFrameDemo.aum`
+      now pushes into the page a host handed it: `pushIntoHostPage` reads the
+      four layout words back from the control header the host wrote
+      (`ipc::RING_SLOTS` 24, `RING_SLOT_BYTES` 32, `RING_GENERATION` 40), so the
+      module is told the layout rather than assuming the demo's own (2 x 256),
+      and pushes the same description and patch. `examples/lfi-ring/run_frame_jit.sh`
+      compiles the example to one CPS artifact (`--emit-cps-bundle`: a
+      per-module artifact leaves `Ring`/`Austral.Memory` calls unresolved) and
+      runs `modhost host … --allow-ring --ring-page --ui-style fg=7 --ui-theme
+      fg --json`, which reports `ui_mount nodes=2` and `ui_patch id=1` — the
+      host's own `ui::drain_from_ring` mounted the described tree and applied the
+      patch to the node **it** issued (ids number from 0, so the child is 1;
+      the demo's own page keeps node 11, its byte-level self-check). 27 s on
+      this host. `scripts/verify-invariants`' L10 check pins the lowering arms,
+      the symbols and their registrations, the C prelude's `au_ring_page`
+      (a C-built cell has no host page and answers `0`, so the same source still
+      links and runs at `--target-type=c`), the demo's push, and runs the script
+      in the same check when `./austral` and `modhost` are both built (a tree
+      with neither prints that the run is not measured here instead of
+      claiming a pass). `034-lfi-ring` stays green (4 tests).
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing

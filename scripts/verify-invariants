@@ -4977,7 +4977,33 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'crate::cps::set_ring_page(base, span)' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'fn au_ring_page_answers_the_page_recorded_for_the_active_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
         && grep -q 'fn au_store8_writes_one_byte_and_refuses_an_address_outside_the_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
-        && grep -q 'hand_ring_page must record the page it hands' '$repo_root/safestos/cranelift/tests/ipc.rs'"
+        && grep -q 'fn the_unsigned_division_and_remainder_symbols_handle_the_high_bit' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'hand_ring_page must record the page it hands' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'remainder_call' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'And (a, IntLit 255L)' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'unsigned_mono_ty' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q '\"au_urem\" else \"au_rem\"' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q '\"au_udiv\"' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'App (\"au_ring_page\", \[\])' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'pub extern \"C\" fn au_rem(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_udiv(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_urem(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_rem\", au_rem as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_udiv\", au_udiv as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_urem\", au_urem as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_rem\", crate::au_rem as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_udiv\", crate::au_udiv as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_urem\", crate::au_urem as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'extern au_int64_t au_ring_page();' '$repo_root/lib/prelude.h' \
+        && grep -q 'au_int64_t au_ring_page() { return 0; }' '$repo_root/lib/prelude.c' \
+        && grep -q 'function pushIntoHostPage(host_base: Int64): Bool is' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && grep -q 'pushPatch(&!host_ring, 1, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && test -x '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && ( if [ -x '$repo_root/austral' ] && [ -x '$repo_root/safestos/cranelift/target/release/modhost' ]; then \
+               bash '$repo_root/examples/lfi-ring/run_frame_jit.sh' | grep -q 'ui_mount nodes=2, ui_patch id=1'; \
+             else \
+               echo 'lfi-ring: no austral/modhost in this tree, so the module-side push is not measured here'; \
+             fi )"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
