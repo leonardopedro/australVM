@@ -2229,7 +2229,16 @@ BEH_EOF
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
 
-            if [ -x "$austral" ]; then
+            local rust_cps_probe has_rust_cps=1
+            rust_cps_probe=$("$logos_bin" rust-cps 2>&1 || true)
+            case "$rust_cps_probe" in
+                *"Unknown subcommand"*) has_rust_cps=0 ;;
+            esac
+            if [ "$has_rust_cps" -eq 0 ]; then
+                st_gap "rows 41-46 not made: this logos has no rust-cps subcommand"
+            elif [ ! -x "$austral" ]; then
+                st_gap "rows 41-46 not made: the compiler is needed for the CPS reference"
+            else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
                 out=$("$SELF" rust-cps --rust "$rust" --austral "$ref" --function add_pair 2>&1)
@@ -2299,8 +2308,6 @@ BEH_EOF
                     st_no "rust-cps control: expected exit 1 naming return (x - y) (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
-            else
-                st_gap "rows 41-46 not made: the compiler and logos are both needed"
             fi
 
             # 30. G12.10 wired into `run`: before the generator is called, the
