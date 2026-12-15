@@ -31,6 +31,9 @@ check against the module's own page. The *host's* end of the same frames is
 `examples/lfi-ring/run_frame_jit.sh`: the demo also pushes into the page a
 host handed it (`au_ring_page`), and that script compiles the example to CPS
 and requires `modhost` to report `ui_mount nodes=2` and `ui_patch id=1`.
+It also measures two refusals on the same host and page: no style rule for
+`fg` refuses the mount (`LFI-7140`), and `RingFrameBadPatch.aum`'s patch for
+node 11 — which the mount did not issue — refuses the drain (`LFI-7141`).
 
 Each case carries a `cli.txt` because the binding is a separate module: the
 command compiles `examples/lfi-ring/Ring.aui,Ring.aum` alongside `$DIR/Test.aum`,

@@ -411,7 +411,12 @@ device), and reconciled with
       `LFI-7140` and no `ui_mount` event is printed — `fg` being *themed* is a
       rule that resolves, which is why the refused run drops both flags, not
       only the pin — so the acceptance is the host's decision on what the
-      module pushed.
+      module pushed. A second refusal leg runs `RingFrameBadPatch.aum` (entry
+      `badMain`) on the same host and page: it pushes a valid description and a
+      patch for node 11, which the mount did not issue, and the host refuses
+      the drain as a whole with `LFI-7141` (no `ui_mount` and no `ui_patch`
+      reported); both pushes returned 0, so the refusal is the host's check on
+      the frame.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -2298,9 +2303,14 @@ would make it true, so the gap is specific rather than "UI work"):
   the module's description and applied its patch to the node the mount issued.
   The same script runs the refusal leg on the same bytes with no style rule for
   `fg` (both flags absent, not only the pin — a themed token is a rule that
-  resolves): the mount is refused `LFI-7140` and no `ui_mount` is printed. The
-  lowering arms this needed (the span/cast embeds, `au_ring_page()`, and the
-  `rem`/unsigned-division symbols) are pinned in the same L10 gate check.
+  resolves): the mount is refused `LFI-7140` and no `ui_mount` is printed. A
+  second refusal leg runs `examples/lfi-ring/RingFrameBadPatch.aum` (entry
+  `badMain`): it pushes a valid description and a patch for node 11, which the
+  mount never issues, and the host refuses the whole drain with `LFI-7141` —
+  no `ui_mount` and no `ui_patch` is reported, so even the description ahead of
+  the bad patch is not applied. The lowering arms this needed (the span/cast
+  embeds, `au_ring_page()`, and the `rem`/unsigned-division symbols) are pinned
+  in the same L10 gate check.
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a

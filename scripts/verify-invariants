@@ -5037,9 +5037,13 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'au_int64_t au_ring_page() { return 0; }' '$repo_root/lib/prelude.c' \
         && grep -q 'function pushIntoHostPage(host_base: Int64): Bool is' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
         && grep -q 'pushPatch(&!host_ring, 1, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && grep -q 'function badMain(): ExitCode is' '$repo_root/examples/lfi-ring/RingFrameBadPatch.aum' \
+        && grep -q 'pushPatch(&!host_ring, bad_node, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameBadPatch.aum' \
         && test -x '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && grep -q 'the host accepted a token its policy does not resolve' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && grep -q 'LFI-7140' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && grep -q 'the host applied a patch for a node it never issued' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && grep -q 'LFI-7141' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && ( if [ -x '$repo_root/austral' ] && [ -x '$repo_root/safestos/cranelift/target/release/modhost' ]; then \
                bash '$repo_root/examples/lfi-ring/run_frame_jit.sh' | grep -q 'ui_mount nodes=2, ui_patch id=1'; \
              else \
