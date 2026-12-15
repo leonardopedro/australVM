@@ -477,7 +477,10 @@ fn the_tier_two_loop_drives_the_entry_at_a_named_rate() {
     // and the two loop flags are not silently merged.
     let cases = [
         (vec!["--ticks", "2", "--tick-hz", "59"], "LFI-7204"),
-        (vec!["--ticks", "2", "--tick-budget-us", "20000"], "LFI-7204"),
+        (
+            vec!["--ticks", "2", "--tick-budget-us", "20000"],
+            "LFI-7204",
+        ),
     ];
     for (args, code_name) in cases {
         let mut full = vec!["host", d];

@@ -21,7 +21,9 @@ use std::sync::Mutex;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn write_u32(buf: &mut Vec<u8>, value: u32) {
@@ -71,8 +73,12 @@ fn last_error() -> String {
 
 fn compile(cps: &[u8], fname: &str) -> *const std::ffi::c_void {
     austral_cranelift_bridge::auth::set_allow_all();
-    let ptr =
-        austral_cranelift_bridge::compile_to_function_named(cps.as_ptr(), cps.len(), std::ptr::null(), 0);
+    let ptr = austral_cranelift_bridge::compile_to_function_named(
+        cps.as_ptr(),
+        cps.len(),
+        std::ptr::null(),
+        0,
+    );
     assert!(!ptr.is_null(), "{fname}: compile failed: {}", last_error());
     ptr
 }
@@ -128,7 +134,11 @@ fn the_unsigned_division_and_remainder_symbols_handle_the_high_bit() {
     let above = i64::MIN + 1;
     let unsigned_rem = cps_call("urem_high", "au_urem", &[above, 10]);
     let ptr = compile(&unsigned_rem, "urem_high");
-    assert_eq!(execute(ptr), 9, "2^63 + 1 is 9 modulo 10 as an unsigned word");
+    assert_eq!(
+        execute(ptr),
+        9,
+        "2^63 + 1 is 9 modulo 10 as an unsigned word"
+    );
     let signed_rem = cps_call("rem_high", "au_rem", &[above, 10]);
     let ptr = compile(&signed_rem, "rem_high");
     assert_eq!(execute(ptr), -7, "and -7 as a signed one");
@@ -163,7 +173,11 @@ fn au_store8_writes_one_byte_and_refuses_an_address_outside_the_arena() {
     unsafe {
         assert_eq!(((base + 16) as *const u8).read(), 0x41);
         assert_eq!(((base + 17) as *const u8).read(), 0, "one byte, not eight");
-        assert_eq!(((base + 15) as *const u8).read(), 0, "the byte before it too");
+        assert_eq!(
+            ((base + 15) as *const u8).read(),
+            0,
+            "the byte before it too"
+        );
     }
 
     // A negative offset never reaches a mapping.

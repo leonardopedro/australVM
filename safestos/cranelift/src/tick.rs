@@ -88,7 +88,9 @@ impl TickDriver {
             ));
         }
         if frame_budget.is_zero() {
-            return Err(format!("{LFI_TICK_RATE}: a zero frame budget is not a budget"));
+            return Err(format!(
+                "{LFI_TICK_RATE}: a zero frame budget is not a budget"
+            ));
         }
         // Whole nanoseconds, so two drivers built at the same rate agree bit for
         // bit: a 60 Hz step is 16_666_666 ns and loses 40 ns per second to the
@@ -207,12 +209,9 @@ impl TickDriver {
         commands: Vec<Message>,
         now: Instant,
     ) -> Result<Vec<Message>, String> {
-        let open = self.open.ok_or_else(|| {
-            format!(
-                "{LFI_TICK_ORDER}: tick {} ended with no tick open",
-                tick.id
-            )
-        })?;
+        let open = self
+            .open
+            .ok_or_else(|| format!("{LFI_TICK_ORDER}: tick {} ended with no tick open", tick.id))?;
         if open.id != tick.id {
             return Err(format!(
                 "{LFI_TICK_ORDER}: tick {} ended while tick {} is open",
@@ -285,8 +284,7 @@ mod tests {
     fn an_overrun_retires_the_instance_and_drops_its_commands() {
         let mut driver = driver();
         let tick = driver.begin(driver.next_due).unwrap();
-        let mut commands = Vec::new();
-        commands.push(Message::new(vec![(1, Wire::Text("late".into()))]));
+        let commands = vec![Message::new(vec![(1, Wire::Text("late".into()))])];
         let error = driver
             .end(tick, commands, tick.started + Duration::from_millis(9))
             .unwrap_err();
@@ -295,7 +293,9 @@ mod tests {
         assert!(driver.is_retired());
         assert_eq!(driver.overruns(), 1);
 
-        let refused = driver.begin(tick.started + Duration::from_millis(10)).unwrap_err();
+        let refused = driver
+            .begin(tick.started + Duration::from_millis(10))
+            .unwrap_err();
         assert!(refused.starts_with(LFI_TICK_RETIRED), "{refused}");
         assert_eq!(driver.ticks(), 0);
     }
@@ -307,10 +307,7 @@ mod tests {
         let refused = driver.begin(driver.next_due).unwrap_err();
         assert!(refused.starts_with(LFI_TICK_ORDER), "{refused}");
 
-        let second = Tick {
-            id: 2,
-            ..first
-        };
+        let second = Tick { id: 2, ..first };
         let refused = driver.end(second, Vec::new(), first.started).unwrap_err();
         assert!(refused.starts_with(LFI_TICK_ORDER), "{refused}");
 

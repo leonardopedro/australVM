@@ -667,9 +667,8 @@ fn ring_pages() -> std::sync::MutexGuard<'static, Vec<(u64, u64, u64)>> {
 /// from it: a page outside every installed arena is a bug in the caller, and is
 /// refused instead of recorded against a region it is not in.
 pub fn set_ring_page(page: u64, span: usize) -> Result<(), String> {
-    let arena_base = arena_base_containing(page).ok_or_else(|| {
-        format!("LFI-7102: the page at {page:#x} is inside no installed arena")
-    })?;
+    let arena_base = arena_base_containing(page)
+        .ok_or_else(|| format!("LFI-7102: the page at {page:#x} is inside no installed arena"))?;
     let mut pages = ring_pages();
     pages.retain(|(base, _, _)| *base != arena_base);
     pages.push((arena_base, page, span as u64));
