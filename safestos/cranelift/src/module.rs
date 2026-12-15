@@ -775,6 +775,17 @@ impl ModuleHost {
                 manifest.name, layout.slots, layout.slot_bytes
             ));
         }
+        // L10: publish the page against the arena it lives in, so a module
+        // written in the source language can name it (`au_ring_page`) without
+        // an entry argument it cannot declare. A recorded page is what makes
+        // the handoff a handoff: `ring_init` alone leaves bytes the module has
+        // no way to reference.
+        if let Err(error) = crate::cps::set_ring_page(base, span) {
+            return Err(format!(
+                "LFI-7102: module '{}' cannot be given a {}x{} ring page: {error}",
+                manifest.name, layout.slots, layout.slot_bytes
+            ));
+        }
         Ok(RingPage {
             base,
             layout,
@@ -1983,6 +1994,16 @@ fn compile_cps_binary(
     builder.symbol("au_calloc", au_calloc as *const u8);
     builder.symbol("au_free", au_free as *const u8);
     builder.symbol("au_make_span", au_make_span as *const u8);
+    // L10: the page `hand_ring_page` hands this module, and the one-byte store
+    // the ring's frame writer needs (the word store is opcode 0x30).
+    builder.symbol("au_ring_page", crate::au_ring_page as *const u8);
+    builder.symbol("au_store8", crate::au_store8 as *const u8);
+    // The remainder `rem`'s `($1 % $2)` embed lowers to, and the unsigned
+    // division/remainder the `Nat*`/`Index` instances need: the ISA has a signed
+    // `div` and no `rem` opcode, so these carry the other half.
+    builder.symbol("au_rem", crate::au_rem as *const u8);
+    builder.symbol("au_udiv", crate::au_udiv as *const u8);
+    builder.symbol("au_urem", crate::au_urem as *const u8);
     builder.symbol("__union_new", au_exit as *const u8);
     builder.symbol("__record_new", au_exit as *const u8);
     builder.symbol("__slot_get", au_exit as *const u8);

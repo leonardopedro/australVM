@@ -396,7 +396,7 @@ fn the_ring_page_is_handed_to_the_entry_as_four_words() {
     let (code, stdout, stderr) = modhost(&["host", d, "--allow-ring", "--ring-page"]);
     assert_eq!(code, 0, "stderr={stderr}");
     assert!(
-        stdout.contains("(8x64 bytes, generation 1)"),
+        stdout.contains("(8x512 bytes, generation 1)"),
         "the host's layout and generation: {stdout}"
     );
     assert!(stdout.contains("run: 1"), "{stdout}");
@@ -413,7 +413,7 @@ fn the_ring_page_is_handed_to_the_entry_as_four_words() {
         .find(|e| e["event"] == "ring_page")
         .unwrap_or_else(|| panic!("no ring_page event: {stdout}"));
     assert_eq!(page["slots"], 8);
-    assert_eq!(page["slot_bytes"], 64);
+    assert_eq!(page["slot_bytes"], 512);
     assert_eq!(page["generation"], 1);
     assert_ne!(page["base"], 0, "the page is inside the module's arena");
 
@@ -427,6 +427,76 @@ fn the_ring_page_is_handed_to_the_entry_as_four_words() {
 
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&port);
+}
+
+// L11 tier 2: the host is the loop's owner, so the fixed-step contract in
+// `tick.rs` is exercised through the real binary and not only as a library.
+#[test]
+fn the_tier_two_loop_drives_the_entry_at_a_named_rate() {
+    let dir = temp_module("ticks");
+    let d = dir.to_str().unwrap();
+
+    let (code, stdout, stderr) = modhost(&["host", d, "--ticks", "3", "--tick-hz", "120"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    assert!(
+        stdout.contains("tick driver at 120 Hz (8333333 ns step, 4166 µs frame budget)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("--- tick 1/3 ---"), "{stdout}");
+    assert_eq!(stdout.matches("run: 42").count(), 3, "{stdout}");
+    assert!(
+        stdout.contains("modhost: 3 ticks at 120 Hz (0 late, 0 overrun(s))"),
+        "a paced loop misses no frame: {stdout}"
+    );
+    assert!(!stdout.contains("--- call"), "{stdout}");
+
+    // `--json` reports each frame under its tick id and the run as one summary.
+    let (code, stdout, stderr) = modhost(&["host", d, "--ticks", "2", "--json"]);
+    assert_eq!(code, 0, "stderr={stderr}");
+    let events: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("line {l:?}: {e}")))
+        .collect();
+    let ids: Vec<u64> = events
+        .iter()
+        .filter(|e| e["event"] == "tick")
+        .map(|e| e["id"].as_u64().expect("tick id"))
+        .collect();
+    assert_eq!(ids, vec![1, 2], "{stdout}");
+    let summary = events
+        .iter()
+        .find(|e| e["event"] == "tick_summary")
+        .unwrap_or_else(|| panic!("no summary: {stdout}"));
+    assert_eq!(summary["hz"], 60);
+    assert_eq!(summary["ticks"], 2);
+    assert_eq!(summary["late"], 0);
+    assert_eq!(summary["overruns"], 0);
+    assert_eq!(summary["retired"], false);
+
+    // The rate and the budget are refused before any frame runs (`LFI-7204`),
+    // and the two loop flags are not silently merged.
+    let cases = [
+        (vec!["--ticks", "2", "--tick-hz", "59"], "LFI-7204"),
+        (
+            vec!["--ticks", "2", "--tick-budget-us", "20000"],
+            "LFI-7204",
+        ),
+    ];
+    for (args, code_name) in cases {
+        let mut full = vec!["host", d];
+        full.extend(args.iter().copied());
+        let (code, _, stderr) = modhost(&full);
+        assert_eq!(code, 1, "{args:?} must be refused: {stderr}");
+        assert!(stderr.contains(code_name), "{args:?}: {stderr}");
+    }
+    let (code, _, stderr) = modhost(&["host", d, "--ticks", "2", "--repeat", "2"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("different loops"), "{stderr}");
+    let (code, _, stderr) = modhost(&["host", d, "--tick-hz", "60"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("only apply with --ticks"), "{stderr}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

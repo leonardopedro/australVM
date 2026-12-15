@@ -4,8 +4,8 @@
 -- layer: CLIF
 -- measured-by: scripts/clif2mm0 --write, from
 --   safestos/cranelift/target/release/clif_dump over scripts/cps-corpus
--- clif-forms: 24
--- clif-instructions: 1067
+-- clif-forms: 27
+-- clif-instructions: 1110
 -- clif-types: i32,i64,i8
 -- proves: 0 theorems
 --
@@ -40,29 +40,32 @@ term ty_i8: ty;
 -- Measured instruction forms, sorted; the comment is the count in the
 -- corpus measurement. A constructor's argument list is the operand list.
 term band__i64_i64__r_i64 (a b: val): op;   -- 16 use(s), 2 operand(s), 1 result(s)
+term band__i8_i8__r_i8 (a b: val): op;   -- 1 use(s), 2 operand(s), 1 result(s)
 term bor__i64_i64__r_i64 (a b: val): op;   -- 1 use(s), 2 operand(s), 1 result(s)
-term brif__i8__r_none (a: val): op;   -- 71 use(s), 1 operand(s), 0 result(s)
+term bor__i8_i8__r_i8 (a b: val): op;   -- 1 use(s), 2 operand(s), 1 result(s)
+term brif__i8__r_none (a: val): op;   -- 74 use(s), 1 operand(s), 0 result(s)
 term bxor__i64_i64__r_i64 (a b: val): op;   -- 1 use(s), 2 operand(s), 1 result(s)
-term call__i64__r_i64 (a: val): op;   -- 71 use(s), 1 operand(s), 1 result(s)
-term call__i64_i64__r_i64 (a b: val): op;   -- 51 use(s), 2 operand(s), 1 result(s)
+term call__i64__r_i64 (a: val): op;   -- 73 use(s), 1 operand(s), 1 result(s)
+term call__i64_i64__r_i64 (a b: val): op;   -- 54 use(s), 2 operand(s), 1 result(s)
 term call__i64_i64_i64__r_i64 (a b c: val): op;   -- 3 use(s), 3 operand(s), 1 result(s)
 term call__i64_i64_i64_i64__r_i64 (a b c d: val): op;   -- 1 use(s), 4 operand(s), 1 result(s)
-term call__none__r_i64: op;   -- 3 use(s), 0 operand(s), 1 result(s)
+term call__none__r_i64: op;   -- 4 use(s), 0 operand(s), 1 result(s)
 term iadd__i64_i64__r_i64 (a b: val): op;   -- 75 use(s), 2 operand(s), 1 result(s)
-term icmp__i64_i64__r_i8 (a b: val): op;   -- 63 use(s), 2 operand(s), 1 result(s)
-term iconst__none__r_i64: op;   -- 343 use(s), 0 operand(s), 1 result(s)
+term icmp__i64_i64__r_i8 (a b: val): op;   -- 68 use(s), 2 operand(s), 1 result(s)
+term iconst__none__r_i64: op;   -- 358 use(s), 0 operand(s), 1 result(s)
 term iconst__none__r_i8: op;   -- 13 use(s), 0 operand(s), 1 result(s)
 term ireduce__i64__r_i32 (a: val): op;   -- 1 use(s), 1 operand(s), 1 result(s)
-term jump__none__r_none: op;   -- 66 use(s), 0 operand(s), 0 result(s)
+term jump__none__r_none: op;   -- 68 use(s), 0 operand(s), 0 result(s)
 term load__i64__r_i64 (a: val): op;   -- 73 use(s), 1 operand(s), 1 result(s)
-term return__i64__r_none (a: val): op;   -- 72 use(s), 1 operand(s), 0 result(s)
-term sadd_overflow__i64_i64__r_i64_i8 (a b: val): op;   -- 18 use(s), 2 operand(s), 2 result(s)
+term return__i64__r_none (a: val): op;   -- 77 use(s), 1 operand(s), 0 result(s)
+term sadd_overflow__i64_i64__r_i64_i8 (a b: val): op;   -- 19 use(s), 2 operand(s), 2 result(s)
+term sdiv__i64_i64__r_i64 (a b: val): op;   -- 1 use(s), 2 operand(s), 1 result(s)
 term smul_overflow__i64_i64__r_i64_i8 (a b: val): op;   -- 10 use(s), 2 operand(s), 2 result(s)
 term ssub_overflow__i64_i64__r_i64_i8 (a b: val): op;   -- 12 use(s), 2 operand(s), 2 result(s)
 term store__i32_i64__r_none (a b: val): op;   -- 1 use(s), 2 operand(s), 0 result(s)
-term store__i64_i64__r_none (a b: val): op;   -- 57 use(s), 2 operand(s), 0 result(s)
+term store__i64_i64__r_none (a b: val): op;   -- 59 use(s), 2 operand(s), 0 result(s)
 term store__i8_i64__r_none (a b: val): op;   -- 13 use(s), 2 operand(s), 0 result(s)
-term uextend__i8__r_i64 (a: val): op;   -- 32 use(s), 1 operand(s), 1 result(s)
+term uextend__i8__r_i64 (a: val): op;   -- 33 use(s), 1 operand(s), 1 result(s)
 
 -- ── The step relation, and the obligation it does not discharge ──────
 --

@@ -424,6 +424,67 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Admit,
         ),
+        // A spill is the other way a copied value outlives the register it
+        // was copied into: the pass tracks the `sp`-relative slots a `str`
+        // writes and the `ldr` that reads one back.
+        single(
+            "branch-through-a-spilled-arena-base",
+            "aarch64",
+            // mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #16]; br x9
+            &[BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xF940_0BE9, 0xD61F_0120],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-spilled-other-register",
+            "aarch64",
+            // mov x5, x0; str x5, [sp, #16]; ldr x9, [sp, #16]; br x9
+            &[BTI_C, 0xAA00_03E5, 0xF900_0BE5, 0xF940_0BE9, 0xD61F_0120],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        // The value of x21 may leave the registers only through the `sp`-relative
+        // slot the pass follows: anywhere else a later load could read it back
+        // into a register the branch check cannot attribute, so the store is
+        // refused. A store of an ordinary value is still admitted.
+        single(
+            "store-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; str x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-narrowed-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; strb w5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0x3900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-ordered-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stlr x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC89F_FC05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-ordinary-value-to-memory",
+            "aarch64",
+            // mov x5, x0; str x5, [x0]; strb w5, [x0]; ret
+            &[BTI_C, 0xAA00_03E5, 0xF900_0005, 0x3900_0005, 0xD65F03C0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "unpadded-entry",
             "aarch64",

@@ -507,9 +507,23 @@ fn providers_from(doc: &str) -> Result<Vec<(u64, Vec<u8>)>, String> {
     Ok(out)
 }
 
-/// Does every declared entry start with the landing pad?
+/// Does every declared entry in this text start with the landing pad?
+///
+/// The document's symbol list also names entries that are *not* in this text —
+/// the stubs this executor installs (`trappingMultiply`, …) and a provider's
+/// functions at their own base. Those are checked where they live (the stub
+/// page is padded by construction, a provider cell by `lfi-verify`), so an
+/// address outside `[base, base + text.len())` is skipped rather than counted
+/// as an unpadded entry, which it cannot be: there is no word here to read.
 fn entries_are_padded(text: &[u8], base: u64, symbols: &[(String, u64)]) -> Result<(), String> {
-    let missing: Vec<&str> = symbols
+    let inside: Vec<&(String, u64)> = symbols
+        .iter()
+        .filter(|(_, addr)| {
+            let off = addr.saturating_sub(base) as usize;
+            off + BTI_C.len() <= text.len()
+        })
+        .collect();
+    let missing: Vec<&str> = inside
         .iter()
         .filter(|(_, addr)| {
             let off = addr.saturating_sub(base) as usize;
@@ -525,7 +539,7 @@ fn entries_are_padded(text: &[u8], base: u64, symbols: &[(String, u64)]) -> Resu
          (first: {:?}); refusing to map PROT_BTI over an unpadded entry, which would fault \
          at its first instruction",
         missing.len(),
-        symbols.len(),
+        inside.len(),
         missing.first(),
     ))
 }

@@ -26,6 +26,12 @@ host has to make:
   and `head` — exiting `ExitSuccess` only if every byte is the wire
   `safestos/cranelift/src/ui.rs` reads.
 
+`003-push-a-tree` compiles to C, where the same module code is a byte-exact
+check against the module's own page. The *host's* end of the same frames is
+`examples/lfi-ring/run_frame_jit.sh`: the demo also pushes into the page a
+host handed it (`au_ring_page`), and that script compiles the example to CPS
+and requires `modhost` to report `ui_mount nodes=2` and `ui_patch id=1`.
+
 Each case carries a `cli.txt` because the binding is a separate module: the
 command compiles `examples/lfi-ring/Ring.aui,Ring.aum` alongside `$DIR/Test.aum`,
 and the sources must be listed in that order (the compiler resolves an import

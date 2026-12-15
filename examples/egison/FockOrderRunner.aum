@@ -20,6 +20,7 @@ import Egison.Core (
     Found,
     Done,
     Limit,
+    BreadthFirst,
     allocate,
     put,
     get,
@@ -28,8 +29,12 @@ import Egison.Core (
 import Egison.Rules.ListPairs (
     Cursor,
     start,
+    startWith,
+    rewind,
     advance,
-    finish,
+    advanceRow,
+    rowLeft,
+    rowRight,
     finishKeeping
 );
 
@@ -37,12 +42,22 @@ module body Example.EgisonFockOrderRunner is
     """
     The order-sensitive fold every event stream in this runner uses:
     `h*131 + value` modulo 1000000007.
+
+    `acc` is already reduced, so `acc * 131` fits in an `Int64` and needs the
+    one division. `value` is a code (below 64) or a coefficient (`1`) or the
+    separator (`100`), and the sum is then under the modulus plus 100, so one
+    subtraction reduces it: no second division per event.
     """
     function foldEvent(acc: Int64, value: Int64): Int64 is
+        let modulus: Int64 := 1000000007;
         var total: Int64 := acc * 131;
-        total := total - ((total / 1000000007) * 1000000007);
+        total := total - ((total / modulus) * modulus);
         total := total + value;
-        total := total - ((total / 1000000007) * 1000000007);
+        if total >= modulus then
+            total := total - modulus;
+        else
+            skip;
+        end if;
         return total;
     end;
 
@@ -71,86 +86,209 @@ module body Example.EgisonFockOrderRunner is
 
     """
     The first adjacent Annihilate-then-Create pair as `position*100 + m1*10 +
-    m2`, or -1 when the string is normal ordered. A cursor over a copy is
-    consumed by `finish`, so the caller's target stays readable.
+    m2`, or -1 when the string is normal ordered. The scan only reads, so it
+    runs over the caller's own cells: `finishKeeping` gives the target back
+    instead of releasing it, and the 48 scans a normal ordering makes no longer
+    copy the string once each.
+
+    The cursor is the caller's and is rewound in place, so the 48 scans of one
+    normal ordering allocate one cursor instead of 48.
+
+    The scan asks for `BreadthFirst` rather than the rule's default depth-first
+    order. Both find the same pair, because the predicate only accepts adjacent
+    rows and both visit the adjacent rows in position order; breadth-first
+    visits them first, so a scan that finds a violation stops before it reads a
+    non-adjacent row.
     """
-    function firstViolation(cells: Target, count: Index): Int64 is
+    generic [R: Region]
+    function firstViolation(cursor: &![Cursor, R], count: Index): Int64 is
         if count < 2 then
             return 0 - 1;
         else
             skip;
         end if;
-        let probe: Target := copyCells(cells, count);
-        var cursor: Cursor := start(probe, count);
+        rewind(&~cursor, count, BreadthFirst());
         var answer: Int64 := 0 - 1;
         var running: Bool := true;
+        --- A string of `count` cells has `count - 1` adjacent pairs. Once the
+        --- scan has read all of them and none is a violation, no later row can
+        --- be adjacent, so the answer is -1 and the rest of the traversal (the
+        --- wider pairs) is not read. If the rule ever yields the adjacent rows
+        --- in another order this count is not reached and the scan simply runs
+        --- to `Done`, as it did before: a lost speedup, not a wrong answer.
+        let lastAdjacent: Index := count - 1;
+        var seenAdjacent: Index := 0;
         while running do
-            let verdict: Verdict := advance(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let leftPos: Int64 := left / 64;
-                    let rightPos: Int64 := right / 64;
-                    if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
+            --- `advanceRow` tests the row and leaves it in the cursor; `advance`
+            --- builds a `Found` value instead, which is one allocation per row.
+            if advanceRow(&~cursor) then
+                let left: Int64 := rowLeft(&~cursor);
+                let right: Int64 := rowRight(&~cursor);
+                let leftPos: Int64 := left / 64;
+                let rightPos: Int64 := right / 64;
+                --- `and` lowers to opcode 0x16, which reads both sides, so the
+                --- code test would run on every row the cursor yields. Nested
+                --- `if`s run it only on the rows that are adjacent.
+                if rightPos = (leftPos + 1) then
+                    seenAdjacent := seenAdjacent + 1;
+                    var hit: Bool := false;
+                    if opOf(left) = 0 then
+                        if opOf(right) = 1 then
+                            hit := true;
+                        else
+                            skip;
+                        end if;
+                    else
+                        skip;
+                    end if;
+                    if hit then
                         answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
+                        running := false;
+                    else if seenAdjacent = lastAdjacent then
                         running := false;
                     else
                         skip;
                     end if;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
-            end case;
+                else
+                    skip;
+                end if;
+            else
+                running := false;
+            end if;
         end while;
-        finish(cursor);
         return answer;
     end;
 
     """
-    Drop the pair at `pos`/`pos+1` and re-encode the survivors at 0.. so the
-    next scan still sees consecutive cells as adjacent.
+    Drop the pair at `pos`/`pos+1` of the caller's cells and re-encode the
+    survivors at 0.. so the next scan still sees consecutive cells as adjacent.
+
+    A survivor keeps its code, so its new cell is its old cell with the position
+    part moved: two positions down is `2 * 64` less. Nothing has to be decoded,
+    so there is no division per cell.
+
+    Two details keep the pass short. Cells before `pos` do not move, so the head
+    is only counted, not copied. And the two dropped codes are read here, so the
+    caller reads no cell a second time: they are returned packed into one value
+    (`first * 64 + second`), because a code is below 64 by the cell encoding.
+    The child is compacted *in place*, and `restorePair` undoes it in place, so
+    `normalFold` still allocates nothing.
     """
-    function without(cells: Target, count: Index, pos: Int64): Target is
-        var out: Target := allocate(count - 2);
+    function dropPair(cells: Target, count: Index, pos: Int64): Int64 is
         var i: Index := 0;
-        var written: Index := 0;
-        var writtenValue: Int64 := 0;
         var seen: Int64 := 0;
-        while i < count do
-            if (seen = pos) or (seen = (pos + 1)) then
-                skip;
-            else
-                put(out, written, (writtenValue * 64) + codeOf(get(cells, i)));
-                written := written + 1;
-                writtenValue := writtenValue + 1;
-            end if;
+        while seen < pos do
             seen := seen + 1;
             i := i + 1;
         end while;
-        return out;
+        let first: Int64 := get(cells, i) - (pos * 64);
+        let second: Int64 := get(cells, i + 1) - ((pos + 1) * 64);
+        var written: Index := i;
+        var read: Index := i + 2;
+        while read < count do
+            put(cells, written, get(cells, read) - 128);
+            written := written + 1;
+            read := read + 1;
+        end while;
+        return (first * 64) + second;
     end;
 
     """
-    Exchange the codes at `pos` and `pos+1`, keeping every position.
+    Undo `dropPair` in one forward pass: put the two dropped codes back at
+    `pos`/`pos+1` and move the compacted tail up two positions (128 more in the
+    position part). A cell is written two places above where it is read, so the
+    two values the next steps still need are carried in `hold` and `pushed`.
     """
-    function swapped(cells: Target, count: Index, pos: Int64): Target is
-        var out: Target := allocate(count);
+    function restorePair(
+        cells: Target,
+        count: Index,
+        pos: Int64,
+        dropped: Int64
+    ): Unit is
+        let firstCode: Int64 := dropped / 64;
+        let first: Int64 := (pos * 64) + firstCode;
+        let second: Int64 := ((pos + 1) * 64) + (dropped - (firstCode * 64));
+        --- The head does not move, so it is only counted.
         var i: Index := 0;
         var seen: Int64 := 0;
-        while i < count do
-            var code: Int64 := codeOf(get(cells, i));
-            if seen = pos then
-                code := codeOf(get(cells, i + 1));
-            else if seen = (pos + 1) then
-                code := codeOf(get(cells, i - 1));
-            else
-                skip;
-            end if;
-            put(out, i, (seen * 64) + code);
+        while seen < pos do
             seen := seen + 1;
             i := i + 1;
         end while;
-        return out;
+        var hold: Int64 := get(cells, i);
+        var pushed: Int64 := get(cells, i + 1);
+        put(cells, i, first);
+        put(cells, i + 1, second);
+        var read: Index := i + 2;
+        while read < count do
+            let current: Int64 := get(cells, read);
+            put(cells, read, hold + 128);
+            hold := pushed;
+            pushed := current;
+            read := read + 1;
+        end while;
+        return nil;
+    end;
+
+    """
+    Exchange the codes at `pos` and `pos+1` in the caller's cells, one forward
+    pass: the code at `pos` moves one position up (64 more) and the code at
+    `pos+1` one position down (64 less). No cell is decoded, so no division
+    runs. The code taken from `pos` is returned so `unswapPair` can put it back.
+
+    Only the two cells of the pair change, so the pass stops once the second one
+    is written instead of walking the whole list.
+    """
+    function swapPair(cells: Target, count: Index, pos: Int64): Int64 is
+        var i: Index := 0;
+        var seen: Int64 := 0;
+        var kept: Int64 := 0;
+        var done: Bool := false;
+        while (i < count) and (not done) do
+            if seen = pos then
+                kept := get(cells, i);
+                put(cells, i, get(cells, i + 1) - 64);
+            else if seen = (pos + 1) then
+                put(cells, i, kept + 64);
+                done := true;
+            else
+                skip;
+            end if;
+            seen := seen + 1;
+            i := i + 1;
+        end while;
+        return kept;
+    end;
+
+    """
+    Undo `swapPair` from the code it took from `pos`: the cell at `pos+1` still
+    holds that code one position up, so `pos + 1` is read before either cell is
+    written. Like `swapPair`, this stops after the pair.
+    """
+    function unswapPair(
+        cells: Target,
+        count: Index,
+        pos: Int64,
+        kept: Int64
+    ): Unit is
+        var i: Index := 0;
+        var seen: Int64 := 0;
+        var moved: Int64 := 0;
+        var done: Bool := false;
+        while (i < count) and (not done) do
+            if seen = pos then
+                moved := get(cells, i) + 64;
+                put(cells, i, kept);
+            else if seen = (pos + 1) then
+                put(cells, i, moved);
+                done := true;
+            else
+                skip;
+            end if;
+            seen := seen + 1;
+            i := i + 1;
+        end while;
+        return nil;
     end;
 
     """
@@ -159,13 +297,19 @@ module body Example.EgisonFockOrderRunner is
     Each finished term appends its coefficient, its codes and a 100
     separator.
     """
-    function normalFold(cells: Target, count: Index, acc: Int64): Int64 is
-        let violation: Int64 := firstViolation(cells, count);
+    generic [R: Region]
+    function normalFold(cursor: &![Cursor, R], cells: Target, count: Index, acc: Int64): Int64 is
+        let violation: Int64 := firstViolation(&~cursor, count);
         if violation < 0 then
             var out: Int64 := foldEvent(acc, 1);
             var i: Index := 0;
+            --- A terminal term folds its codes in position order, and a cell's
+            --- position is its index, so `cell - index * 64` is the code: a
+            --- subtraction per cell instead of a division.
+            var seen: Int64 := 0;
             while i < count do
-                out := foldEvent(out, codeOf(get(cells, i)));
+                out := foldEvent(out, get(cells, i) - (seen * 64));
+                seen := seen + 1;
                 i := i + 1;
             end while;
             return foldEvent(out, 100);
@@ -176,17 +320,19 @@ module body Example.EgisonFockOrderRunner is
         let rest: Int64 := violation - (pos * 100);
         let m1: Int64 := rest / 10;
         let m2: Int64 := rest - (m1 * 10);
+        --- Both children are built inside the caller's own cells and undone
+        --- after the recursion, so no node allocates a buffer.
         var next: Int64 := acc;
         if m1 = m2 then
-            let deltaCells: Target := without(cells, count, pos);
-            next := normalFold(deltaCells, count - 2, next);
-            release(deltaCells);
+            let dropped: Int64 := dropPair(cells, count, pos);
+            next := normalFold(&~cursor, cells, count - 2, next);
+            restorePair(cells, count, pos, dropped);
         else
             skip;
         end if;
-        let mainCells: Target := swapped(cells, count, pos);
-        let answer: Int64 := normalFold(mainCells, count, next);
-        release(mainCells);
+        let kept: Int64 := swapPair(cells, count, pos);
+        let answer: Int64 := normalFold(&~cursor, cells, count, next);
+        unswapPair(cells, count, pos, kept);
         return answer;
     end;
 
@@ -200,7 +346,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 1, 67 : Int64);
         put(target, 2, 132 : Int64);
         put(target, 3, 197 : Int64);
-        return normalFold(target, 4, 0);
+        var cursor: Cursor := startWith(target, 4, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -211,7 +361,11 @@ module body Example.EgisonFockOrderRunner is
         var target: Target := allocate(2);
         put(target, 0, 2 : Int64);
         put(target, 1, 69 : Int64);
-        return normalFold(target, 2, 0);
+        var cursor: Cursor := startWith(target, 2, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 2, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -224,7 +378,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 1, 69 : Int64);
         put(target, 2, 134 : Int64);
         put(target, 3, 199 : Int64);
-        return normalFold(target, 4, 0);
+        var cursor: Cursor := startWith(target, 4, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -232,7 +390,11 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_empty(): Int64 is
         var target: Target := allocate(1);
-        return normalFold(target, 0, 0);
+        var cursor: Cursor := startWith(target, 0, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 0, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -250,7 +412,11 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
-        return normalFold(target, 8, 0);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        let answer: Int64 := normalFold(&!cursor, target, 8, 0);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return answer;
     end;
 
     """
@@ -267,8 +433,10 @@ module body Example.EgisonFockOrderRunner is
         put(target, 5, 327 : Int64);
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
-        let answer: Int64 := firstViolation(target, 8);
-        release(target);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        let answer: Int64 := firstViolation(&!cursor, 8);
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
         return answer;
     end;
 
@@ -276,10 +444,96 @@ module body Example.EgisonFockOrderRunner is
     E5: the same first-violation scan repeated over one prebuilt string, with
     the answers summed. `scripts/egison-bench` times this for
     `fock_first_violation` and divides by `repeats`, so the construction is
-    outside the timed path and each scan hands the target back instead of
-    copying it.
+    outside the timed path and each scan hands the target back, so the probe is
+    the real scan and not a copy of its body.
     """
     function fo_bench_first_batch(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            total := total + firstViolation(&!cursor, 8);
+            k := k + 1;
+        end while;
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return total;
+    end;
+
+    """
+    E5: `fo_bench_order` repeated 512 times over one prebuilt string, so the
+    JIT call round trip is not the measurement. `scripts/egison-call-split`
+    times it against the single row above to solve for the ordering's own work.
+    """
+    function fo_bench_order_batch(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        var cursor: Cursor := startWith(target, 8, BreadthFirst());
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            total := total + normalFold(&!cursor, target, 8, 0);
+            k := k + 1;
+        end while;
+        let kept: Target := finishKeeping(cursor);
+        release(kept);
+        return total;
+    end;
+
+    """
+    E5: `copyCells` alone, 512 times. `firstViolation` no longer copies (it
+    scans the caller's cells and keeps them) and a child is built inside the
+    caller's own cells, so this row records what a scan or a child would cost if
+    either had to copy first: nothing pays it now.
+    """
+    function fo_bench_copy_batch(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            let copy: Target := copyCells(target, 8);
+            total := total + get(copy, 7);
+            release(copy);
+            k := k + 1;
+        end while;
+        release(target);
+        return total;
+    end;
+
+    """
+    E5: the cursor scan alone (no copy), 512 times: `start` and `advance`
+    until `Done` over the same 8 cells. It keeps the rule's default
+    depth-first order, so it is the whole-string cost `firstViolation` used
+    to pay, not what it pays now.
+    """
+    function fo_bench_scan_batch(): Int64 is
         var target: Target := allocate(8);
         put(target, 0, 2 : Int64);
         put(target, 1, 67 : Int64);
@@ -294,20 +548,12 @@ module body Example.EgisonFockOrderRunner is
         var repeats: Int64 := 512;
         while k < repeats do
             var cursor: Cursor := start(target, 8);
-            var answer: Int64 := 0 - 1;
             var running: Bool := true;
             while running do
                 let verdict: Verdict := advance(&!cursor);
                 case verdict of
                     when Found(left: Int64, right: Int64) do
-                        let leftPos: Int64 := left / 64;
-                        let rightPos: Int64 := right / 64;
-                        if ((rightPos = (leftPos + 1)) and (opOf(left) = 0)) and (opOf(right) = 1) then
-                            answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
-                            running := false;
-                        else
-                            skip;
-                        end if;
+                        total := total + left;
                     when Done do
                         running := false;
                     when Limit(code: Int64) do
@@ -315,10 +561,58 @@ module body Example.EgisonFockOrderRunner is
                 end case;
             end while;
             target := finishKeeping(cursor);
-            total := total + answer;
             k := k + 1;
         end while;
         release(target);
+        return total;
+    end;
+
+    """
+    E5: the terminal branch's checksum fold alone (8 `foldEvent` calls plus the
+    coefficient and the separator), 512 times.
+    """
+    function fo_bench_fold_batch(): Int64 is
+        var target: Target := allocate(8);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 67 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 197 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 327 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 457 : Int64);
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            var out: Int64 := foldEvent(0, 1);
+            var i: Index := 0;
+            while i < 8 do
+                out := foldEvent(out, codeOf(get(target, i)));
+                i := i + 1;
+            end while;
+            total := total + foldEvent(out, 100);
+            k := k + 1;
+        end while;
+        release(target);
+        return total;
+    end;
+
+    """
+    E5: one `allocate(8)` and one `release`, 512 times: the per-node cost the
+    ordering used to pay for its children, which it no longer pays (a child is
+    now built inside the caller's own cells and undone after the recursion).
+    """
+    function fo_bench_allocate_batch(): Int64 is
+        var total: Int64 := 0;
+        var k: Int64 := 0;
+        var repeats: Int64 := 512;
+        while k < repeats do
+            let cells: Target := allocate(8);
+            total := total + 1;
+            release(cells);
+            k := k + 1;
+        end while;
         return total;
     end;
 end module body.

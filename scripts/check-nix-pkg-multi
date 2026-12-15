@@ -30,6 +30,12 @@ ROOT=$(cd "$HERE/.." && pwd)
 # CI leaves its store and cached builds here and this pass re-executes rather
 # than rebuilds.
 WORK=${AVM_NIXPKG_WORK:-$ROOT/target/nix-pkg}
+# The cells are built with the L4 posture on unless the caller says otherwise:
+# `scripts/lfi-object-check` reads every `.avm` in the tree and refuses an
+# AArch64 cell whose entries have no `bti c` pad, so an unpadded rebuild here
+# turns that gate red. `AVM_LFI_BTI=0` builds the unpadded cell on purpose.
+AVM_LFI_BTI=${AVM_LFI_BTI:-1}
+export AVM_LFI_BTI
 
 set +e
 out=$(AVM_NIXPKG_WORK="$WORK" bash "$ROOT/examples/nix-pkg/multi-cell.sh" 2>&1)

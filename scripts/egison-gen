@@ -131,7 +131,7 @@ module Egison.Rules.{module} is
     function advance(cursor: &![Cursor, R]): Verdict;
 
     function finish(cursor: Cursor): Unit;
-{finish_keeping_signature}
+{finish_keeping_signature}{rewind_signature}
     """
     The first row, or `None` for an empty search. Consumes the target.
     """
@@ -253,7 +253,7 @@ module body Egison.Rules.{module} is
     function rowRight(cursor: &![Cursor, R]): Int64 is
         return cursor->right;
     end;
-
+{rewind_impl}
     function finish(cursor: Cursor): Unit is
         let {{ target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy{finish_fields}, left: Int64, right: Int64 }} := cursor;
         release(target);{finish_release}
@@ -306,6 +306,33 @@ module body Egison.Rules.{module} is
 {stream_impl}
 end module body.
 """
+
+# `list_pairs` is the one rule whose cursor the runner reuses: a normal-ordering
+# scan only reads, and 48 scans of the same string allocate 48 cursors when the
+# cursor cannot be reset in place. `rewind` puts position, count, strategy and
+# the row fields back to `startWith`'s values so one cursor serves every scan.
+REWIND_SIGNATURE = '''
+    """
+    Reset the cursor in place to the start of the search over the first
+    `count` cells of its target under `strategy`, so repeated scans of the
+    same target reuse one cursor instead of allocating a new one.
+    """
+    generic [R: Region]
+    function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit;
+'''
+
+REWIND_IMPL = '''
+    generic [R: Region]
+    function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit is
+        cursor->count := count;
+        cursor->position := 0 : Index;
+        cursor->inner := 1 : Index;
+        cursor->strategy := strategy;
+        cursor->left := 0 : Int64;
+        cursor->right := 0 : Int64;
+        return nil;
+    end;
+'''
 
 # Only a rule whose cursor owns a target can hand one back; the unordered pair's
 # cursor is the (first, second) pair itself, so its interface omits this.
@@ -1445,6 +1472,7 @@ def render(rule):
             producer_fold_signature="",
             stream_signatures="",
             finish_keeping_signature="",
+            rewind_signature="",
             open_signature="function start(firstValue: Int64, secondValue: Int64, filter: FilterMode): Cursor;",
             with_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
             first_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
@@ -1508,6 +1536,7 @@ def render(rule):
             LIST_PAIRS_STREAM_SIGNATURES if template == "list_pairs" else ""
         ),
         finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
+        rewind_signature=REWIND_SIGNATURE if template == "list_pairs" else "",
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1519,6 +1548,7 @@ def render(rule):
         body=body,
         dfs_block=dfs_block,
         initial_inner="initialInner" if multiset else "1",
+        rewind_impl=REWIND_IMPL if template == "list_pairs" else "",
         bfs_branch=bfs_branch,
         fold_loop=(
             LIST_PAIRS_FOLD_LOOP if template == "list_pairs" else DEFAULT_FOLD_LOOP
@@ -1592,6 +1622,7 @@ def render_set(rule, module, header, params):
         producer_fold_signature=PRODUCER_FOLD_SIGNATURE,
         stream_signatures=SET_STREAM_SIGNATURES,
         finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
+        rewind_signature="",
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1617,6 +1648,7 @@ def render_set(rule, module, header, params):
         dfs_block=DFS_FRAMEWORK.format(
             bound="cursor->count = 0", body=set_body
         ),
+        rewind_impl="",
         bfs_branch="",
         stream_impl=SET_STREAM_IMPL.format(
             left_condition=stream_conditions["leftIndex"],

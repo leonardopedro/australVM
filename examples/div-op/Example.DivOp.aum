@@ -1,0 +1,29 @@
+-- DivOp — a small module whose body divides one `Int64` by another, so the
+-- opcode census can measure 0x0B `div` instead of listing it as declared but
+-- never exercised by any module in the corpus.
+--
+-- `/` on `Int64` is a call to `Austral.Pervasive::trappingDivide`, which
+-- `Compiler_cps.trapping_arith_op` lowers to the `Div` node. The divisor is a
+-- parameter rather than a literal so the emitter cannot fold the operation
+-- away, and `main` checks the quotient, so this is a runnable example rather
+-- than a measurement stub.
+
+module body Example.DivOp is
+    --- The quotient `1000 / 8` this module checks.
+    constant expected: Int64 := 125;
+
+    function quotient(total: Int64, divisor: Int64): Int64 is
+        return total / divisor;
+    end;
+
+    function main(): ExitCode is
+        var divisor: Int64 := 7 : Int64;
+        divisor := divisor + 1;
+        let seen: Int64 := quotient(1000 : Int64, divisor);
+        if seen = expected then
+            return ExitSuccess();
+        else
+            return ExitFailure();
+        end if;
+    end;
+end module body.

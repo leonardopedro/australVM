@@ -4983,7 +4983,53 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'fn a_ring_module_patches_a_node_it_owns_through_the_same_page' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_port_message_mounts_and_patches_the_same_tree' '$repo_root/safestos/cranelift/tests/ui.rs' \
         && grep -q 'fn a_frame_outside_the_grammar_or_the_kind_vocabulary_is_refused' '$repo_root/safestos/cranelift/tests/ui.rs' \
-        && grep -q 'fn the_host_mounts_the_tree_a_module_pushed_into_its_page' '$repo_root/safestos/cranelift/tests/ipc.rs'"
+        && grep -q 'fn the_host_mounts_the_tree_a_module_pushed_into_its_page' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'pub enum Applied' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'pub fn drain_from_ring(' '$repo_root/safestos/cranelift/src/ui.rs' \
+        && grep -q 'fn a_ring_drain_applies_every_frame_in_send_order' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_drain_refuses_a_patch_before_any_description' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn a_drain_refuses_a_tag_it_does_not_know' '$repo_root/safestos/cranelift/tests/ui.rs' \
+        && grep -q 'fn drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && test \$(grep -c 'drain_ui_frames(' '$repo_root/safestos/cranelift/src/bin/modhost.rs') -ge 2 \
+        && grep -q -- '\"--ui-style\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q -- '\"--ui-theme\"' '$repo_root/safestos/cranelift/src/bin/modhost.rs' \
+        && grep -q 'pub extern \"C\" fn au_ring_page()' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_store8(' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_ring_page\", au_ring_page as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_store8\", au_store8 as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_ring_page\", crate::au_ring_page as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_store8\", crate::au_store8 as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'pub fn set_ring_page(page: u64, span: usize)' '$repo_root/safestos/cranelift/src/cps.rs' \
+        && grep -q 'crate::cps::set_ring_page(base, span)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'fn au_ring_page_answers_the_page_recorded_for_the_active_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'fn au_store8_writes_one_byte_and_refuses_an_address_outside_the_arena' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'fn the_unsigned_division_and_remainder_symbols_handle_the_high_bit' '$repo_root/safestos/cranelift/tests/ring_page.rs' \
+        && grep -q 'hand_ring_page must record the page it hands' '$repo_root/safestos/cranelift/tests/ipc.rs' \
+        && grep -q 'remainder_call' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'And (a, IntLit 255L)' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'unsigned_mono_ty' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q '\"au_urem\" else \"au_rem\"' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q '\"au_udiv\"' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'App (\"au_ring_page\", \[\])' '$repo_root/lib/Compiler_cps.ml' \
+        && grep -q 'pub extern \"C\" fn au_rem(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_udiv(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'pub extern \"C\" fn au_urem(a: i64, b: i64)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_rem\", au_rem as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_udiv\", au_udiv as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_urem\", au_urem as \*const u8)' '$repo_root/safestos/cranelift/src/lib.rs' \
+        && grep -q 'builder.symbol(\"au_rem\", crate::au_rem as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_udiv\", crate::au_udiv as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'builder.symbol(\"au_urem\", crate::au_urem as \*const u8)' '$repo_root/safestos/cranelift/src/module.rs' \
+        && grep -q 'extern au_int64_t au_ring_page();' '$repo_root/lib/prelude.h' \
+        && grep -q 'au_int64_t au_ring_page() { return 0; }' '$repo_root/lib/prelude.c' \
+        && grep -q 'function pushIntoHostPage(host_base: Int64): Bool is' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && grep -q 'pushPatch(&!host_ring, 1, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && test -x '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && ( if [ -x '$repo_root/austral' ] && [ -x '$repo_root/safestos/cranelift/target/release/modhost' ]; then \
+               bash '$repo_root/examples/lfi-ring/run_frame_jit.sh' | grep -q 'ui_mount nodes=2, ui_patch id=1'; \
+             else \
+               echo 'lfi-ring: no austral/modhost in this tree, so the module-side push is not measured here'; \
+             fi )"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
@@ -5014,8 +5060,21 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'copied from x{origin} at offset' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn effect(word: u32) -> Option<Effect>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'type Provenance = \[Option<(usize, usize)>; 32\]' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'fn merge(a: Provenance, b: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn merge(a: State, b: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn transfer(word: u32, at: usize, mut state: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_spilled_copy_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_moved_stack_pointer_ends_the_tracked_slots' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_exclusive_load_is_not_read_as_a_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'matches!(word & 0x3FE0_7C00, 0x0800_7C00 | 0x0880_7C00)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FC0_0000 == 0x3900_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-spilled-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-spilled-other-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-narrowed-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-ordered-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-ordinary-value-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
@@ -5035,7 +5094,7 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && test -x '$repo_root/scripts/lfi-aarch64-crosscheck' \
         && test -x '$repo_root/scripts/lfi-acceptance' \
         && test -x '$repo_root/scripts/l4-copy-drift-control' \
-        && grep -qF 'state = [None; 32]; // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
+        && grep -qF 'state = State::empty(); // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
@@ -5349,6 +5408,7 @@ check "LFI: a GPU batch executes in a worker process that sees only the frame (L
         && grep -q 'check_cap(len, \"request body\")' \"\$src\" \
         && grep -q 'check_cap(len, \"response body\")' \"\$src\" \
         && grep -q 'pub const RESPONSE_HEADER_BYTES: usize = 1 + 8 + 4;' \"\$src\" \
+        && ! grep -qE 'fn rs_gpu_(query|timestamp|clock|time)' '$repo_root/safestos/gpu/src/service.rs' \
         && grep -q 'pub const REQUEST_HEADER_BYTES: usize = 1 + 4;' \"\$src\" \
         && grep -q -- '\"--bundle\"' \"\$worker\" \
         && grep -q -- '\"--wgsl\"' \"\$worker\" \

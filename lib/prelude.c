@@ -176,6 +176,25 @@ au_unit_t au_free(void* ptr) {
   return nil;
 };
 
+/* A C-built cell is the deployment's own binary: no host handed it a ring
+   page, so it answers 0 and a module that looks for one sees "none". */
+au_int64_t au_ring_page() { return 0; }
+
+au_int64_t au_rem(au_int64_t a, au_int64_t b) {
+  if (b == 0) return 0;
+  return a % b;
+}
+
+au_int64_t au_udiv(au_int64_t a, au_int64_t b) {
+  if (b == 0) return 0;
+  return (au_int64_t) ((au_nat64_t) a / (au_nat64_t) b);
+}
+
+au_int64_t au_urem(au_int64_t a, au_int64_t b) {
+  if (b == 0) return 0;
+  return (au_int64_t) ((au_nat64_t) a % (au_nat64_t) b);
+}
+
 /*
  * CLI functions
  */

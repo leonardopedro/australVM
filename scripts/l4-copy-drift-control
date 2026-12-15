@@ -38,8 +38,8 @@ source_file="$repo_root/safestos/pkg/avm-exec/src/verify.rs"
 manifest="$repo_root/safestos/pkg/Cargo.toml"
 binary="$repo_root/safestos/pkg/target/release/lfi-verify"
 
-anchor='fn transfer(word: u32, at: usize, mut state: Provenance) -> Provenance {'
-mutation='    state = [None; 32]; // l4-copy-control: the pass carries nothing'
+anchor='fn transfer(word: u32, at: usize, mut state: State) -> State {'
+mutation='    state = State::empty(); // l4-copy-control: the pass carries nothing'
 expected_fail='[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)'
 untouched_pass='[pass] LFI: the loader admits a .avm cell through lfi-verify before relocating it (L4)'
 crosscheck="$repo_root/scripts/lfi-aarch64-crosscheck"

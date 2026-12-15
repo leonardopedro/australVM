@@ -68,8 +68,13 @@ POLICY=$ROOT/safestos/pkg/policies/allow.cedar
 BASE=0x10000000
 PROVIDER_BASE=0x11000000
 # The provider's `x * 2` calls the Pervasive helper; the owner cell's import
-# of `double` is resolved by the provider, not by the runtime.
-RESOLVE_MUL='Austral.Pervasive::trappingMultiply=0x20000010'
+# of `double` is resolved by the provider, not by the runtime. The stub's
+# address is not written here: it is read from the executor's own `--stubs`
+# table after the executor is built, because the two tables lay the stubs out
+# differently (the x86_64 page puts `trappingMultiply` at 0x10, the AArch64 one
+# at 0x80) and a hard-coded address is how the AArch64 run resolved a call into
+# the middle of `trappingAdd`'s stub — a word that is not a `bti c` pad.
+RESOLVE_MUL=
 # The one word the ABI carries (`x0=` on AArch64, `rax=` on x86_64); the value
 # is the same word on both hosts, only its register name differs.
 word_of() { # the report's one-word ABI value: `x0=` on AArch64, `rax=` on x86_64
@@ -122,15 +127,20 @@ MATH_DRV=$(printf '%s' "$math_out" | sed -n 's/.*"drv_hash":"\([0-9a-f]\{64\}\)"
   -o "$WORK/app.avm" >/dev/null
 echo "  [ok] mathlib.avm (provider) and app.avm (owner)"
 
-# The executor is per-architecture: the two files map the same stub names, and
-# the offsets this script resolves (the five arithmetic helpers) are identical
-# in both tables, so one resolve list serves either host.
+# The executor is per-architecture: the two files map the same stub names at
+# different offsets, so each executor is asked for its own table below.
 case $(uname -m) in
   x86_64) EXEC_SRC=exec-image.rs ;;
   aarch64|arm64) EXEC_SRC=exec-image-aarch64.rs ;;
   *) echo "multi-cell.sh: no executor for $(uname -m)" >&2; exit 1 ;;
 esac
 rustc -O -o "$WORK/exec-image" "$DIR/$EXEC_SRC"
+# The one symbol this half resolves, at the address the executor publishes.
+RESOLVE_MUL=$("$WORK/exec-image" --stubs | sed -n 's/^\(Austral\.Pervasive::trappingMultiply=0x[0-9a-f]*\)$/\1/p')
+[ -n "$RESOLVE_MUL" ] || {
+  echo "multi-cell.sh: the executor's --stubs table has no trappingMultiply entry" >&2
+  exit 1
+}
 
 echo "== negative control (the owner alone must not link)"
 set +e
@@ -173,7 +183,7 @@ for want in \
   '"derivation":"'"$MATH_DRV"'"' \
   '"imports":["Austral.Pervasive::trappingMultiply"]' \
   '"calls":["Austral.Pervasive::trappingMultiply"]' \
-  '"resolved":[{"symbol":"Austral.Pervasive::trappingMultiply","address":"0x20000010"}]'; do
+  '"resolved":[{"symbol":"Austral.Pervasive::trappingMultiply","address":"'"${RESOLVE_MUL#*=}"'"}]'; do
   printf '%s' "$report" | grep -qF -- "$want" || {
     echo "  [fail] provider report is missing $want: $report" >&2
     exit 1
@@ -344,6 +354,13 @@ x86_half() {
       executor=$WORK/exec-x86_64.sh
       ;;
   esac
+  # The x86_64 executor's table is its own: 0x10 here, 0x80 on AArch64.
+  local x86_mul
+  x86_mul=$("$executor" --stubs | sed -n 's/^\(Austral\.Pervasive::trappingMultiply=0x[0-9a-f]*\)$/\1/p')
+  [ -n "$x86_mul" ] || {
+    echo "multi-cell.sh: the x86_64 executor's --stubs table has no trappingMultiply entry" >&2
+    exit 1
+  }
   mkdir -p "$X86"
   # `sources` are carried over unchanged: only the names differ, so the x86_64
   # derivations are separate ids over the same inputs.
@@ -365,7 +382,7 @@ x86_half() {
   report=$("$AVM_PKG" --store "$STORE" load "$X86/app.avm" \
     --policy "$POLICY" --base "$BASE" \
     --plan "$X86/plan.json" --for doubleapp-x86_64 \
-    --key "$KEY" --resolve "$RESOLVE_MUL" \
+    --key "$KEY" --resolve "$x86_mul" \
     --exec "$executor")
   got=$(word_of "$report")
   [ -n "$got" ] || { echo "multi-cell.sh: no value in: $report" >&2; exit 1; }

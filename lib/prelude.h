@@ -51,6 +51,20 @@ extern au_span_t au_make_span_from_string(const char* data, size_t size);
 
 extern void* au_array_index(au_span_t* array, size_t index, size_t elem_size);
 
+/* L9/L10: the ring control page a host records for the running module
+   (`ModuleHost::hand_ring_page`). A cell built to C is the deployment's own
+   binary and was handed no page, so it answers 0 — the same "no page" the JIT
+   symbol answers (`safestos/cranelift/src/lib.rs`). */
+extern au_int64_t au_ring_page();
+
+/* L10: `Austral.Pervasive`'s `rem` has no CPS opcode and its unsigned division
+   needs a `udiv`, so the JIT lowering calls these symbols; the C backend renders
+   `$1 / $2` and `$1 % $2` itself and never needs them, but declaring them keeps
+   the two runtimes one interface. */
+extern au_int64_t au_rem(au_int64_t a, au_int64_t b);
+extern au_int64_t au_udiv(au_int64_t a, au_int64_t b);
+extern au_int64_t au_urem(au_int64_t a, au_int64_t b);
+
 extern void* au_stdout();
 
 extern void* au_stderr();

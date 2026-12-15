@@ -205,6 +205,74 @@ fn a_ring_module_patches_a_node_it_owns_through_the_same_page() {
     assert!(unissued.starts_with(LFI_UI_NODE), "{unissued}");
 }
 
+/// Stage B: the sink has a *pump*, not only two functions. Everything a module
+/// left in the page is applied in send order, the mount survives between
+/// calls, and an empty page is no work rather than a refusal — which is what
+/// lets a host loop call this after every call.
+#[test]
+fn a_ring_drain_applies_every_frame_in_send_order() {
+    let tree = Element::new(Kind::Panel).child(Element::new(Kind::Label));
+    let (mut arena, layout, generation) = ring();
+    ipc::ring_push(&mut arena, layout, &ui::describe_message(&tree)).unwrap();
+    ipc::ring_push(
+        &mut arena,
+        layout,
+        &ui::patch_message(&Patch::new(1).set("accent", 0x31)),
+    )
+    .unwrap();
+
+    let mut mount = None;
+    let applied = ui::drain_from_ring(&mut arena, layout, generation, &mut mount, &policy())
+        .expect("the host applies both frames");
+    assert_eq!(applied.len(), 2);
+    match &applied[0] {
+        ui::Applied::Describe(mounted) => assert_eq!(mounted.nodes().len(), 2),
+        other => panic!("the first frame is a description, got {other:?}"),
+    }
+    match &applied[1] {
+        ui::Applied::Patch(node) => {
+            assert_eq!(node.id, 1);
+            assert_eq!(node.style.get("accent"), Some(&0x31));
+        }
+        other => panic!("the second frame is a patch, got {other:?}"),
+    }
+
+    let again = ui::drain_from_ring(&mut arena, layout, generation, &mut mount, &policy())
+        .expect("an empty ring is no work, not a refusal");
+    assert!(again.is_empty());
+}
+
+/// A patch the host never mounted a tree for is refused, so the drain cannot
+/// be used to address ids from an earlier run of the same module.
+#[test]
+fn a_drain_refuses_a_patch_before_any_description() {
+    let (mut arena, layout, generation) = ring();
+    ipc::ring_push(&mut arena, layout, &ui::patch_message(&Patch::new(0))).unwrap();
+    let mut mount = None;
+    let refused = ui::drain_from_ring(&mut arena, layout, generation, &mut mount, &policy())
+        .expect_err("a patch with no mount behind it is refused");
+    assert!(refused.starts_with(LFI_UI_FRAME), "{refused}");
+    assert!(refused.contains("before any description"), "{refused}");
+}
+
+/// The pump reads the tag, so a frame that is neither a description nor a patch
+/// is refused by name instead of being skipped.
+#[test]
+fn a_drain_refuses_a_tag_it_does_not_know() {
+    let (mut arena, layout, generation) = ring();
+    ipc::ring_push(
+        &mut arena,
+        layout,
+        &Message::new(vec![(0x7fff, Wire::Int(1))]),
+    )
+    .unwrap();
+    let mut mount = None;
+    let refused = ui::drain_from_ring(&mut arena, layout, generation, &mut mount, &policy())
+        .expect_err("an unknown UI tag is refused");
+    assert!(refused.starts_with(LFI_UI_FRAME), "{refused}");
+    assert!(refused.contains("0x7fff"), "{refused}");
+}
+
 /// Stage B, Mode B: the same frames as port messages land on the same host
 /// functions, so a module's transport choice does not change what the boundary
 /// accepts.

@@ -642,6 +642,65 @@ pub fn arena_owns(addr: u64) -> bool {
         .any(|arena| addr >= arena.base && addr < arena.base + arena.len as u64)
 }
 
+// L10: the ring page the host handed a module, keyed by the arena it lives in.
+//
+// The page is inside the module's own arena (`ModuleHost::hand_ring_page`
+// allocates it there), so the entry that runs against that arena is the one
+// that can see it: `au_ring_page` answers from the *active* arena's entry.
+// Keying by the arena base is what keeps two hosted modules' pages apart — a
+// process-wide "last page handed" would let the second module's page answer
+// the first module's `au_ring_page`.
+//
+// Value: `(arena base, page base, span in bytes)`.
+static RING_PAGES: std::sync::Mutex<Vec<(u64, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn ring_pages() -> std::sync::MutexGuard<'static, Vec<(u64, u64, u64)>> {
+    RING_PAGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Record the `span`-byte ring control page at `page` as the page belonging to
+/// the arena that contains it.
+///
+/// The arena is looked up rather than passed, because the page was allocated
+/// from it: a page outside every installed arena is a bug in the caller, and is
+/// refused instead of recorded against a region it is not in.
+pub fn set_ring_page(page: u64, span: usize) -> Result<(), String> {
+    let arena_base = arena_base_containing(page)
+        .ok_or_else(|| format!("LFI-7102: the page at {page:#x} is inside no installed arena"))?;
+    let mut pages = ring_pages();
+    pages.retain(|(base, _, _)| *base != arena_base);
+    pages.push((arena_base, page, span as u64));
+    Ok(())
+}
+
+/// The ring page the arena at `arena_base` was handed, if any.
+pub fn ring_page_for(arena_base: u64) -> Option<(u64, usize)> {
+    let pages = ring_pages();
+    pages
+        .iter()
+        .find(|(base, _, _)| *base == arena_base)
+        .map(|(_, page, span)| (*page, *span as usize))
+}
+
+/// The ring page the active arena's module was handed, if any. `None` before a
+/// page is handed, and for a module whose arena has none: `au_ring_page` answers
+/// `0` in both cases, so a module cannot mistake a stale page for its own.
+pub fn ring_page() -> Option<(u64, usize)> {
+    ring_page_for(active_arena()?.base)
+}
+
+/// The base of the installed arena that contains `addr`, if any. `arena_owns`
+/// answers the same question as a yes/no; this names the region, which is how a
+/// caller looks up what belongs to it (the L10 ring page).
+pub fn arena_base_containing(addr: u64) -> Option<u64> {
+    arenas()
+        .iter()
+        .find(|arena| addr >= arena.base && addr < arena.base + arena.len as u64)
+        .map(|arena| arena.base)
+}
+
 /// Is `addr` inside the arena at `base`? Tests use this to prove a module's
 /// allocation lands in its own region and not in a neighbour's.
 pub fn arena_contains(base: u64, addr: u64) -> bool {
