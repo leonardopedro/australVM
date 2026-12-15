@@ -275,6 +275,20 @@ expect_absent() {  # log, text the drift must keep out of the log
     fi
     say "  absent: $1"
 }
+# Same, for a verdict tag: matched only at the start of a line, because an
+# explained `[gap]` may quote a tool's failure text (`[FAIL] pinned model source
+# not available`) inside its own reason, which is a gap and not a red check.
+# Matched literally (no regex), so the tag needs no escaping.
+expect_absent_line() {  # log, literal line prefix the drift must prevent
+    local hits
+    hits="$(awk -v p="$1" 'index($0, p) == 1' "$2")"
+    if [ -n "$hits" ]; then
+        printf '%s\n' "$hits" | sed 's/^/    /' >&2
+        fail "$CASE: a line starts with '$1', but this drift must prevent it"
+        return 1
+    fi
+    say "  absent line: $1"
+}
 expect_detail() {  # log, anchor, substring
     grep -F "$1" "$2" | grep -qF "$3" || {
         grep -F "$1" "$2" | sed 's/^/    /' >&2
@@ -729,7 +743,7 @@ PY
     expect_gap "Phase D: mm0-rs elaborates and mm0-c re-verifies the certificate" "$cw/g" &&
     expect_gap "W3: comparator self-test (all three negative controls refuse)" "$cw/g" &&
     expect_line "pinned export is not the one gap_certificate.mm0 records" "$cw/g" &&
-    expect_absent "[FAIL]" "$cw/g" &&
+    expect_absent_line "[FAIL]" "$cw/g" &&
     expect_pass "Phase D: layout_certificate pins its trust split (5 structural / 5 grounded)" "$cw/g"
 }
 
@@ -832,12 +846,76 @@ case_mm0-toolchain-gap() {
     expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
 }
 
+# The same "absent tool is a gap" branch for Why3's prover. Four checks need
+# `alt-ergo` (`check-why3-extraction-pins`, `check-why3-a1-range`, the LFI
+# CPS gate proof, and the Liquid golden parse check), and a host carrying Why3,
+# z3 and the pinned goldens but not that prover must report them as explained
+# gaps instead of failures — otherwise a green baseline is impossible there and
+# every case that needs one stops being exercisable. The gate runs *unmodified*:
+# `alt-ergo` is taken out of PATH and the `[gap]` lines must appear with the run
+# still exiting 0. Where a
+# directory provides the prover its other entries (why3, z3, python3, …) are
+# re-exposed through a shim; where it is already absent nothing is removed and
+# the same lines are asserted. The A1 band's own selftest and the Phase D trust
+# split are the passes the drift does not touch.
+case_why3-prover-gap() {
+    local d f b shim="$cw/bin" stripped
+    local -a keep=()
+    mkdir -p "$shim"
+    local IFS=:
+    for d in $PATH; do
+        [ -n "$d" ] || continue
+        if [ -x "$d/alt-ergo" ]; then
+            for f in "$d"/*; do
+                b="${f##*/}"
+                [ "$b" = alt-ergo ] && continue
+                [ -e "$shim/$b" ] || ln -s "$f" "$shim/$b" 2>/dev/null
+            done
+        else
+            keep+=("$d")
+        fi
+    done
+    unset IFS
+    if [ "${#keep[@]}" -gt 0 ]; then
+        stripped="$shim:$(IFS=:; printf '%s' "${keep[*]}")"
+    else
+        stripped="$shim"
+    fi
+    # The strip is a claim about PATH, so measure it: the prover has to be gone,
+    # and every tool the gate needs that was reachable before has to still be
+    # reachable through the shim.
+    local tool
+    if PATH="$stripped" command -v alt-ergo >/dev/null 2>&1; then
+        fail "$CASE: the strip still finds alt-ergo"
+        return 1
+    fi
+    for tool in why3 z3 python3 rustc; do
+        command -v "$tool" >/dev/null 2>&1 || continue
+        if ! PATH="$stripped" command -v "$tool" >/dev/null 2>&1; then
+            fail "$CASE: stripping alt-ergo also lost $tool (the shim must keep every sibling entry)"
+            return 1
+        fi
+    done
+    local rc=0
+    gate_run "$cw/g" PATH="$stripped" || rc=$?
+    [ "$rc" -eq 0 ] || { fail "$CASE: the gate exits $rc where a missing prover is a gap"; return 1; }
+    expect_gap "UL7b: the three extracted .ml modules are byte-identical to why3 extract of their .mlw (toolchain absent: [gap] alt-ergo is not on PATH: the pins were re-derived byte-identically, but each spec's proof was not re-run)" "$cw/g" &&
+    expect_gap "UL7b: every spec with integer arithmetic declares the A1 no-wrap bound (toolchain absent: [note] alt-ergo is not on PATH: why3 prove -P alt-ergo cannot run here, so the band was checked textually only and the specs were not re-proved)" "$cw/g" &&
+    expect_gap "LFI: the CPS gate's proof goals not checked (tooling absent: alt-ergo not on PATH; the extraction above was still compared)" "$cw/g" &&
+    for f in "$ROOT"/lib/liquid/golden/*.mlw; do
+        b="${f##*/}"
+        expect_gap "Liquid golden $b parses under Why3 (alt-ergo not on PATH)" "$cw/g" || return 1
+    done &&
+    expect_pass "UL7b: the A1 no-wrap band refuses each way a spec can leave it" "$cw/g" &&
+    expect_pass "Phase D: gap_certificate pins its trust split (9 structural / 0 grounded)" "$cw/g"
+}
+
 CASES="phase-d-trust-split-gap phase-d-trust-split-layout phase-d-theory-coverage
 phase-d-imported-theory phase-d-self-vocabulary phase-d-measured-coverage
 isa-hypothesis-pin clif-vocabulary clif-citations witness-axiom memsafe-edge
 lfi-tier-refusal l10-mount-order l12-admission-order liquid-golden cert-approved
 w3-approved-row bridge-stage-truncation comparator-gap pinned-export-gap
-mm0-toolchain-gap"
+mm0-toolchain-gap why3-prover-gap"
 
 # One case, in its own scratch dir and temporary root. Runs in a subshell: the
 # report lands in `$work/<case>/report` and the status in `$work/<case>/status`,

@@ -8,9 +8,11 @@
 #
 # The model is an untrusted generator. Nothing it writes is trusted: a
 # candidate must pass the compiler's static gate, the net layer's closed-value
-# gate and the net layer's open-body gate, in that order. Every stage writes
-# what it decided, and a stage that cannot run is reported as a gap (exit 2),
-# never as a pass.
+# gate and a body gate, in that order. The body gate is the net layer's
+# open-body comparison for a straight-line body, and the CPS lowering
+# comparison (G12.9) for an `if` body, which that layer refuses. Every stage
+# writes what it decided, and a stage that cannot run is reported as a gap
+# (exit 2), never as a pass.
 #
 #   scripts/llm-translate run --rust FILE --reference FILE --candidate FILE \
 #                            --generator CMD [--function NAME] \
@@ -138,6 +140,22 @@ body_of() { # file function
     printf '%s\n' "$out"
 }
 
+# Does the named function's body carry an `if`? The net layer's body gate
+# compares `let`/`return`/`clone`/`destroy` only, so `run` compares such a body
+# at the CPS lowering (G12.9) instead of stopping as a gap. Only the function's
+# own body counts: an `if` in another function is that function's business.
+uses_if() { # file function
+    awk -v fn="$2" '
+        !inside {
+            if ($0 ~ ("^[ \\t]*function[ \\t]+" fn "\\(")) inside = 1
+            next
+        }
+        /^[ \t]*end;[ \t]*$/ { exit }
+        /(^|[ \t])if[ \t]/ { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
+}
+
 # ── run ─────────────────────────────────────────────────────────────────────
 
 RUST=
@@ -146,6 +164,7 @@ CANDIDATE=
 GENERATOR=
 FUNCTION=add_pair
 MIR_GATE=unknown
+BODY_GATE=net
 MAX_RETRIES=3
 RECORD=
 ORACLE=${DNX_VERIFY:-}
@@ -178,25 +197,42 @@ parse_run() {
 }
 
 prompt_text() { # feedback
-    local feedback=${1:-}
+    local feedback=${1:-} rule shape call
+    if [ "$BODY_GATE" = cps ]; then
+        call="$FUNCTION(<literal>)"
+        rule="- the body is exactly one \`if\`: a comparison of \`n\` with a literal,
+  and \`return <literal>;\` in each arm — no loop, no second \`if\`, no call other
+  than the one below;"
+        shape="    function $FUNCTION(n: Int64): Int64 is
+        if <a comparison of n with a literal> then
+            return <literal>;
+        else
+            return <literal>;
+        end if;
+    end;"
+    else
+        call="$FUNCTION(<literal>, <literal>)"
+        rule="- the whole body is straight-line Int64 arithmetic in a single
+  \`return <expr>;\` — no \`if\`, no loop, no call other than the one below;"
+        shape="    function $FUNCTION(x: Int64, y: Int64): Int64 is
+        return <expr>;
+    end;"
+    fi
     cat <<EOF
 Translate this Rust function into Austral, as one module.
 
 Rules, all enforced by the gates that follow:
-- the whole body is straight-line Int64 arithmetic in a single
-  \`return <expr>;\` — no \`if\`, no loop, no call other than the one below;
+$rule
 - every parameter is consumed exactly once (Austral is linear; an unused
   parameter is a compile error);
 - the module is exactly this shape, with the function named \`$FUNCTION\` and a
   \`main\` that calls it once with fixed literals:
 
 module body <Name> is
-    function $FUNCTION(x: Int64, y: Int64): Int64 is
-        return <expr>;
-    end;
+$shape
 
     function main(): Int64 is
-        return $FUNCTION(<literal>, <literal>);
+        return $call;
     end;
 end module body.
 
@@ -220,12 +256,14 @@ run_loop() {
     [ -n "$PROMPT_OUT" ] && printf '%s\n' "$prompt" > "$PROMPT_OUT"
 
     local static=no gate_a=no gate_b=no digest_ref digest_cand
-    digest_ref=$(digest_of_body "$REF_BODY")
-    case $digest_ref in
-        austral*) ;;
-        *) gap "the oracle could not hash the reference body: $digest_ref" ;;
-    esac
-    digest_ref=$(printf '%s\n' "$digest_ref" | awk '{print $2}')
+    if [ "$BODY_GATE" = net ]; then
+        digest_ref=$(digest_of_body "$REF_BODY")
+        case $digest_ref in
+            austral*) ;;
+            *) gap "the oracle could not hash the reference body: $digest_ref" ;;
+        esac
+        digest_ref=$(printf '%s\n' "$digest_ref" | awk '{print $2}')
+    fi
 
     while [ "$attempt" -le "$MAX_RETRIES" ]; do
         attempt=$((attempt + 1))
@@ -261,52 +299,85 @@ $compile_log"
         static=accepted
 
         # Stage 2: the closed-value gate — both modules' `main` must reduce to
-        # the same canonical net.
-        local value_log
-        value_log=$("$ORACLE" austral-check --reference-file "$REFERENCE" --austral-file "$CANDIDATE" 2>&1)
-        local value_rc=$?
-        if [ "$value_rc" -eq 2 ]; then
-            gap "the oracle could not compare the modules: $value_log"
-        fi
-        if [ "$value_rc" -ne 0 ]; then
-            gate_a=different
-            feedback="closed-value gate (dnx-verify austral-check):
+        # the same canonical net. An `if` reference has no such gate to run: the
+        # net layer refuses that module (G12.2), so the record says not covered
+        # rather than reading a refusal as a difference.
+        local value_log value_rc
+        if [ "$BODY_GATE" = cps ]; then
+            gate_a=not-covered
+        else
+            value_log=$("$ORACLE" austral-check --reference-file "$REFERENCE" --austral-file "$CANDIDATE" 2>&1)
+            value_rc=$?
+            if [ "$value_rc" -eq 2 ]; then
+                gap "the oracle could not compare the modules: $value_log"
+            fi
+            if [ "$value_rc" -ne 0 ]; then
+                gate_a=different
+                feedback="closed-value gate (dnx-verify austral-check):
 $value_log"
-            printf 'llm-translate: attempt %s: closed-value gate: different\n' "$attempt" >&2
-            prompt=$(prompt_text "$feedback")
-            continue
+                printf 'llm-translate: attempt %s: closed-value gate: different\n' "$attempt" >&2
+                prompt=$(prompt_text "$feedback")
+                continue
+            fi
+            gate_a=identical
         fi
-        gate_a=identical
 
-        # Stage 3: the open-body gate — the function itself, with its
-        # parameters unknown. This is the gate that a value-only comparison
-        # cannot replace: a body that happens to produce the reference's value
-        # passes stage 2 and fails here (selftest row 4).
+        # Stage 3: the body gate. Over a straight-line body this is the net
+        # layer's open-body comparison — the function itself, with its
+        # parameters unknown (a value-only comparison cannot replace it:
+        # selftest row 4). Over an `if` body the net layer has no comparison to
+        # offer, so the CPS lowering is compared instead (G12.9), whole module
+        # included: a candidate whose `choose` matches while its `main` differs
+        # is a different program (rows 22 and 24).
         local ref_body cand_body cand_line
-        ref_body=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
-        cand_body=$(body_of "$CANDIDATE" "$FUNCTION") || exit 2
-        cand_line=$(digest_of_body "$cand_body")
-        case $cand_line in
-            austral*) ;;
-            *) gap "the oracle could not hash the candidate body: $cand_line" ;;
-        esac
-        digest_cand=$(printf '%s\n' "$cand_line" | awk '{print $2}')
-        if [ "$digest_cand" != "$digest_ref" ]; then
-            gate_b=different
-            feedback="open-body gate: the bodies' canonical nets differ.
+        if [ "$BODY_GATE" = cps ]; then
+            local cps_out cps_rc
+            cps_out=$(compare_cps "$REFERENCE" "$CANDIDATE" "$FUNCTION" 2>&1)
+            cps_rc=$?
+            if [ "$cps_rc" -eq 2 ]; then
+                gap "the CPS lowering gate could not compare the candidate: $cps_out"
+            fi
+            if [ "$cps_rc" -ne 0 ]; then
+                gate_b=different
+                printf '%s\n' "$cps_out" >&2
+                feedback="body gate (the net layer refuses an \`if\` body, so the CPS
+lowering is compared instead):
+$cps_out"
+                printf 'llm-translate: attempt %s: CPS lowering gate: different\n' "$attempt" >&2
+                prompt=$(prompt_text "$feedback")
+                continue
+            fi
+            gate_b=identical
+        else
+            ref_body=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
+            cand_body=$(body_of "$CANDIDATE" "$FUNCTION") || exit 2
+            cand_line=$(digest_of_body "$cand_body")
+            case $cand_line in
+                austral*) ;;
+                *) gap "the oracle could not hash the candidate body: $cand_line" ;;
+            esac
+            digest_cand=$(printf '%s\n' "$cand_line" | awk '{print $2}')
+            if [ "$digest_cand" != "$digest_ref" ]; then
+                gate_b=different
+                feedback="open-body gate: the bodies' canonical nets differ.
   reference: $(printf '%s' "$digest_ref")
   candidate: $(printf '%s' "$digest_cand")
   reference body: $ref_body
   candidate body: $cand_body
 A different net is a different program: match the reference body's normal
 form, not only its value."
-            printf 'llm-translate: attempt %s: open-body gate: different\n' "$attempt" >&2
-            prompt=$(prompt_text "$feedback")
-            continue
+                printf 'llm-translate: attempt %s: open-body gate: different\n' "$attempt" >&2
+                prompt=$(prompt_text "$feedback")
+                continue
+            fi
+            gate_b=identical
         fi
-        gate_b=identical
 
         record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
+        if [ "$BODY_GATE" = cps ]; then
+            printf "llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses an \`if\` body, so the closed-value gate is not covered)\n"
+            return 0
+        fi
         printf 'llm-translate: verified — static gate accepted, closed value identical, body net identical (attempt %s)\n' "$attempt"
         printf 'llm-translate: reference body %s\nllm-translate: candidate body %s\n' "$ref_body" "$cand_body"
         return 0
@@ -329,6 +400,7 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "attempts": %s,\n' "$2"
         printf '  "max_retries": %s,\n' "$MAX_RETRIES"
         printf '  "mir_gate": "%s",\n' "$6"
+        printf '  "body_gate": "%s",\n' "$([ "$BODY_GATE" = cps ] && printf 'cps lowering (G12.9)' || printf 'net-layer open body')"
         printf '  "static_gate": "%s",\n' "$3"
         printf '  "closed_value_gate": "%s",\n' "$4"
         printf '  "open_body_gate": "%s",\n' "$5"
@@ -343,13 +415,6 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
 cmd_run() {
     parse_run "$@"
     [ -n "$GENERATOR" ] || gap "no --generator: a model that is absent is not a model that agreed"
-    if [ -z "$ORACLE" ]; then
-        ORACLE=$(pick "dnx-verify" \
-            "$ROOT/../dnx/target/release/dnx-verify" \
-            "$ROOT/../dnx/target/debug/dnx-verify") \
-            || gap "no dnx-verify: the net gates cannot run (see examples/nix-pkg/run.sh for the sibling checkout)"
-    fi
-    [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
     if [ -z "$AUSTRAL" ]; then
         AUSTRAL=$(pick "austral" "$ROOT/austral") \
             || gap "no austral binary and no --austral: the static gate cannot run"
@@ -370,7 +435,32 @@ cmd_run() {
     MIR_GATE="in_fragment ($mir_ops)"
     printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
 
-    REF_BODY=$(body_of "$REFERENCE" "$FUNCTION") || exit 2
+    # Stage 0b: which body gate can compare this reference? A `let`/`return`
+    # body goes to the net layer. An `if` body is refused there (its statement
+    # bodies are let/return/clone/destroy, G12.2), so G12.9's CPS lowering gate
+    # compares it and the net oracle is not needed at all. A body that is
+    # neither stops the run as a gap: nothing compared it.
+    local body_err
+    body_err=$(mktemp)
+    if REF_BODY=$(body_of "$REFERENCE" "$FUNCTION" 2> "$body_err"); then
+        BODY_GATE=net
+        if [ -z "$ORACLE" ]; then
+            ORACLE=$(pick "dnx-verify" \
+                "$ROOT/../dnx/target/release/dnx-verify" \
+                "$ROOT/../dnx/target/debug/dnx-verify") \
+                || gap "no dnx-verify: the net gates cannot run (see examples/nix-pkg/run.sh for the sibling checkout)"
+        fi
+        [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
+    elif uses_if "$REFERENCE" "$FUNCTION"; then
+        BODY_GATE=cps
+        REF_BODY=
+        printf "llm-translate: the reference body is an \`if\`, which the net layer refuses; the CPS lowering gate compares it (G12.9)\n"
+    else
+        cat "$body_err" >&2
+        rm -f "$body_err"
+        gap "the reference body is outside every compared fragment (above)"
+    fi
+    rm -f "$body_err"
     run_loop
 }
 
@@ -480,32 +570,50 @@ cmd_cps() {
     [ -r "$reference" ] || die 2 "cannot read the reference module: $reference"
     [ -r "$candidate" ] || die 2 "cannot read the candidate module: $candidate"
     valid_name "$function" || die 2 "not a function name: $function"
+    compare_cps "$reference" "$candidate" "$function"
+}
+
+# The comparison `cps` and `run` share (G12.9). Prints the verdict and returns 0
+# (same body, same whole lowering), 1 (different) or 2 (a module did not lower,
+# so nothing was compared).
+compare_cps() { # reference candidate function
+    local reference=$1 candidate=$2 function=$3
     if [ -z "$AUSTRAL" ]; then
         AUSTRAL=$(pick "austral" "$ROOT/austral") \
             || gap "no austral binary and no --austral: the CPS lowering cannot run"
     fi
     [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
 
-    local work body_ref body_cand
+    local work body_ref body_cand rc
     work=$(mktemp -d)
-    # shellcheck disable=SC2064
-    trap "rm -rf '$work'" EXIT
-    body_ref=$(cps_body "$reference" "$function" "$work/ref") \
-        || gap "the reference has no CPS body for $function (above)"
-    body_cand=$(cps_body "$candidate" "$function" "$work/cand") \
-        || gap "the candidate has no CPS body for $function (above)"
+    body_ref=$(cps_body "$reference" "$function" "$work/ref")
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$work"
+        printf 'llm-translate: [gap] the reference has no CPS body for %s (above)\n' "$function" >&2
+        return 2
+    fi
+    body_cand=$(cps_body "$candidate" "$function" "$work/cand")
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        rm -rf "$work"
+        printf 'llm-translate: [gap] the candidate has no CPS body for %s (above)\n' "$function" >&2
+        return 2
+    fi
 
     if [ "$body_ref" != "$body_cand" ]; then
         printf '[FAIL] %s: %s lowers to a different CPS body than in %s\n' \
             "$candidate" "$function" "$reference"
         printf '       reference: %s\n' "$body_ref"
         printf '       candidate: %s\n' "$body_cand"
+        rm -rf "$work"
         return 1
     fi
     if cmp -s "$work/ref.lower" "$work/cand.lower"; then
         printf '[pass] %s: %s lowers to the same CPS body as in %s, and both modules lower identically\n' \
             "$candidate" "$function" "$reference"
         printf '       %s\n' "$body_cand"
+        rm -rf "$work"
         return 0
     fi
     # The compared function agrees, the module does not: the candidate is a
@@ -514,6 +622,7 @@ cmd_cps() {
         "$candidate" "$function" "$reference"
     diff -u "$work/ref.lower" "$work/cand.lower" | tail -n +3 | head -n 8 \
         | sed 's/^/       /'
+    rm -rf "$work"
     return 1
 }
 
@@ -665,15 +774,19 @@ cmd_trap() {
 #
 # The Rust side read, not quoted. `rustc -Zunpretty=mir` prints the MIR of the
 # reference function, and this gate decides whether that body is inside the
-# compared fragment: `i64` arithmetic under the overflow check, plus M2's `if`
-# shape (one comparison and a bool `switchInt` whose jumps all go forward).
-# Nothing here is a lowering yet: the MIR ops are *named* (`add`, `sub`, `mul`,
-# `cmp_lt`…, `if`) in the CPS vocabulary, and every other construct is refused
+# compared fragment: `i64` arithmetic under the overflow check, M2's `if`
+# shape (one comparison and a bool `switchInt` whose jumps all go forward), and
+# M2's tuple return (`(T, R)` as the return type, `_0 = (copy _N, copy _M)` as
+# its construction). Nothing here is a lowering yet: the MIR ops are *named*
+# (`add`, `sub`, `mul`, `cmp_lt`…, `if`, `tuple`) in the CPS vocabulary, and
+# every other construct is refused
 # with its own line, so "the Rust file is prompt text" becomes a measured
 # statement about what the file does. A back edge is refused as `loop`, and a
 # `switchInt` on a non-bool value as `match`, because both look like an `if` on
 # shape alone; a parameter that is not `i64` is refused as `parameter`, because
-# counting `: i64` in the header used to drop every other parameter. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# counting `: i64` in the header used to drop every other parameter. The
+# return type must be `i64` or M2's returned pair `(i64, i64)`; any other type
+# — `(i64, bool)` included — is refused with the type shown. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
 # outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
 # compile, or the function is not in it).
@@ -761,6 +874,14 @@ cmd_mir() {
             if (s == "return;") return 1
             if (s ~ /^_[0-9]+ = (move|copy) /) return 1
             if (s ~ /^_[0-9]+ = const [-]?[0-9]/) return 1
+            # A returned pair — `&mut T` as a returned `(T, R)` pair in the M2
+            # subset — is the tuple construction into the return place. Only
+            # that destination and two `i64` reads/moves are named; any other
+            # aggregate assignment stays an `operation`.
+            if (s ~ /^_0 = \((move|copy) _[0-9]+, (move|copy) _[0-9]+\);$/) {
+                op["tuple"] = 1
+                return 1
+            }
             if (s ~ /^_[0-9]+ = (Add|Sub|Mul)WithOverflow\(/) {
                 if (s ~ /^_[0-9]+ = AddWithOverflow\(/) op["add"] = 1
                 else if (s ~ /^_[0-9]+ = SubWithOverflow\(/) op["sub"] = 1
@@ -803,7 +924,7 @@ cmd_mir() {
                 if (line ~ ("^fn " fn "\\(")) {
                     inside = 1
                     header = line
-                    if (match(header, /-> [A-Za-z0-9_()]+ \{$/)) {
+                    if (match(header, /-> [A-Za-z0-9_(), ]+ \{$/)) {
                         ret = substr(header, RSTART + 3, RLENGTH - 5)
                     }
                     # Every parameter must be an `i64`. Counting `: i64` was
@@ -840,8 +961,8 @@ cmd_mir() {
             n = 0
             # Fixed order, not `asort`: mawk has no gawk extensions, and the
             # same body must print the same line under either awk.
-            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if", ops)
-            for (i = 1; i <= 11; i++) if (ops[i] in op) names[++n] = ops[i]
+            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if tuple", ops)
+            for (i = 1; i <= 12; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
             printf "\t%s\t%s\n", nparams, (ret == "" ? "?" : ret)
@@ -865,19 +986,24 @@ cmd_mir() {
     ops=$(printf '%s\n' "$report" | head -n 1 | cut -f2)
     nparams=$(printf '%s\n' "$report" | head -n 1 | cut -f3)
     ret=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
-    if [ "$ret" != i64 ]; then
-        printf '[FAIL] %s: %s returns %s; the compared fragment is i64\n' \
-            "$rust" "$function" "$ret"
-        return 1
-    fi
-    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s), i64 return)\n' \
-        "$rust" "$function" "$ops" "$nparams"
+    local retkind
+    case $ret in
+        i64) retkind="i64 return" ;;
+        "(i64, i64)") retkind="(i64, i64) return" ;;
+        *)
+            printf '[FAIL] %s: %s returns %s; the compared fragment is i64 or the returned pair (i64, i64)\n' \
+                "$rust" "$function" "$ret"
+            return 1
+            ;;
+    esac
+    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s), %s)\n' \
+        "$rust" "$function" "$ops" "$nparams" "$retkind"
     return 0
 }
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Twenty-two rows, each a property of the loop rather than of a model: a missing
+# Twenty-six rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -888,8 +1014,13 @@ cmd_mir() {
 # `bool` parameter it refuses as `parameter`), a `let` body the body gate
 # compares rather than refuses, a run that stops when the Rust reference is
 # outside the fragment, the measured reason a sampled-input gate has no output
-# to read, and the CPS pair (two modules that lower identically, swapped arms,
-# and a candidate whose compared body matches while its `main` does not).
+# to read, the CPS pair (two modules that lower identically, swapped arms,
+# and a candidate whose compared body matches while its `main` does not), and
+# that same comparison wired into `run`: an `if` reference is compared there
+# rather than refused by the net layer, with a candidate whose `main` differs
+# refused through `run` and not only through the `cps` subcommand, and the
+# tuple return M2's subset lists (an `(i64, i64)` read as `tuple`, and an
+# `(i64, bool)` return refused with its type shown).
 
 SELFTEST_FAIL=0
 
@@ -912,6 +1043,9 @@ cmd_selftest() {
     local if_renamed="$fixtures/IfRenamed.aum"
     local if_swapped="$fixtures/IfSwapped.aum"
     local if_other="$fixtures/IfOther.aum"
+    local if_rust="$fixtures/IfChoose.rs"
+    local tuple_rust="$fixtures/TuplePair.rs"
+    local tuple_wrong="$fixtures/TupleWrong.rs"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -929,6 +1063,9 @@ cmd_selftest() {
     [ -r "$if_renamed" ] || die 2 "missing fixture: $if_renamed"
     [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
     [ -r "$if_other" ] || die 2 "missing fixture: $if_other"
+    [ -r "$if_rust" ] || die 2 "missing fixture: $if_rust"
+    [ -r "$tuple_rust" ] || die 2 "missing fixture: $tuple_rust"
+    [ -r "$tuple_wrong" ] || die 2 "missing fixture: $tuple_wrong"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1287,6 +1424,72 @@ cmd_selftest() {
             st_ok "cps gate control: a matching body with a different main is refused"
         else
             st_no "cps gate control: expected exit 1 naming the difference outside choose (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 23. G12.9 wired into `run`: an `if` reference used to stop the run as a
+        #     gap at the body extraction, because the net layer refuses that
+        #     shape (row 10). It is compared at the CPS lowering instead, and the
+        #     record names which body gate decided and which gate is not covered.
+        #     The oracle is named as absent on purpose: this fragment needs no net
+        #     comparison, so a wiring that still asked the net layer would come
+        #     back a gap here instead of a verdict.
+        out=$("$SELF" run --rust "$if_rust" --function choose \
+            --reference "$if_same" --candidate "$tmp/if.aum" \
+            --generator "$stub ifbody" --oracle "$tmp/absent-oracle" \
+            --record "$tmp/if.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/if.json" \
+            && grep -q '"body_gate": "cps lowering' "$tmp/if.json" \
+            && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json"; then
+            st_ok "run: an if body is verified at the CPS lowering with no net oracle, and the record says what was not covered"
+        else
+            st_no "run: expected an if body to be compared, not refused (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 24. The same wiring's control, through `run` rather than the `cps`
+        #     subcommand: the candidate's `choose` matches and its `main` does
+        #     not, so the run must end refused — a wiring that only compared the
+        #     body it was asked for would report this verified.
+        out=$("$SELF" run --rust "$if_rust" --function choose \
+            --reference "$if_same" --candidate "$tmp/if-other.aum" \
+            --generator "$stub ifother" --max-retries 0 \
+            --record "$tmp/if-other.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && grep -q '"body_gate": "cps lowering' "$tmp/if-other.json" \
+            && grep -q '"open_body_gate": "different"' "$tmp/if-other.json" \
+            && printf '%s' "$out" | grep -q 'modules differ outside it'; then
+            st_ok "run control: an if candidate whose main differs is refused, naming the difference"
+        else
+            st_no "run control: expected exit 1 + a CPS difference through run (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 25. M2's subset lists a tuple return: `&mut T` becomes a returned
+        #     `(T, R)` pair. The reader names the tuple and accepts `(i64, i64)`.
+        #     It names it only: nothing here lowers it.
+        out=$("$SELF" mir --rust "$tuple_rust" --function swap_pair 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair is in the fragment: tuple (2 i64 parameter(s), (i64, i64) return)'; then
+            st_ok "mir: a tuple return reads as one tuple with the (i64, i64) return named"
+        else
+            st_no "mir: expected exit 0 naming tuple and the (i64, i64) return (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 26. The control: a tuple of any types is not that pair. The body is
+        #     inside the fragment, so a reader that admitted any tuple return
+        #     would read this function as covered.
+        out=$("$SELF" mir --rust "$tuple_wrong" --function pair_bad 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*TupleWrong.rs: pair_bad returns (i64, bool); the compared fragment is i64 or the returned pair'; then
+            st_ok "mir control: a tuple return with a wrong element type is refused, with the type shown"
+        else
+            st_no "mir control: expected exit 1 naming the (i64, bool) return (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi

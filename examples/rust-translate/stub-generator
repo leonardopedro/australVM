@@ -5,8 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 #
 # A stand-in for a model in `scripts/llm-translate`: it reads and discards the
-# prompt and prints one fixture candidate. Four modes, each one row of the
-# selftest:
+# prompt and prints one fixture candidate. Each mode is one row of the selftest:
 #
 #   clean   the reference translation, verified by all three gates
 #   twostmt the same program as `let` plus `return`; verified by all three
@@ -15,6 +14,11 @@
 #   cheat   the same value on main's fixed call and a different program,
 #           accepted by the closed-value gate and refused by the open-body gate
 #   broken  a syntax error, refused by the static gate
+#   ifbody  IfSame.aum's `if` body under another module name: verified by the
+#           CPS lowering gate, which the run uses when the net layer refuses
+#           the body
+#   ifother the same `choose` and a `main` that calls it with another
+#           constant, refused by that gate because the whole module differs
 #
 # It is a fixture, not a translator: `cheat` exists to prove the loop's third
 # gate earns its place, and nothing here reads the prompt.
@@ -39,6 +43,8 @@ case $mode in
         ;;
     mutant) sed 's/add_pair(3, 4)/add_pair(3, 5)/' "$dir/AddPair.aum" ;;
     cheat) sed 's/return (x + y);/return ((x - y) + 8);/' "$dir/AddPair.aum" ;;
+    ifbody) cat "$dir/IfRenamed.aum" ;;
+    ifother) cat "$dir/IfOther.aum" ;;
     eventually)
         counter=${2:-}
         if [ -z "$counter" ]; then
@@ -58,7 +64,7 @@ case $mode in
         printf 'module body AddPair is\n    function add_pair(x: Int64, y: Int64): Int64 is\n        return (x + ;\n    end;\nend module body.\n'
         ;;
     *)
-        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually)\n' "$mode" >&2
+        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually|ifbody|ifother)\n' "$mode" >&2
         exit 2
         ;;
 esac

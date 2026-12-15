@@ -358,8 +358,6 @@ def main(argv: list[str]) -> int:
     if failed:
         return 1
     failed, prover_absent = prove(files, note)
-    for gap in gaps:
-        print(f"[note] {gap}")
     if failed:
         return 1
     banded, quiet = [], []
@@ -369,6 +367,11 @@ def main(argv: list[str]) -> int:
     print(f"[ok] A1 no-wrap band: {len(banded)} spec(s) with integer arithmetic "
           f"declare |v| < 2^62 and guard every operand ({', '.join(banded) or 'none'}); "
           f"{len(quiet)} spec(s) with none ({', '.join(quiet) or 'none'})")
+    # The notes go last: the gate quotes a script's *last* line as the reason for
+    # its gap, so that reason must name the missing prover instead of repeating
+    # the measurement the script did manage.
+    for gap in gaps:
+        print(f"[note] {gap}")
     # Exit 2 is the documented "toolchain absent" code, so the gate reports the
     # skipped proof as an explained gap instead of reading it as a failure.
     return 2 if prover_absent else 0

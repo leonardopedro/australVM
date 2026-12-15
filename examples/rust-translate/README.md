@@ -12,11 +12,16 @@ only when three gates agree.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
-| `IfSame.aum` | the G12.9 pair: the same `if` body in a second module, so the CPS bodies must agree |
+| `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
+| `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
 | `IfSwapped.aum` | the G12.9 control: swapped arms, so the CPS bodies must differ |
+| `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
+| `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
+| `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
+| `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
@@ -40,10 +45,12 @@ ground truth the gates compare against.
    reaches the comparison.
 2. **Closed-value gate** — `dnx-verify austral-check --reference-file … `
    reduces both modules' `main` and compares canonical nets.
-3. **Open-body gate** — `dnx-verify austral-hash --expr '<body>'` for each side;
-   the two digests must match. The body is the function itself with its
-   parameters unknown, so this gate compares the program and not one of its
-   values.
+3. **Body gate** — the net layer's `dnx-verify austral-hash --expr '<body>'`
+   for each side; the two digests must match. The body is the function itself
+   with its parameters unknown, so this gate compares the program and not one
+   of its values. An `if` body is not that shape: the net layer refuses it, so
+   the run compares the two modules' CPS lowering instead (G12.9, below), and
+   the record names which gate decided in `body_gate`.
 
 The third gate is not redundant. A body of `((x - y) + 8)` returns the
 reference's 7 on `main`'s fixed call and passes the second gate; only the third
@@ -61,7 +68,9 @@ returned as one statement list, which is what the body gate hashes, and
 `let s: Int64 := x + y; return s;` reads as the same net as `x + y`. Any other
 statement — a mutation (`x = y;`), a second `return`, an `if` — is refused with
 exit 2 (outside the fragment), not half-parsed, because a half-parsed comparison
-could call two different programs equal.
+could call two different programs equal. That is the net path's shape only: a
+body that is exactly one `if` is not refused, it is compared at the CPS
+lowering instead.
 
 Two limits measured on 2026-12-14 with the `../dnx` build of that day:
 
@@ -132,7 +141,8 @@ measured (no `rustc`, the file does not compile, or the function is not in it).
 This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
 or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `if`, the loop and the parameter rule; row 18 pins the read running first in
-`run` itself.
+`run` itself; rows 25 and 26 pin M2's tuple return — `(i64, i64)` read as one
+`tuple`, and `(i64, bool)` refused with its type named.
 
 ## The CPS pair (G12.9)
 
@@ -165,6 +175,13 @@ different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
 0 means equal, 1 means different (body, or the rest of the module), 2 means a
 module did not lower or has no such function.
 
+`run` uses the same comparison, so an `if` candidate is compared and not
+refused. When the reference body is one `if`, the run selects the CPS gate, the
+closed-value gate is recorded as `not-covered`, and the net oracle is not
+needed at all — a host without `dnx-verify` still gets a verdict. Row 23 makes
+that run with an absent oracle named; row 24 is its control, the candidate
+`IfOther.aum` refused through `run` because the whole lowering differs.
+
 ## The trap pair (G12.5)
 
 A product that does not fit is not a value, so both sides must stop the
@@ -192,7 +209,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twenty-two rows over the fixtures, no model involved
+# the whole selftest: twenty-six rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

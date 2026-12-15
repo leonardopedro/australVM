@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, twenty-two-row
+  shipped the loop and three gates for one fragment (`§12.1b`, twenty-six-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3378,7 +3378,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a twenty-two-row
+`examples/rust-translate/` implement §12.3's loop and pass a twenty-six-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3464,11 +3464,14 @@ The three gates, in order:
   (an unused parameter is refused here) and the fold-only totality rules.
 * **Closed-value gate** — `dnx-verify austral-check --reference-file` over the
   two modules: both `main`s reduce and their canonical nets are compared.
-* **Open-body gate** — `dnx-verify austral-hash --expr` over each side's body:
-  the function itself, parameters unknown, so the digests compare the program
-  and not one of its values.
+* **Body gate** — `dnx-verify austral-hash --expr` over each side's body: the
+  function itself, parameters unknown, so the digests compare the program and
+  not one of its values. A reference body that is one `if` is refused by that
+  layer instead of compared, so the run takes the CPS lowering gate for it
+  (G12.9), skips the closed-value gate as `not-covered`, and does not need the
+  net oracle at all.
 
-`scripts/llm-translate selftest` — twenty-two rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — twenty-six rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3494,6 +3497,10 @@ The three gates, in order:
 | 20 | G12.9: an `if` body lowers to the same CPS body in two modules (the second frontend comparing what the net layer refuses), and the module name does not enter the comparison |
 | 21 | G12.9 control: swapped `if` arms are refused, with both bodies shown |
 | 22 | G12.9 control: a candidate whose compared body matches and whose `main` differs is refused, so the check covers the whole lowering and not one function |
+| 23 | G12.9 wired into `run`: an `if` reference is verified at the CPS lowering, with an absent oracle named, and the record says `body_gate` is the CPS gate and the closed-value gate is `not-covered` |
+| 24 | G12.9 wiring control: `IfOther.aum` through `run` is refused (`body_gate` CPS, open-body `different`), so the wired gate compares the module and not one body |
+| 25 | G12.7 tuple return: `TuplePair.rs` reads as `tuple` with the `(i64, i64)` return named — M2's `&mut T` as a returned pair |
+| 26 | G12.7 control: `TupleWrong.rs` returns `(i64, bool)` and is refused with its type shown, though its body is in the fragment |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3550,7 +3557,12 @@ a value that is not a `bool` is refused as `match`. The header carries the same
 kind of hole and now closes it: counting the `: i64` in it dropped every other
 parameter, so `examples/rust-translate/BoolParam.rs` (`x: bool`) passed as `0
 i64 parameter(s)`; every parameter must be `i64` or the body is refused as
-`parameter`. This is a measured piece of
+`parameter`. The header's return type has the same rule widened once: it must
+be `i64` or M2's returned pair `(i64, i64)` (`&mut T` becomes a returned
+`(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
+another shape is refused with its type shown — `examples/rust-translate/TupleWrong.rs`
+(`(i64, bool)`) is that control, with a body that is otherwise in the fragment
+(selftest rows 25 and 26). This is a measured piece of
 M2 and only that: the ops are *named* in the CPS vocabulary, they are not
 lowered to CoreIR or CPS, and no net is compared. A stable `rustc` prints MIR
 only with `RUSTC_BOOTSTRAP=1`, so the row says which compiler it used; no `rustc`
@@ -3614,7 +3626,8 @@ Shipped today (§12.1b): steps 1–3 and the repair loop, plus a fourth gate tha
 compares the two *bodies* rather than the two `main` values. Before step 1 the
 reference is read from its MIR (G12.7), so the Rust file is read rather than
 quoted and a body outside the fragment stops the run. An `if` body, which the
-net layer refuses, is compared at the CPS lowering (G12.9). Step 5 — the behavioural
+net layer refuses, is compared at the CPS lowering (G12.9), and `run` selects
+that gate itself for such a reference. Step 5 — the behavioural
 gate that is the only cover for loops — is unbuilt, and **G12.8** records why:
 the Austral entrypoint returns `ExitCode`, which is success or failure and
 carries no value, so a run has no channel to read a computed `Int64` from.
@@ -3719,6 +3732,12 @@ belongs here as `scripts/llm-translate` with its fixtures under
   The limit is stated in the gate: the module name does not enter the text and a
   rename leaves it unchanged (`IfRenamed.aum`, row 20), so the check is
   structural equality and it refuses an equivalent body written another way.
+  `run` now selects this gate itself: a reference body that is one `if` used to
+  stop the run as a gap at the body extraction, and is compared instead, with
+  the record naming `body_gate` and the closed-value gate `not-covered`. The
+  net oracle is not consulted for it, so a host without `dnx-verify` gets a
+  verdict — rows 23 and 24, the second the same whole-module control through
+  `run`.
 
 ### §12.7 What this section does not claim
 
@@ -3731,7 +3750,8 @@ is one arithmetic op or one `if`, not that any net describes it. Loops,
 the reader and refused by the net layer; G12.9 compares it one layer down, at
 the CPS lowering, over the whole module's lowering, and that comparison is
 structural — a differently shaped but
-equivalent `if` is refused, not judged — the
+equivalent `if` is refused, not judged, and the run takes that gate by itself
+when the reference body is one `if` — the
 behavioural gate of §12.3 step 5 does not exist yet (G12.8: the Austral side
 reports `ExitCode`, success or failure, so there is no value to compare), and
 every "verified" here compared a human-written reference against a fixture. The model's role stays
