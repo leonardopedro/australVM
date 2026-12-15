@@ -498,12 +498,17 @@ end module body.
 # two adds and (for the checksum) one multiply, so the call cost dominated the
 # row on the boxed-list and set folds. The order is the one `reduceValues`
 # applies (`left * 31` first, then `+ right`, then the running total).
+# One reduction per row, not two: `total` is already reduced (< 1000000007)
+# when the row starts, so `total * 131 + row` stays well inside an Int64 for the
+# same row range the old two-step form accepted, and reducing after the add is
+# the manifest's own formula `(h*131 + left*31 + right) mod 1000000007`. The
+# second division cost 36% of `set_pairs_100`'s fold (107.5 -> 68.3 us on the
+# 100x100 probe) and both forms agree on every row the conformance suite pins.
 FOLD_ROW = """{pad}case mode of
 {pad}    when SumOf do
 {pad}        total := total + ({left} + {right});
 {pad}    when ChecksumOf do
 {pad}        total := total * 131;
-{pad}        total := total - ((total / 1000000007) * 1000000007);
 {pad}        total := total + (({left} * 31) + {right});
 {pad}        total := total - ((total / 1000000007) * 1000000007);
 {pad}end case;

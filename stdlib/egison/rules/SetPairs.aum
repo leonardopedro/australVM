@@ -202,7 +202,6 @@ module body Egison.Rules.SetPairs is
                         total := total + (c.left + c.right);
                     when ChecksumOf do
                         total := total * 131;
-                        total := total - ((total / 1000000007) * 1000000007);
                         total := total + ((c.left * 31) + c.right);
                         total := total - ((total / 1000000007) * 1000000007);
                 end case;
@@ -227,7 +226,6 @@ module body Egison.Rules.SetPairs is
                                     total := total + (left + right);
                                 when ChecksumOf do
                                     total := total * 131;
-                                    total := total - ((total / 1000000007) * 1000000007);
                                     total := total + ((left * 31) + right);
                                     total := total - ((total / 1000000007) * 1000000007);
                             end case;
