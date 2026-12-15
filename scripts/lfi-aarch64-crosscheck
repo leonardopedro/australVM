@@ -239,6 +239,26 @@ disassemble() {
                     }
                 }
             }
+            # The exclusive pair and the atomic read-modify-write stores name
+            # their stored value in another operand than the plain stores do:
+            # `stxp`/`stlxp` store the second and third registers (the status
+            # register is first), `swp`/`stadd`/`ldadd`/… name the value in the
+            # first operand (`Rs`), `cas` stores the second (`Rt`), and `casp`
+            # stores the third and fourth. Read them the way the scan does.
+            if (m ~ /^(stxp|stlxp)$/ ||
+                m ~ /^(swp|stadd|ldadd|stclr|ldclr|steor|ldeor|stsmax|ldsmax|stsmin|ldsmin|stumax|ldumax|stumin|ldumin|stset|ldset)[bh]?$/ ||
+                m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/ ||
+                m ~ /^casp(a|al)?$/) {
+                lo = 1; hi = 1
+                if (m == "stxp" || m == "stlxp") { lo = 2; hi = 3 }
+                else if (m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/) { lo = 2; hi = 2 }
+                else if (m ~ /^casp/) { lo = 3; hi = 4 }
+                for (j = k + lo; j <= k + hi; j++) {
+                    src = $j; sub(/,/, "", src)
+                    if (src ~ /^w[0-9]+$/) src = "x" substr(src, 2)
+                    if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                }
+            }
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the

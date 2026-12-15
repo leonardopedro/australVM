@@ -477,6 +477,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("contains a store of x"),
         ),
         single(
+            "store-exclusive-pair-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stxp w6, x5, x7, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC826_1C05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-atomic-swap-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; swp x5, x7, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF825_8007],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-compare-swap-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; cas x0, x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC8A0_7C05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "store-ordinary-value-to-memory",
             "aarch64",
             // mov x5, x0; str x5, [x0]; strb w5, [x0]; ret

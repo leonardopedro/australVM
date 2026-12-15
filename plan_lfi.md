@@ -1355,13 +1355,9 @@ Done (elevated, 2026-12-05):
   stores, three 32-bit forms, a narrowed store through `sp`, and the six
   exclusive/ordered/unprivileged stores), and
   `an_exclusive_load_is_not_read_as_a_store` holds the four load twins in the
-  other direction; `lfi-verify --selftest` holds **32 cases (10 admitted, 22
-  refused)**, with the new fixtures `store-narrowed-arena-base-to-memory` and
-  `store-ordered-arena-base-to-memory` refused and
-  `store-ordinary-value-to-memory` still admitted; and the crosscheck's own
+  other direction; and the crosscheck's own
   decoder reads the same mnemonics and the same 32-bit register numbers, so
-  `scripts/lfi-aarch64-crosscheck` reads **compared=29 clean=11 forbidden=16
-  leaves=2** over the fixtures (18 of which the blinded checker must catch),
+  `scripts/lfi-aarch64-crosscheck` reads the fixtures with both sides agreeing,
   with   the four aarch64 real cells still clean. `scripts/l4-store-drift-control`
   measures this rule's weakening through **the gate**: it makes
   `store_sources` return `None` for every word, rebuilds `lfi-verify`, and
@@ -1373,6 +1369,35 @@ Done (elevated, 2026-12-05):
   script, the `return None; // l4-store-control: no store is attributed`
   anchor and the expected `[FAIL]` line — is pinned by the same L4 shape check
   as the copy control.
+- **L4 (the exclusive pair and the atomic stores are read too, 2026-12-15):**
+  the store rule named the plain stores and the single exclusive/ordered ones,
+  so `mov x5, x21; stxp w6, x5, x7, [x0]` and the atomic read-modify-write
+  stores (`swp x5, x7, [x0]`, `cas x0, x5, [x0]`, `stadd x5, [x0]`, the
+  `ldadd`/`ldclr`/`ldeor`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`/`ldset`
+  spellings and their narrowed forms) were admitted, and each can write the
+  copied address to memory: `stxp` stores two registers (Rt and Rt2), `cas`
+  stores Rt, `casp` stores the Rt pair, and `swp` and the arithmetic forms name
+  their source in Rs (bits 20:16), not Rt — `swp` writes Rs and reads the old
+  value into Rt, and the arithmetic stores write a value derived from Rs, so a
+  zero cell would receive the address itself. `store_sources` now decodes all
+  of those classes (the pair and CASP include the size/acquire bits in the
+  mask so `ldxp`/`ldaxp` and an `stxp` with `xzr` as Rt2 are not misread; the
+  LSE mask drops the opc field so every arithmetic form matches, and the plain
+  register-offset load/store forms have a nonzero option there and do not).
+  Measured: the refusal test now holds **thirty forms** (the ten new ones are
+  `stxp`, `stlxp`, `swp`, `swpb`, `stadd`, `ldadd`, `stset`, `cas`, `casa`,
+  `casp`), `an_exclusive_load_is_not_read_as_a_store` adds `ldxp`/`ldaxp`, the
+  ordinary-value test now includes `stxp`/`swp`/`cas`/`casp`, and
+  `lfi-verify --selftest` holds **35 cases (10 admitted, 25 refused)** with
+  the new fixtures `store-exclusive-pair-arena-base-to-memory`,
+  `store-atomic-swap-arena-base-to-memory` and
+  `store-compare-swap-arena-base-to-memory`; the crosscheck's own decoder
+  follows the same operands (status register skipped for `stxp`, Rs for the
+  atomics, Rt/Rt pair for `cas`/`casp`), so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=32 clean=11 forbidden=19
+  leaves=2** over the fixtures (21 of which the blinded checker must catch),
+  with the four aarch64 real cells still clean. The wiring is pinned by the
+  same L4 shape check (the three fixture names and the two new mask lines).
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
@@ -1382,10 +1407,12 @@ Done (elevated, 2026-12-05):
   followed, and a store of either register through anything but that slot is
   refused (the bullets above), so the value cannot reach memory untracked by a
   store the decode names: the plain store in every size and addressing form,
-  the store pair, the unprivileged `sttr`, and the exclusive/ordered stores
-  (  `stxr`/`stlxr`/`stlr`/`stllr`) are all read, and the load twin of each is
-  excluded by its load bit, so a load into a register that held a copy is not
-  read as a store of that copy. What stays outside the pass: a value passed through
+  the store pair, the unprivileged `sttr`, the exclusive/ordered stores
+  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`), and
+  the compare-and-swap and atomic read-modify-write stores (`cas`/`casp`,
+  `swp`, `stadd`/`ldadd` and the rest of the LSE family, 2026-12-15) are all
+  read, and the load twin of each is excluded by its load bit, so a load into
+  a register that held a copy is not read as a store of that copy. What stays outside the pass: a value passed through
   an instruction the pass does not decode (which clears the state, pinned by
   `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
   own data, where a branch through a register whose origin the decode cannot
@@ -1414,10 +1441,10 @@ Blocked:
   register allocator emits — and a store of either register through anything
   else is refused outright, in every size and ordering the decode names, so
   the two named registers cannot reach memory by a store it can name. What is
-  left is the general case: a value the pass never attributed (loaded from the
-  cell's own data), a store form the decode does not name (the memory-tag
-  `stg`/`stzgm` and `stset` write a tag or a flag, not the register's value,
-  and the SIMD stores read vector registers), and a value assembled from
+  left is the general case: a value the pass never attributed (loaded from   the cell's own data), a store form the decode does not name (the memory-tag
+  `stg`/`stzgm`/`st2g`/`stz2g` write a tag, not the register's value, and the
+  SIMD stores read vector registers; `stset` is now read as the LSE bit-set
+  store, whose Rs operand is a source), and a value assembled from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does

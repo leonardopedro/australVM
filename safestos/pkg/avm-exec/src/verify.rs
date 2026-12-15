@@ -727,6 +727,39 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     if matches!(word & 0x3FE0_7C00, 0x0800_7C00 | 0x0880_7C00) {
         return Some((rt, None));
     }
+    // The exclusive pair (`stxp`/`stlxp`) stores two registers, Rt and Rt2;
+    // its load twins (`ldxp`/`ldaxp`) keep bit 22 (L), so they are not read as
+    // stores. The mask keeps the class bits and bit 15 (the release bit), and
+    // drops the size, Rs, Rt2, Rn and Rt.
+    if matches!(word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000) {
+        return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
+    }
+    // Compare-and-swap stores the new value in Rt (`cas`, in every size, with
+    // or without acquire/release) or in the Rt pair (`casp`, 32- and 64-bit).
+    // The compare value in Rs is only read. CASP keeps its size bits in the
+    // mask so an `stxp` whose Rt2 is `xzr` cannot be read as a CASP.
+    if matches!(word & 0x3FE0_7C00, 0x08A0_7C00 | 0x08E0_7C00) {
+        return Some((rt, None));
+    }
+    if matches!(
+        word & 0xFFE0_7C00,
+        0x0820_7C00 | 0x0860_7C00 | 0x4820_7C00 | 0x4860_7C00
+    ) {
+        return Some((rt, Some(rt | 1)));
+    }
+    // The atomic read-modify-write stores (`swp`, `stadd`/`ldadd`,
+    // `stclr`/`ldclr`, `steor`/`ldeor`, `stsmax`/`ldsmax`, `stsmin`/`ldsmin`,
+    // `stumax`/`ldumax`, `stumin`/`ldumin`, `stset`/`ldset`) take their operand
+    // from Rs (bits 20:16), not Rt: for `swp` Rs is the value written and Rt
+    // the old value read back, and for the arithmetic forms the value written
+    // includes Rs. The mask keeps the opcode bits and the acquire bit (15), so
+    // both the store-only `st*` and the returning `ld*` spellings are read, in
+    // every size. The opc field (14:12) is dropped, because every arithmetic
+    // form writes memory; the plain load/store register-offset forms have a
+    // nonzero option/shift in bits 14:10 and do not match.
+    if word & 0x3F20_0C00 == 0x3820_0000 {
+        return Some((((word >> 16) & 0x1F) as usize, None));
+    }
     // `stp Wt, Wt2, [Xn, …]` in the 64-bit and the 32-bit size — no-allocate,
     // signed offset, pre- and post-index. The addressing mode lives in bits
     // 24:23, so the mask keeps bits 29:25 and the L bit (22), which separates a
@@ -1231,6 +1264,22 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xC89F_7C05],
             vec![BTI_C, 0xAA15_03E5, 0xF800_0805],
             vec![BTI_C, 0xAA15_03E5, 0x3800_0805],
+            // The exclusive pair stores two registers, and the atomic
+            // read-modify-write stores take their operand from Rs (or Rt for
+            // `cas`/`casp`): stxp w6, x5, x7, [x0]; stlxp w6, x5, x7, [x0];
+            // swp x5, x7, [x0]; swpb w5, w7, [x0]; stadd x5, [x0];
+            // ldadd x5, x7, [x0]; stset x5, [x0]; cas x0, x5, [x0];
+            // casa x0, x5, [x0]; casp x0, x1, x4, x5, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0xC826_1C05],
+            vec![BTI_C, 0xAA15_03E5, 0xC826_9C05],
+            vec![BTI_C, 0xAA15_03E5, 0xF825_8007],
+            vec![BTI_C, 0xAA15_03E5, 0x3825_8007],
+            vec![BTI_C, 0xAA15_03E5, 0xF825_001F],
+            vec![BTI_C, 0xAA15_03E5, 0xF825_0007],
+            vec![BTI_C, 0xAA15_03E5, 0xF825_301F],
+            vec![BTI_C, 0xAA15_03E5, 0xC8A0_7C05],
+            vec![BTI_C, 0xAA15_03E5, 0xC8E0_7C05],
+            vec![BTI_C, 0xAA15_03E5, 0x4820_7C04],
         ] {
             let doc = avce(
                 "aarch64",
@@ -1252,9 +1301,20 @@ mod tests {
     #[test]
     fn a_store_of_an_ordinary_value_is_admitted() {
         // str x0, [x5]; mov x9, x0; str x9, [x5]; strb w0, [x5];
-        // strh w9, [x5]; str w0, [x5]
+        // strh w9, [x5]; str w0, [x5]; stxp w6, x0, x9, [x5];
+        // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5]
         let words = vec![
-            BTI_C, 0xF900_00A0, 0xAA00_03E9, 0xF900_00A9, 0x3900_00A0, 0x7900_00A9, 0xB900_00A0,
+            BTI_C,
+            0xF900_00A0,
+            0xAA00_03E9,
+            0xF900_00A9,
+            0x3900_00A0,
+            0x7900_00A9,
+            0xB900_00A0,
+            0xC826_24A0,
+            0xF820_80A9,
+            0xC8A9_7CA0,
+            0x4820_7CA2,
             0xD65F03C0,
         ];
         let doc = avce(
@@ -1284,6 +1344,10 @@ mod tests {
             0xC8DF_FC05,
             // mov x5, x21; ldlar x5, [x0]
             0xC8DF_7C05,
+            // mov x5, x21; ldxp x5, x7, [x0]
+            0xC87F_1C05,
+            // mov x5, x21; ldaxp x5, x7, [x0]
+            0xC87F_9C05,
         ] {
             let doc = avce(
                 "aarch64",
