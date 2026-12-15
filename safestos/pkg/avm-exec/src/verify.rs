@@ -694,6 +694,76 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
+    // The logical shifted-register forms with one register in both operand
+    // positions (`and`/`ands`/`orr xd, xn, xn`, zero shift and no invert) copy
+    // xn; the zero-register pair computes zero. `orr` with a zero operand is
+    // the `mov` alias above.
+    if matches!(word & 0x7FE0_FC00, 0x0A00_0000 | 0x2A00_0000 | 0x6A00_0000) {
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        if rn == rm {
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
+    }
+    // The variable shifts with a zero count (`lsl`/`lsr`/`asr`/`ror` with the
+    // zero register as the count) are identities; a nonzero count register is
+    // not a copy.
+    if matches!(
+        word & 0x7FE0_FC00,
+        0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00
+    ) && (word >> 16) & 0x1F == 31
+    {
+        let rn = (word >> 5) & 0x1F;
+        return Some(if rn == 31 {
+            Effect::Writes { dst }
+        } else {
+            Effect::Copy {
+                dst,
+                src: rn as usize,
+            }
+        });
+    }
+    // `csel xd, xn, xn, cond` picks between two copies of xn, so it copies xn
+    // whatever the condition. The other conditional-select operations
+    // (`csinc`, `csinv`, `csneg`) compute a different value.
+    if word & 0x7FE0_0C00 == 0x1A80_0000 {
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        if rn == rm {
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
+    }
+    // `extr xd, xn, xm, #0` (the assembler spells it `ror #0`) with both
+    // sources the same register extracts the whole register, so it copies xn.
+    // N must match the width (sf) and the lsb must be 0.
+    if (word & 0x7FE0_FC00) == (0x1380_0000 | (((word >> 31) & 1) << 22)) {
+        let rn = (word >> 5) & 0x1F;
+        let rm = (word >> 16) & 0x1F;
+        if rn == rm {
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
+    }
     // ADD/SUB (immediate) with a zero immediate (`add`, `adds`, `sub`, `subs`,
     // with or without the `lsl #12` shift). Rn=31 is `sp` here, so copying it
     // is a copy of register 31.
@@ -1245,8 +1315,11 @@ mod tests {
 
     /// The other spellings of a register copy are followed too: the 32-bit
     /// `mov`, `orr` with a zero operand, an ADD/SUB whose immediate or zero
-    /// register operand is zero, and the full-width bitfield moves (which
-    /// print as `lsl`/`lsr`/`asr #0`). Each encoding is assembled with
+    /// register operand is zero, the full-width bitfield moves (which print as
+    /// `lsl`/`lsr`/`asr #0`), the logical forms with the same register in both
+    /// operands (`and`/`ands`/`orr xd, xn, xn`), the variable shifts by zero,
+    /// `csel` with both sources the same register, and `ror #0` (`extr` with
+    /// both sources the same register). Each encoding is assembled with
     /// `aarch64-linux-gnu-as` and read back with `objdump`.
     #[test]
     fn a_copy_alias_is_followed_to_a_branch_and_a_store() {
@@ -1266,6 +1339,21 @@ mod tests {
             0xD340_FEA5,    // lsr x5, x21, #0
             0x5300_7EA5,    // lsr w5, w21, #0
             0x9340_FEA5,    // asr x5, x21, #0
+            0x8A15_02A5,    // and x5, x21, x21
+            0x0A15_02A5,    // and w5, w21, w21
+            0xEA15_02A5,    // ands x5, x21, x21
+            0xAA15_02A5,    // orr x5, x21, x21
+            0x2A15_02A5,    // orr w5, w21, w21
+            0x9ADF_22A5,    // lsl x5, x21, xzr
+            0x9ADF_26A5,    // lsr x5, x21, xzr
+            0x9ADF_2AA5,    // asr x5, x21, xzr
+            0x9ADF_2EA5,    // ror x5, x21, xzr
+            0x1ADF_22A5,    // lsl w5, w21, wzr
+            0x1ADF_26A5,    // lsr w5, w21, wzr
+            0x9A95_02A5,    // csel x5, x21, x21, eq
+            0x1A95_12A5,    // csel w5, w21, w21, ne
+            0x93D5_02A5,    // ror x5, x21, #0
+            0x1395_02A5,    // ror w5, w21, #0
         ];
         for alias in aliases {
             // alias; br x5
@@ -1304,9 +1392,12 @@ mod tests {
     }
 
     /// Words that only look like a copy are not one: a nonzero immediate, a
-    /// negation (`sub x5, xzr, x21`), an `orr` with no zero operand, a
-    /// nonzero shift, and a move of the zero register itself all leave the
-    /// destination without a named origin, so the branch stays admitted.
+    /// negation (`sub x5, xzr, x21`), an `and`/`orr` with a different second
+    /// register, a nonzero shift, a `csel` with different sources, a
+    /// conditional select that computes a different value (`csinc`/`csinv`),
+    /// a zero-producing `eor`/`bic`, and a move of the zero register itself
+    /// all leave the destination without a named origin, so the branch stays
+    /// admitted.
     #[test]
     fn a_non_copy_arithmetic_is_not_read_as_a_copy() {
         for word in [
@@ -1315,6 +1406,15 @@ mod tests {
             0xAA00_02A5,    // orr x5, x21, x0
             0xAA1F_03E5,    // mov x5, xzr
             0x8B1F_06A5,    // add x5, x21, xzr, lsl #1
+            0x8A14_02A5,    // and x5, x21, x20
+            0xAA14_02A5,    // orr x5, x21, x20
+            0x9AD4_22A5,    // lsl x5, x21, x20
+            0x9A94_02A5,    // csel x5, x21, x20, eq
+            0x93D5_06A5,    // ror x5, x21, #1
+            0xDA95_02A5,    // csinv x5, x21, x21, eq
+            0x9A95_06A5,    // csinc x5, x21, x21, eq
+            0x8A35_02A5,    // bic x5, x21, x21 (zero)
+            0xCA15_02A5,    // eor x5, x21, x21 (zero)
         ] {
             let doc = avce(
                 "aarch64",
