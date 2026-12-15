@@ -1368,8 +1368,9 @@ cmd_rust_cps() {
 # Austral side is a driver module that imports the function and prints each
 # call with `printLn`. The two output lists must match; when both sides stop on
 # the input set (a trap), that input counts as equal, as step 5 says. Only
-# `i64`/`Int64` parameters and an `Int64` return are in this gate; anything
-# else is a gap.
+# `i64`/`Int64` and `i64`/`Index` parameters (an `Index` argument must be a
+# non-negative integer, because the Austral side builds it as one) and an
+# `Int64` return are in this gate; anything else is a gap.
 
 behaviour_signature() { # file function -> module|params|return
     local file=$1 fn=$2 module sig
@@ -1429,24 +1430,27 @@ cmd_behaviour() {
     [ "$ret" = "Int64" ] \
         || gap "the behavioural gate covers an Int64 return; $austral returns $ret"
 
-    local -a param_parts
+    local -a param_parts param_types param_names
     IFS=',' read -ra param_parts <<< "$params"
-    local p pname arity=0 aui_params=''
+    local p pname ptype arity=0 aui_params=''
     for p in ${param_parts[@]+"${param_parts[@]}"}; do
         p=$(printf '%s' "$p" | tr -d '[:space:]')
         [ -n "$p" ] || gap "empty parameter in $austral's $function signature"
         case $p in
-            *:Int64) ;;
-            *) gap "the behavioural gate covers Int64 parameters; $function has $p" ;;
+            *:Int64) ptype=Int64 ;;
+            *:Index) ptype=Index ;;
+            *) gap "the behavioural gate covers Int64 and Index parameters; $function has $p" ;;
         esac
         pname=${p%%:*}
         valid_name "$pname" || gap "not a parameter name: $pname"
-        aui_params="${aui_params:+$aui_params, }$pname: Int64"
+        aui_params="${aui_params:+$aui_params, }$pname: $ptype"
+        param_types+=("$ptype")
+        param_names+=("$pname")
         arity=$((arity + 1))
     done
 
     local -a rows input_rows
-    local row vals v args n_groups=0
+    local row vals v args n_groups=0 k
     IFS=';' read -ra rows <<< "$inputs"
     for row in "${rows[@]}"; do
         row=$(printf '%s' "$row" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
@@ -1454,9 +1458,18 @@ cmd_behaviour() {
         read -ra vals <<< "$row"
         [ "${#vals[@]}" -eq "$arity" ] \
             || die 2 "input '$row' has ${#vals[@]} value(s); $function takes $arity"
-        for v in "${vals[@]}"; do
-            printf '%s' "$v" | grep -Eq '^-?[0-9]+$' \
-                || die 2 "not an integer in input '$row': $v"
+        for k in "${!vals[@]}"; do
+            v=${vals[$k]}
+            case ${param_types[$k]} in
+                Index)
+                    printf '%s' "$v" | grep -Eq '^[0-9]+$' \
+                        || die 2 "not a non-negative integer in input '$row' for Index parameter ${param_names[$k]}: $v"
+                    ;;
+                *)
+                    printf '%s' "$v" | grep -Eq '^-?[0-9]+$' \
+                        || die 2 "not an integer in input '$row': $v"
+                    ;;
+            esac
         done
         input_rows+=("$row")
         n_groups=$((n_groups + 1))
@@ -1571,7 +1584,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Sixty-three rows, each a property of the loop rather than of a model: a missing
+# Sixty-six rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1609,7 +1622,9 @@ cmd_behaviour() {
 # the Rust side read by rust-cps and the MIR gate not covered; a changed loop
 # body refused; a disagreeing reference pair refused before generation), and
 # the exclusive range `0..10` (ten iterations, the same fold as `to 9`), with
-# a variable exclusive end refused rather than read as inclusive.
+# a variable exclusive end refused rather than read as inclusive, and a
+# variable inclusive bound with an `Index` parameter in the behavioural gate
+# (a negative `Index` argument refused by name).
 
 SELFTEST_FAIL=0
 
@@ -1650,6 +1665,8 @@ cmd_selftest() {
     local loop_while_rust="$fixtures/LoopWhile.rs"
     local loop_excl_rust="$fixtures/LoopExclusive.rs"
     local loop_excl_var_rust="$fixtures/LoopExclusiveVar.rs"
+    local loop_bound_rust="$fixtures/LoopBound.rs"
+    local loop_bound_ref="$fixtures/LoopBound.aum"
     local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
@@ -2226,7 +2243,7 @@ BEH_EOF
                 *"Unknown subcommand"*) has_loop_rust_cps=0 ;;
             esac
             if [ "$has_loop_rust_cps" -eq 0 ]; then
-                st_gap "rows 51-53 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 51-53, 58-62 and 64 not made: this logos has no rust-cps subcommand"
             else
             # 51. M3: a counted Rust `for` lowers to the same finite-range
             #     fold the compiler emits for Austral's `for` loop (the
@@ -2293,6 +2310,19 @@ BEH_EOF
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
 
+            # 64. M3 variable inclusive bound: a Rust `for i in 0..=m` lowers to
+            #     the same CPS body as the Austral `for i from 0 to m` whose
+            #     bound parameter is `Index`.
+            out=$("$SELF" rust-cps --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopBound.rs: sum_to lowers to the same CPS body as .*LoopBound.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a variable inclusive bound lowers like the Austral Index-bound for"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
             # 58. M3 wired into `run`: a loop reference used to stop the run at
             #     the MIR read as a gap (row 15). The MIR gate is now recorded
             #     as not covered, the Rust side is read by rust-cps (the
@@ -2350,7 +2380,7 @@ BEH_EOF
             fi
             fi
         else
-            st_gap "rows 51-53 and 58-60 not made: the compiler and logos are both needed"
+            st_gap "rows 51-53, 58-62 and 64 not made: the compiler and logos are both needed"
         fi
 
         # 54. M3 behavioural gate: the Rust `for` and the Austral `for`
@@ -2389,6 +2419,33 @@ BEH_EOF
             st_ok "behaviour: the exclusive range agrees with the Austral for on the input set"
         else
             st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 65. M3 behavioural gate with an `Index` parameter: the Rust bound is
+        #     `i64`, the Austral bound is `Index`, and the non-negative inputs
+        #     print the same results.
+        out=$("$SELF" behaviour --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to \
+            --inputs "0 9;1 9;4 9;-3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopBound.rs: sum_to agrees on 4 input(s): 0 9 => 0; 1 9 => 10; 4 9 => 40; -3 4 => -15;'; then
+            st_ok "behaviour: the Index-bounded loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four outputs for LoopBound (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 66. The `Index` parameter control: a negative value is refused before
+        #     either side is built, naming the parameter and the rule.
+        out=$("$SELF" behaviour --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to \
+            --inputs "4 -1" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] \
+            && printf '%s' "$out" | grep -q "not a non-negative integer in input '4 -1' for Index parameter m: -1"; then
+            st_ok "behaviour control: a negative Index argument is refused by name"
+        else
+            st_no "behaviour control: expected exit 2 naming the Index parameter rule (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
