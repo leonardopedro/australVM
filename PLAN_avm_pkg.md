@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, seventy-row
+  shipped the loop and its gates for one fragment (`§12.1b`, seventy-three-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3379,7 +3379,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a seventy-row
+`examples/rust-translate/` implement §12.3's loop and pass a seventy-three-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3485,11 +3485,11 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — seventy rows, all `[pass]` on this host
+`scripts/llm-translate selftest` — seventy-three rows, all `[pass]` on this host
 (rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67 and 68 need the `../unfer` `logos`
 binary; rows 41–46, 51–53, 58–62 and 67 also need `austral`; rows 47–49, 54–56, 63,
-65, 68 and 69 need `rustc` and `austral`, row 50 also needs `dnx-verify`, rows 66
-and 70 need neither binary (input validation); they are `[gap]`
+65, 68, 69 and 73 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
+needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose):
 
 | row | what it pins |
@@ -3509,7 +3509,7 @@ on a host without them, and rows 32–33 name an absent one on purpose):
 | 13 | G12.7: the Rust reference's MIR reads as one `add`, with no branch and no call |
 | 14 | G12.7: an `if` body's MIR reads as one `cmp_gt` and one `if` |
 | 15 | G12.7 control: a `while` body's MIR is refused with `loop` named (a back edge) |
-| 16 | G12.7 control: a `bool` parameter is refused as `parameter`, not dropped from the count |
+| 16 | G12.7: a `bool` parameter is counted as a bool parameter (`0 i64 parameter(s), 1 bool parameter(s)`), not dropped from the count |
 | 17 | a `let` + `return` candidate verifies, and the open-body gate says the nets are identical |
 | 18 | the Rust read runs first: a reference outside the fragment (`LoopSum.rs`) stops `run` as a gap, and no candidate is compared |
 | 19 | G12.8, measured: an `Int64` entrypoint is refused by name, and `ExitCode` has two payload-free cases; the output channel is stdout through `printLn` (rows 47–50) |
@@ -3564,6 +3564,9 @@ on a host without them, and rows 32–33 name an absent one on purpose):
 | 68 | M3 `run --inputs` on that loop: verified, and the record says `agreed on inputs: 1 9;4 4` with the bounded-fold `step_bound` |
 | 69 | G12.8 behavioural gate with a `Bool` parameter and `Bool` return: `BoolPick.rs` and `BoolPick.aum` agree on `true 3;false -2;true -2;false 3` (`true, true, false, false` through `printLn`/`println!`) |
 | 70 | G12.8 behavioural control: a non-boolean input token (`yes 3`) is refused (exit 2) naming Bool parameter `flag` and the `true`/`false` rule, before either side is built |
+| 71 | G12.7: a `bool` parameter and return with `switchInt(copy)` (`BoolPick.rs`) reads as `cmp_lt, cmp_gt, if (1 i64 parameter(s), 1 bool parameter(s), bool return)` |
+| 72 | G12.7 parameter control: a `u8` parameter (`U8Param.rs`) is refused as `parameter`, with the header shown |
+| 73 | G12.7 wired into `run`: `BoolPick.rs` reads in the MIR gate (`in_fragment (cmp_lt, cmp_gt, if)`), the CPS gate verifies the candidate, and the logos reference gate is recorded `not covered` (its lowering is still i64-only) |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3619,10 +3622,12 @@ refuses one as `loop`, naming the `goto` that closes the cycle; a `switchInt` on
 a value that is not a `bool` is refused as `match`. The header carries the same
 kind of hole and now closes it: counting the `: i64` in it dropped every other
 parameter, so `examples/rust-translate/BoolParam.rs` (`x: bool`) passed as `0
-i64 parameter(s)`; every parameter must be `i64` or the body is refused as
-`parameter`. The header's return type has the same rule widened once: it must
-be `i64` or M2's returned pair `(i64, i64)` (`&mut T` becomes a returned
-`(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
+i64 parameter(s)`; a parameter may be `i64`, `bool` (counted as a bool
+parameter, row 16) or one `&mut i64`, and any other type is refused as
+`parameter` — `examples/rust-translate/U8Param.rs` (`x: u8`) is that control
+(row 72). The header's return type has the same rule widened once: it must
+be `i64`, `bool` or M2's returned pair `(i64, i64)` (`&mut T` becomes a
+returned `(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
 another shape is refused with its type shown — `examples/rust-translate/TupleWrong.rs`
 (`(i64, bool)`) is that control, with a body that is otherwise in the fragment
 (selftest rows 25 and 26). M2's `&mut T` convention has its own pair of rows:
@@ -3804,7 +3809,11 @@ belongs here as `scripts/llm-translate` with its fixtures under
   13-16 and 18 — row 14 is `BranchSum.rs`, whose `if` must read `cmp_gt` and `if`, and
   row 15 is `LoopSum.rs`, whose `while` must be refused as `loop` because its
   back edge is the only thing that separates it from that `if`, row 16 is
-  `BoolParam.rs`, whose `bool` parameter must be refused as `parameter`, and
+  `BoolParam.rs`, whose `bool` parameter must be counted as a bool parameter
+  (not dropped as `0 i64 parameter(s)`), row 71 reads `BoolPick.rs`'s `bool`
+  parameter and return as `cmp_lt, cmp_gt, if`, row 72 refuses `U8Param.rs`'s
+  `u8` parameter as `parameter`, row 73 runs `BoolPick` through `run` with the
+  MIR gate in the fragment and the CPS gate verifying, and
   row 18 wires the read into `run` itself: a reference outside the fragment
   stops the run as a gap before a candidate is compared; rows 36 and 37 are the
   `&mut i64` pair — `BumpMut.rs`'s one `&mut i64` parameter reads as the

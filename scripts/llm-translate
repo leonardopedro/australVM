@@ -971,8 +971,10 @@ cmd_trap() {
 # `&mut i64` parameter is accepted and reported as M2's returned pair
 # `(i64, i64)`, with a read or write through only that place named; a second
 # `&mut` parameter or a deref of another place is refused. The
-# return type must be `i64` or M2's returned pair `(i64, i64)`; any other type
-# — `(i64, bool)` included — is refused with the type shown. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# return type must be `i64`, `bool` or M2's returned pair `(i64, i64)`; any
+# other type — `(i64, bool)` included — is refused with the type shown. A
+# parameter may be `i64`, `bool` (switched by `switchInt(copy _N)` too) or one
+# `&mut i64`; a `u8` parameter is refused as `parameter`. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
 # outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
 # compile, or the function is not in it).
@@ -1107,12 +1109,14 @@ cmd_mir() {
             }
             if (s ~ /^switchInt\(/) {
                 # Only a bool switch is the `if` shape; a switch on any other
-                # value is a `match`, which this reader does not name yet.
-                if (s !~ /^switchInt\(move _[0-9]+\)/) { bad("match", s); return 1 }
+                # value is a `match`, which this reader does not name yet. The
+                # switched value may be a bool temporary or a bool parameter,
+                # moved or copied.
+                if (s !~ /^switchInt\((move|copy) _[0-9]+\)/) { bad("match", s); return 1 }
                 r = s
-                match(r, /move _[0-9]+/)
+                match(r, /(move|copy) _[0-9]+/)
                 n = substr(r, RSTART + 6, RLENGTH - 6)
-                if (!(n in booltemp)) { bad("match", s); return 1 }
+                if (!(n in booltemp) && !(n in boolparam)) { bad("match", s); return 1 }
                 op["if"] = 1
                 targets(s)
                 return 1
@@ -1122,7 +1126,7 @@ cmd_mir() {
             if (s ~ /^_[0-9]+ = /) { bad("operation", s); return 1 }
             bad("construct", s); return 1
         }
-        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0; params = ""; nmut = 0; mutidx = "" }
+        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; nbool = 0; ret = ""; cur = 0; params = ""; nmut = 0; mutidx = "" }
         {
             line = $0
             if (!inside) {
@@ -1146,6 +1150,13 @@ cmd_mir() {
                         pt = trim(plist[i])
                         if (pt == "") continue
                         if (pt ~ /^_[0-9]+: i64$/) nparams++
+                        else if (pt ~ /^_[0-9]+: bool$/) {
+                            nbool++
+                            r = pt
+                            sub(/^_/, "", r)
+                            sub(/:.*/, "", r)
+                            boolparam[r] = 1
+                        }
                         else if (pt ~ /^_[0-9]+: &mut i64$/) {
                             nmut++
                             r = pt
@@ -1179,7 +1190,7 @@ cmd_mir() {
             for (i = 1; i <= 12; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
-            printf "\t%s\t%s\t%s\n", nparams, (ret == "" ? "?" : ret), nmut
+            printf "\t%s\t%s\t%s\t%s\n", nparams, nbool, (ret == "" ? "?" : ret), nmut
         }
     ' "$mir")
     local rc=$?
@@ -1196,11 +1207,15 @@ cmd_mir() {
             | awk -F '\t' '{ printf "       %-9s %s\n", $1, $2 }'
         return 1
     fi
-    local ops nparams ret nmut mutpart='' retkind
+    local ops nparams nbool ret nmut mutpart='' boolpart='' retkind
     ops=$(printf '%s\n' "$report" | head -n 1 | cut -f2)
     nparams=$(printf '%s\n' "$report" | head -n 1 | cut -f3)
-    ret=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
-    nmut=$(printf '%s\n' "$report" | head -n 1 | cut -f5)
+    nbool=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
+    ret=$(printf '%s\n' "$report" | head -n 1 | cut -f5)
+    nmut=$(printf '%s\n' "$report" | head -n 1 | cut -f6)
+    if [ "$nbool" != 0 ]; then
+        boolpart=", $nbool bool parameter(s)"
+    fi
     if [ "$nmut" = 1 ]; then
         mutpart=", $nmut &mut i64 parameter"
         if [ "$ret" != i64 ]; then
@@ -1212,16 +1227,17 @@ cmd_mir() {
     else
         case $ret in
             i64) retkind="i64 return" ;;
+            bool) retkind="bool return" ;;
             "(i64, i64)") retkind="(i64, i64) return" ;;
             *)
-                printf '[FAIL] %s: %s returns %s; the compared fragment is i64 or the returned pair (i64, i64)\n' \
+                printf '[FAIL] %s: %s returns %s; the compared fragment is i64, bool or the returned pair (i64, i64)\n' \
                     "$rust" "$function" "$ret"
                 return 1
                 ;;
         esac
     fi
-    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s)%s, %s)\n' \
-        "$rust" "$function" "$ops" "$nparams" "$mutpart" "$retkind"
+    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s)%s%s, %s)\n' \
+        "$rust" "$function" "$ops" "$nparams" "$mutpart" "$boolpart" "$retkind"
     return 0
 }
 
@@ -1620,7 +1636,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Seventy rows, each a property of the loop rather than of a model: a missing
+# Seventy-three rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1663,7 +1679,9 @@ cmd_behaviour() {
 # (a negative `Index` argument refused by name), and that loop through `run`
 # (the prompt follows the reference's signature and loop header, and
 # `run --inputs` also passes the behavioural gate), and a `Bool` parameter and
-# return in the behavioural gate (a non-boolean token refused by name).
+# return in the behavioural gate (a non-boolean token refused by name), and the
+# MIR reader counting `bool` parameters and returns (a `u8` parameter refused,
+# and a Bool reference verified through `run` at the CPS lowering).
 
 SELFTEST_FAIL=0
 
@@ -1682,6 +1700,7 @@ cmd_selftest() {
     local branch_rust="$fixtures/BranchSum.rs"
     local loop_rust="$fixtures/LoopSum.rs"
     local bool_rust="$fixtures/BoolParam.rs"
+    local u8_rust="$fixtures/U8Param.rs"
     local if_same="$fixtures/IfSame.aum"
     local if_renamed="$fixtures/IfRenamed.aum"
     local if_swapped="$fixtures/IfSwapped.aum"
@@ -1987,16 +2006,59 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
-        # 16. G12.7's second control: a `bool` parameter is outside the
-        #     fragment. Counting `: i64` in the header dropped it and reported
-        #     `0 i64 parameter(s)`, so the row pins the refusal itself.
+        # 16. G12.7: a `bool` parameter is counted as a bool parameter, not
+        #     dropped. Counting `: i64` in the header used to report
+        #     `0 i64 parameter(s)` and pass it silently.
         out=$("$SELF" mir --rust "$bool_rust" --function widened 2>&1)
         rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolParam.rs: widened is in the fragment: (no arithmetic op) (0 i64 parameter(s), 1 bool parameter(s), i64 return)'; then
+            st_ok "mir: a bool parameter is counted, not dropped"
+        else
+            st_no "mir: expected exit 0 counting 1 bool parameter (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 71. G12.7: a `bool` parameter and return with a bool `switchInt(copy)`
+        #     read as the comparison and `if` ops, so the reader names the whole
+        #     Bool function.
+        out=$("$SELF" mir --rust "$bool_pick_rust" --function pick 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick is in the fragment: cmp_lt, cmp_gt, if (1 i64 parameter(s), 1 bool parameter(s), bool return)'; then
+            st_ok "mir: a Bool parameter and return read as the named ops"
+        else
+            st_no "mir: expected exit 0 naming cmp_lt, cmp_gt, if and the Bool types (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 72. G12.7's parameter control: a `u8` parameter is refused as
+        #     `parameter`, not dropped from the count.
+        out=$("$SELF" mir --rust "$u8_rust" --function widened 2>&1)
+        rc=$?
         if [ "$rc" -eq 1 ] \
-            && printf '%s' "$out" | grep -q '\[FAIL\].*BoolParam.rs: widened is outside the compared fragment: parameter'; then
-            st_ok "mir control: a non-i64 parameter is refused, not dropped"
+            && printf '%s' "$out" | grep -q '\[FAIL\].*U8Param.rs: widened is outside the compared fragment: parameter'; then
+            st_ok "mir control: a non-i64/bool parameter is refused, not dropped"
         else
             st_no "mir control: expected exit 1 naming the parameter (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 73. G12.7 wired into `run`: the Bool reference reads in the fragment,
+        #     the CPS gate verifies the candidate, and the logos reference gate
+        #     says not covered because its lowering is still i64-only.
+        out=$("$SELF" run --rust "$bool_pick_rust" --reference "$bool_pick_ref" \
+            --function pick --candidate "$tmp/boolpick-run.aum" \
+            --generator "$stub boolpick" --oracle "$tmp/absent-oracle" \
+            --record "$tmp/boolpick-run.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/boolpick-run.json" \
+            && grep -q '"mir_gate": "in_fragment (cmp_lt, cmp_gt, if)"' "$tmp/boolpick-run.json" \
+            && grep -q '"body_gate": "cps lowering' "$tmp/boolpick-run.json" \
+            && grep -q '"reference_gate": "not covered' "$tmp/boolpick-run.json"; then
+            st_ok "run: a Bool reference reads in the MIR gate and verifies at the CPS lowering"
+        else
+            st_no "run: expected verified + in_fragment MIR gate + not-covered logos gate (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
@@ -2164,7 +2226,7 @@ cmd_selftest() {
         out=$("$SELF" mir --rust "$tuple_wrong" --function pair_bad 2>&1)
         rc=$?
         if [ "$rc" -eq 1 ] \
-            && printf '%s' "$out" | grep -q '\[FAIL\].*TupleWrong.rs: pair_bad returns (i64, bool); the compared fragment is i64 or the returned pair'; then
+            && printf '%s' "$out" | grep -q '\[FAIL\].*TupleWrong.rs: pair_bad returns (i64, bool); the compared fragment is i64, bool or the returned pair'; then
             st_ok "mir control: a tuple return with a wrong element type is refused, with the type shown"
         else
             st_no "mir control: expected exit 1 naming the (i64, bool) return (rc=$rc)"

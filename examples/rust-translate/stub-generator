@@ -32,6 +32,8 @@
 #           constant, refused by that gate because the whole module differs
 #   loopbound LoopBound.aum's loop with a variable bound and an `Index`
 #           parameter, verified by the CPS lowering gate
+#   boolpick BoolPick.aum's `if` body with a `Bool` parameter and return,
+#           verified by the CPS lowering gate
 #
 # It is a fixture, not a translator: `cheat` exists to prove the loop's third
 # gate earns its place, and nothing here reads the prompt.
@@ -57,6 +59,7 @@ case $mode in
     loopwrong) sed 's/total := total + n;/total := total + 1;/' "$dir/LoopSum.aum" ;;
     loopother) sed 's/sum_to(4)/sum_to(5)/' "$dir/LoopSum.aum" ;;
     loopbound) cat "$dir/LoopBound.aum" ;;
+    boolpick) cat "$dir/BoolPick.aum" ;;
     twostmt)
         sed 's/return (x + y);/let s: Int64 := x + y;\n        return s;/' "$dir/AddPair.aum"
         ;;
@@ -83,7 +86,7 @@ case $mode in
         printf 'module body AddPair is\n    function add_pair(x: Int64, y: Int64): Int64 is\n        return (x + ;\n    end;\nend module body.\n'
         ;;
     *)
-        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually|ifbody|ifother|ifchoose|ifchoose-swap|loopbody|loopwrong|loopother|loopbound)\n' "$mode" >&2
+        printf 'stub-generator: unknown mode: %s (clean|twostmt|mutant|cheat|broken|eventually|ifbody|ifother|ifchoose|ifchoose-swap|loopbody|loopwrong|loopother|loopbound|boolpick)\n' "$mode" >&2
         exit 2
         ;;
 esac

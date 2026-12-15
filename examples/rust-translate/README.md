@@ -12,7 +12,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap`, `loopbody`, `loopwrong`, `loopother`, `loopbound` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap`, `loopbody`, `loopwrong`, `loopother`, `loopbound`, `boolpick` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
 | `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
@@ -36,9 +36,10 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
 | `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
-| `BoolPick.rs` / `BoolPick.aum` | the behavioural `Bool` pair: a `bool`/`Bool` parameter and return, with `true`/`false` input tokens |
+| `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run` and the behavioural gate (`true`/`false` input tokens) |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
-| `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
+| `BoolParam.rs` | the G12.7 `bool`-parameter check: the reader counts it as a bool parameter instead of dropping it |
+| `U8Param.rs` | the G12.7 control: a `u8` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
 `AddPair.rs` has a Rust→CoreIR lowering in `../unfer/logos` (`rust_front`, M2 of
@@ -267,7 +268,13 @@ Row 67 runs that `Index`-bound reference through `run` and checks that the
 prompt names the reference's own signature and loop header; row 68 adds
 `--inputs` to that run so the behavioural gate runs too. Rows 69–70 add the
 behavioural gate's `Bool` parameter and `Bool` return: `true`/`false` input
-tokens and outputs, with a non-boolean token refused by parameter name.
+tokens and outputs, with a non-boolean token refused by parameter name. The
+MIR reader now counts `bool` parameters and a `bool` return too (row 16, a
+counted bool parameter; row 71, `BoolPick.rs` reading as `cmp_lt, cmp_gt, if`),
+and a `u8` parameter is the refusal control (row 72). Row 73 runs `BoolPick`
+through `run`: the MIR gate reads it in the fragment, the CPS gate verifies
+it, and the logos reference gate reports not covered because its lowering is
+still i64-only.
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -349,7 +356,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: seventy rows over the fixtures, no model involved
+# the whole selftest: seventy-three rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
