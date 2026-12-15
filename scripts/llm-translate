@@ -222,18 +222,46 @@ parse_run() {
 }
 
 prompt_text() { # feedback
-    local feedback=${1:-} rule shape call
+    local feedback=${1:-} rule shape call ref_header ref_loop
     if [ "$LOOP_REF" -eq 1 ]; then
+        # The target shape follows the reference module's own signature and
+        # loop header, so a reference with an `Index` parameter or another
+        # bound is described as it is, not as this script's first fixture.
+        ref_header=$(awk -v fn="$FUNCTION" '
+            $0 ~ ("^[ \t]*function[ \t]+" fn "\\(") {
+                s = $0
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                print s
+                exit
+            }
+        ' "$REFERENCE")
+        ref_loop=$(awk -v fn="$FUNCTION" '
+            !inside {
+                if ($0 ~ ("^[ \t]*function[ \t]+" fn "\\(")) inside = 1
+                next
+            }
+            /^[ \t]*end;[ \t]*$/ { exit }
+            /^[ \t]*(for|while)[ \t]/ {
+                s = $0
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                print s
+                exit
+            }
+        ' "$REFERENCE")
+        [ -n "$ref_header" ] || ref_header="function $FUNCTION(<parameters>): Int64 is"
+        [ -n "$ref_loop" ] || ref_loop="for i from A to B do"
         call="$FUNCTION(<literal>)"
         rule="- the body is one bounded finite-range \`for\` fold (\`for i from A to B do ... end for;\`)
   followed by \`return <expr>;\` — no \`while\`, no second loop, no call other
   than the one below;"
-        shape="    function $FUNCTION(n: Int64): Int64 is
+        shape="    $ref_header
         var total: Int64 := 0;
-        for i from 0 to 9 do
-            total := total + n;
+        $ref_loop
+            <the loop body statements>
         end for;
-        return total;
+        return <expr>;
     end;"
     elif [ "$BODY_GATE" = cps ]; then
         call="$FUNCTION(<literal>)"
@@ -1584,7 +1612,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Sixty-six rows, each a property of the loop rather than of a model: a missing
+# Sixty-eight rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1624,7 +1652,9 @@ cmd_behaviour() {
 # the exclusive range `0..10` (ten iterations, the same fold as `to 9`), with
 # a variable exclusive end refused rather than read as inclusive, and a
 # variable inclusive bound with an `Index` parameter in the behavioural gate
-# (a negative `Index` argument refused by name).
+# (a negative `Index` argument refused by name), and that loop through `run`
+# (the prompt follows the reference's signature and loop header, and
+# `run --inputs` also passes the behavioural gate).
 
 SELFTEST_FAIL=0
 
@@ -2243,7 +2273,7 @@ BEH_EOF
                 *"Unknown subcommand"*) has_loop_rust_cps=0 ;;
             esac
             if [ "$has_loop_rust_cps" -eq 0 ]; then
-                st_gap "rows 51-53, 58-62 and 64 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 51-53, 58-62, 64, 67 and 68 not made: this logos has no rust-cps subcommand"
             else
             # 51. M3: a counted Rust `for` lowers to the same finite-range
             #     fold the compiler emits for Austral's `for` loop (the
@@ -2323,6 +2353,45 @@ BEH_EOF
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
 
+            # 67. M3 `run` with an `Index`-bound loop reference: the prompt
+            #     follows the reference's own signature and loop header, and
+            #     the run verifies the candidate at the CPS lowering.
+            out=$("$SELF" run --rust "$loop_bound_rust" --function sum_to \
+                --reference "$loop_bound_ref" --candidate "$tmp/loopb-run.aum" \
+                --generator "$stub loopbound" --oracle "$tmp/absent-oracle" \
+                --prompt-out "$tmp/loopb-prompt.txt" \
+                --record "$tmp/loopb-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loopb-run.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loopb-run.json" \
+                && grep -q '"reference_gate": "equivalent (rust_front CPS vs Austral CPS)"' "$tmp/loopb-run.json" \
+                && grep -qF 'function sum_to(n: Int64, m: Index): Int64 is' "$tmp/loopb-prompt.txt" \
+                && grep -qF 'for i from 0 to m do' "$tmp/loopb-prompt.txt"; then
+                st_ok "run: an Index-bound loop reference is verified, and the prompt names its signature and loop header"
+            else
+                st_no "run: expected verified + prompt naming the reference signature and loop header (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+                [ -r "$tmp/loopb-prompt.txt" ] && sed 's/^/         /' "$tmp/loopb-prompt.txt" | head -n 25
+            fi
+
+            # 68. M3 `run --inputs` on that loop: the behavioural gate runs too,
+            #     with the `Index` bound taken from the non-negative inputs.
+            out=$("$SELF" run --rust "$loop_bound_rust" --function sum_to \
+                --reference "$loop_bound_ref" --candidate "$tmp/loopb-beh.aum" \
+                --generator "$stub loopbound" --inputs "1 9;4 4" \
+                --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loopb-beh.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loopb-beh.json" \
+                && grep -q '"behavioural_gate": "agreed on inputs: 1 9;4 4"' "$tmp/loopb-beh.json" \
+                && grep -q '"inputs": "1 9;4 4"' "$tmp/loopb-beh.json" \
+                && grep -q '"step_bound": "bounded finite-range fold' "$tmp/loopb-beh.json"; then
+                st_ok "run --inputs: the Index-bound loop run also passes the behavioural gate"
+            else
+                st_no "run --inputs: expected verified + behavioural_gate agreed for the loop (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
             # 58. M3 wired into `run`: a loop reference used to stop the run at
             #     the MIR read as a gap (row 15). The MIR gate is now recorded
             #     as not covered, the Rust side is read by rust-cps (the
@@ -2380,7 +2449,7 @@ BEH_EOF
             fi
             fi
         else
-            st_gap "rows 51-53, 58-62 and 64 not made: the compiler and logos are both needed"
+            st_gap "rows 51-53, 58-62, 64, 67 and 68 not made: the compiler and logos are both needed"
         fi
 
         # 54. M3 behavioural gate: the Rust `for` and the Austral `for`

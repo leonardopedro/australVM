@@ -12,7 +12,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap`, `loopbody`, `loopwrong`, `loopother`, `loopbound` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
 | `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
@@ -248,7 +248,7 @@ Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
 expects the refusal with both bodies shown. A `rust-cps` comparison needs both
 `logos` and `austral`; a missing either is exit 2, `[gap]`.
 
-M3 adds the finite-range loop (rows 51–53 and 58–62 and 64–66): a counted Rust
+M3 adds the finite-range loop (rows 51–53, 58–62 and 64–68): a counted Rust
 `for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
 `i <= 9`, body ending `i = i + 1;`) both lower to the same CPS body the
 compiler emits for the Austral `for i from 0 to 9` in `LoopSum.aum` — the two
@@ -261,6 +261,9 @@ exclusive range on the behavioural inputs. A variable inclusive bound is
 compared with the Austral `Index` reference (row 64), and the behavioural gate
 now takes `i64`/`Index` parameters too (row 65): `Index` arguments must be
 non-negative, and row 66 pins the refusal of a negative one by parameter name.
+Row 67 runs that `Index`-bound reference through `run` and checks that the
+prompt names the reference's own signature and loop header; row 68 adds
+`--inputs` to that run so the behavioural gate runs too.
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -342,7 +345,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: sixty-six rows over the fixtures, no model involved
+# the whole selftest: sixty-eight rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, sixty-six-row
+  shipped the loop and its gates for one fragment (`§12.1b`, sixty-eight-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3379,7 +3379,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a sixty-six-row
+`examples/rust-translate/` implement §12.3's loop and pass a sixty-eight-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3485,10 +3485,10 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — sixty-six rows, all `[pass]` on this host
-(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62 and 64 need the `../unfer` `logos`
-binary; rows 41–46, 51–53 and 58–62 also need `austral`; rows 47–49, 54–56, 63
-and 65 need `rustc` and `austral`, row 50 also needs `dnx-verify`, row 66 needs
+`scripts/llm-translate selftest` — sixty-eight rows, all `[pass]` on this host
+(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67 and 68 need the `../unfer` `logos`
+binary; rows 41–46, 51–53, 58–62 and 67 also need `austral`; rows 47–49, 54–56, 63,
+65 and 68 need `rustc` and `austral`, row 50 also needs `dnx-verify`, row 66 needs
 neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose):
 
@@ -3560,6 +3560,8 @@ on a host without them, and rows 32–33 name an absent one on purpose):
 | 64 | M3 `rust-cps`: a variable inclusive bound (`LoopBound.rs`, `for i in 0..=m`) lowers to the same CPS body as the Austral `for i from 0 to m` with `m: Index` (`LoopBound.aum`: `while (v4 <= v3)`) |
 | 65 | M3 behavioural gate with an `Index` parameter: `LoopBound.rs` (`i64` bound) and `LoopBound.aum` (`Index` bound) agree on `0 9;1 9;4 9;-3 4` (`0, 10, 40, -15` through `printLn`) |
 | 66 | M3 behavioural control: a negative `Index` argument (`4 -1`) is refused (exit 2) naming parameter `m` and the non-negative rule, before either side is built |
+| 67 | M3 `run` with the `Index`-bound loop reference: verified at the CPS lowering, the prompt names the reference's own signature `sum_to(n: Int64, m: Index): Int64` and loop header `for i from 0 to m do` |
+| 68 | M3 `run --inputs` on that loop: verified, and the record says `agreed on inputs: 1 9;4 4` with the bounded-fold `step_bound` |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3738,7 +3740,7 @@ that gate itself for such a reference. Step 5 — the behavioural gate — is no
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
 | M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **built 2026-12-15 for the bounded subset**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. The Rust→CoreIR half is on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name; it also lowers one `&mut i64` parameter as the returned `(i64, i64)` pair (`*x` reads the current value, `*x = EXPR;` rebinds it, a write inside an `if` arm is refused), and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's.   A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, including the tuple return and `&mut i64` pair (rows 38–40), and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The Rust→CPS half is `logos rust-cps` and `scripts/llm-translate rust-cps` (G12.10, rows 41–46): the Rust lowering's body text is compared with the compiler's own CPS body for the compiler-valid Austral reference (straight-line, expression `if`, `let`, tuple return, `&mut i64` pair; `let`-local names renamed on both sides), with a changed operator refused. The `run` loop still compares a human-written reference module and has not been run with a model |
-| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **built 2026-12-15 for the counted loop fragment**: `rust_front`'s CPS lowering (`rust-cps`) lowers a counted Rust `for i in A..=B` (and `A..B` with a positive integer literal end, folded to `B - 1`) and a bounded `while` (`let mut` counter declared before, guard `counter <= B`, body ending `counter = counter + 1;`) to the compiler's CPS shape for Austral's `for` (`LoopSum.aum`), compared after `let`-local renaming; a variable exclusive end is refused rather than read as inclusive, and a variable inclusive bound (`0..=m`) compares with the Austral `Index`-bound `for`; `behaviour` runs the same pairs on an input set and takes `Int64` and `Index` parameters (a negative `Index` argument is refused by name); `run` takes a loop reference through the CPS lowering gate with the Rust side read by `rust-cps` and the MIR gate recorded as not covered, and `coreir` still refuses a loop by name. Rows 51–66. |
+| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **built 2026-12-15 for the counted loop fragment**: `rust_front`'s CPS lowering (`rust-cps`) lowers a counted Rust `for i in A..=B` (and `A..B` with a positive integer literal end, folded to `B - 1`) and a bounded `while` (`let mut` counter declared before, guard `counter <= B`, body ending `counter = counter + 1;`) to the compiler's CPS shape for Austral's `for` (`LoopSum.aum`), compared after `let`-local renaming; a variable exclusive end is refused rather than read as inclusive, and a variable inclusive bound (`0..=m`) compares with the Austral `Index`-bound `for`; `behaviour` runs the same pairs on an input set and takes `Int64` and `Index` parameters (a negative `Index` argument is refused by name); `run` takes a loop reference through the CPS lowering gate with the Rust side read by `rust-cps` and the MIR gate recorded as not covered, its prompt names the reference's own signature and loop header, and `run --inputs` passes the behavioural gate for loops; `coreir` still refuses a loop by name. Rows 51–68. |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
 ### §12.5 Boundaries (enforced, not promised)
@@ -3848,7 +3850,11 @@ belongs here as `scripts/llm-translate` with its fixtures under
   behavioural gate. Row 64 adds a variable inclusive bound (`0..=m`) against
   the Austral `Index`-bound `for`; the behavioural gate now takes `Int64` and
   `Index` parameters (an `Index` argument must be non-negative, row 65, and a
-  negative one is refused by name, row 66). Rows 58–60 route a loop
+  negative one is refused by name, row 66). Row 67 routes that `Index`-bound
+  reference through `run`: the loop prompt now takes the target signature and
+  loop header from the reference module instead of a fixed example, and the
+  run verifies at the CPS lowering with no oracle; row 68 adds `--inputs` to
+  that run so the behavioural gate passes too. Rows 58–60 route a loop
   reference through `run`: the reference pair is compared by `rust-cps`, the
   MIR gate and closed-value gate are recorded as not covered, a changed loop
   candidate is refused, and a disagreeing loop reference pair stops the run
@@ -3919,9 +3925,11 @@ for `i64`/`Index` parameters and an `i64` return, with the output read from stdo
 through `printLn`, but no run here has passed `--inputs` with a model. M3's
 counted `for` (inclusive, or exclusive with a positive literal end) and bounded
 `while` lower in the Rust→CPS path to the compiler's finite-range loop and are
-checked by `rust-cps`, `behaviour` and `run` at the CPS lowering (rows 51–66); a
+checked by `rust-cps`, `behaviour` and `run` at the CPS lowering (rows 51–68); a
 variable exclusive end is refused and an `Index` parameter is covered by the
-behavioural gate on non-negative inputs; the CoreIR lowering, the net body gate and the MIR
+behavioural gate on non-negative inputs; the loop prompt follows the
+reference's own signature and loop header and `run --inputs` works for it; the
+CoreIR lowering, the net body gate and the MIR
 reader still refuse loops (so `run` records the MIR gate as not covered for a
 loop reference and reads the Rust side with `rust-cps`), and no model has been
 run on a loop, and
