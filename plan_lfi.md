@@ -1522,7 +1522,7 @@ Done (elevated, 2026-12-05):
   #0` returned `0x2222`). `effect` now decodes each one and returns a copy; the
   zero-register operands still write zero. Measured:
   `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **seventeen**
-  more encodings (thirty-two in all) against both a `br x5` and a `str x5,
+  more encodings (thirty-two in that change) against both a `br x5` and a `str x5,
   [x0]`, and `a_non_copy_arithmetic_is_not_read_as_a_copy` adds eleven near
   misses (`and`/`orr`/`lsl` with a different second register, a `csel` with
   different sources, a nonzero rotate, an `extr` whose second source is not
@@ -1537,6 +1537,29 @@ Done (elevated, 2026-12-05):
   **compared=44 clean=11 forbidden=31 leaves=2 skipped=3 mismatched=0** (33
   fixtures blinded) with the four aarch64 real cells still clean. The same L4
   shape check pins the four new mask lines and the five fixture names.
+- **L4 (the shifted-register zero sources are read too, 2026-12-15):** the
+  logical (shifted register) group is now decoded as one class (opc, N and the
+  shift), and the zero-register sources were still missed: `add`/`sub` with
+  Rm=xzr and a nonzero shift was a copy (the near-miss test had wrongly listed
+  `add x5, x21, xzr, lsl #1`), `add xd, xzr, xm` with zero shift copies xm, and
+  `orr`/`eor` with Rm=xzr copy xn whatever the shift while `orr`/`eor` with
+  Rn=xzr and a zero shift copy xm; `bic`/`bics` with Rm=xzr copy xn because
+  `~0` is all ones. Measured on the aarch64 host: `add x5, x21, xzr, lsl #1`,
+  `sub x5, x21, xzr, lsl #5`, `orr x5, x21, xzr, lsl #3`, `eor x5, x21, xzr`
+  and `bic x5, x21, xzr` all returned `0x1234` from `x21`, while `orn` returned
+  all ones and `and` with `xzr` returned zero. The alias test now holds
+  **forty-four** encodings and the near-miss test **twenty** (five added and
+  the misplaced `add ... lsl #1` moved to the aliases); `lfi-verify --selftest`
+  holds **51 cases (10 admitted, 41 refused)** with the fixtures
+  `branch-through-an-eor-copy-of-the-arena-base`,
+  `branch-through-a-shifted-zero-copy-of-the-arena-base`,
+  `store-through-a-bic-copy-of-the-arena-base` and
+  `store-through-an-extended-zero-copy-of-the-arena-base`. The crosscheck's
+  own decoder follows the same rules (including the optional shift tokens),
+  so `scripts/lfi-aarch64-crosscheck` reads **compared=48 clean=11
+  forbidden=35 leaves=2 skipped=3 mismatched=0** (37 fixtures blinded) with
+  the four aarch64 real cells still clean. The same L4 shape check pins the
+  new mask lines and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

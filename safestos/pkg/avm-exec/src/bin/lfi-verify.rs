@@ -432,6 +432,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-an-eor-copy-of-the-arena-base",
+            "aarch64",
+            // eor x5, x21, xzr; br x5
+            &[BTI_C, 0xCA1F_02A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-shifted-zero-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, xzr, lsl #1; br x5
+            &[BTI_C, 0x8B1F_06A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "store-through-a-conditional-select-copy-of-the-arena-base",
             "aarch64",
             // csel x5, x21, x21, eq; str x5, [x0]
@@ -528,6 +546,24 @@ fn fixtures() -> Vec<Fixture> {
             "aarch64",
             // ror x5, x21, #0; str x5, [x0]
             &[BTI_C, 0x93D5_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-bic-copy-of-the-arena-base",
+            "aarch64",
+            // bic x5, x21, xzr; str x5, [x0]
+            &[BTI_C, 0x8A3F_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-an-extended-zero-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, xzr, uxtx #3; str x5, [x0]
+            &[BTI_C, 0x8B3F_6EA5, 0xF900_0005],
             vec![],
             vec![],
             Expect::Refuse("contains a store of x"),

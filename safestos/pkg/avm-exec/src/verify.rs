@@ -672,43 +672,44 @@ fn effect(word: u32) -> Option<Effect> {
     }
     // Copies that are not spelled `mov`. The assembler accepts several
     // identities and an attacker can write their encodings directly, so each
-    // is decoded: ORR (shifted register) with zero shift and one source the
-    // zero register (`mov Xd, Xm`, its 32-bit form, `orr Xd, Xn, xzr`), an
-    // ADD/SUB with a zero immediate or a zero shifted/extended operand, and a
-    // bitfield move that extracts the whole register (`lsl`/`lsr`/`asr #0`,
-    // the full-width `ubfm`/`sbfm`/`bfm`). A zero source clears the
-    // destination instead of copying, because register 31 is `sp` in some of
-    // these forms and the zero register in others.
+    // is decoded: the logical shifted-register forms, an ADD/SUB with a zero
+    // immediate, shift or extended operand, and a bitfield move that extracts
+    // the whole register (`lsl`/`lsr`/`asr #0`, the full-width
+    // `ubfm`/`sbfm`/`bfm`). A zero source clears the destination instead of
+    // copying, because register 31 is `sp` in some of these forms and the
+    // zero register in others.
     let dst = (word & 0x1F) as usize;
-    if word & 0x7FE0_FC00 == 0x2A00_0000 {
+    // Logical (shifted register): opc is bits 30:29 (AND, ORR, EOR, ANDS), N
+    // in bit 21 inverts Rm (BIC/BICS/ORN/EON), and imm6 in bits 15:10 is the
+    // shift amount. Register 31 is the zero register, so a zero shifted by
+    // any amount is still zero, and any shift type by a zero amount is the
+    // identity.
+    if word & 0x1F00_0000 == 0x0A00_0000 {
+        let opc = (word >> 29) & 3;
+        let invert = word & 0x0020_0000 != 0;
         let rn = (word >> 5) & 0x1F;
         let rm = (word >> 16) & 0x1F;
-        if rn == 31 && rm == 31 {
-            return Some(Effect::Writes { dst });
-        }
-        if rn == 31 || rm == 31 {
-            let src = if rn == 31 { rm } else { rn };
+        let imm6 = (word >> 10) & 0x3F;
+        let src = match (opc, invert) {
+            // AND/ANDS copy xn when both operands are the same register and
+            // the shift is zero; a zero source writes zero.
+            (0 | 3, false) if rn == rm && imm6 == 0 && rn != 31 => Some(rn),
+            // BIC/BICS (`and` with inverted Rm) copy xn when Rm is the zero
+            // register, because ~0 is all ones.
+            (0 | 3, true) if rm == 31 && rn != 31 => Some(rn),
+            // ORR/EOR with Rm zero copy xn whatever the shift; with Rn zero
+            // they copy Rm when the shift is zero. `orr xd, xn, xn` with a
+            // zero shift is a copy too (an `eor` of a register with itself
+            // writes zero).
+            (1 | 2, false) if rm == 31 && rn != 31 => Some(rn),
+            (1 | 2, false) if rn == 31 && imm6 == 0 && rm != 31 => Some(rm),
+            (1, false) if rn == rm && imm6 == 0 && rn != 31 => Some(rn),
+            _ => None,
+        };
+        if let Some(src) = src {
             return Some(Effect::Copy {
                 dst,
                 src: src as usize,
-            });
-        }
-    }
-    // The logical shifted-register forms with one register in both operand
-    // positions (`and`/`ands`/`orr xd, xn, xn`, zero shift and no invert) copy
-    // xn; the zero-register pair computes zero. `orr` with a zero operand is
-    // the `mov` alias above.
-    if matches!(word & 0x7FE0_FC00, 0x0A00_0000 | 0x2A00_0000 | 0x6A00_0000) {
-        let rn = (word >> 5) & 0x1F;
-        let rm = (word >> 16) & 0x1F;
-        if rn == rm {
-            return Some(if rn == 31 {
-                Effect::Writes { dst }
-            } else {
-                Effect::Copy {
-                    dst,
-                    src: rn as usize,
-                }
             });
         }
     }
@@ -767,16 +768,18 @@ fn effect(word: u32) -> Option<Effect> {
             src: ((word >> 5) & 0x1F) as usize,
         });
     }
-    // ADD/SUB (shifted register) with a zero operand and zero shift. Register
-    // 31 is the zero register in this form; `sub` with a zero *first* operand
-    // is a negation, not a copy.
-    if word & 0x5FE0_FC00 == 0x0B00_0000 || word & 0x5FE0_FC00 == 0x4B00_0000 {
+    // ADD/SUB (shifted register). Register 31 is the zero register in this
+    // form, so Rm=31 adds/subtracts zero whatever the shift, and for ADD a
+    // zero Rn leaves Rm when the shift amount is zero. `sub` with a zero
+    // *first* operand is a negation, not a copy.
+    if word & 0x1F20_0000 == 0x0B00_0000 {
         let rn = (word >> 5) & 0x1F;
         let rm = (word >> 16) & 0x1F;
         let add = word & 0x4000_0000 == 0;
+        let imm6 = (word >> 10) & 0x3F;
         let src = if rm == 31 {
             Some(rn)
-        } else if add && rn == 31 {
+        } else if add && rn == 31 && imm6 == 0 {
             Some(rm)
         } else {
             None
@@ -1329,7 +1332,12 @@ mod tests {
             0x8B1F_02A5,    // add x5, x21, xzr
             0x0B1F_02A5,    // add w5, w21, wzr
             0xCB1F_02A5,    // sub x5, x21, xzr
+            0x8B1F_06A5,    // add x5, x21, xzr, lsl #1
+            0x8B5F_0AA5,    // add x5, x21, xzr, lsr #2
+            0xCB1F_16A5,    // sub x5, x21, xzr, lsl #5
             0x8B3F_62A5,    // add x5, x21, xzr, uxtx #0
+            0x8B3F_6EA5,    // add x5, x21, xzr, uxtx #3
+            0x8B15_03E5,    // add x5, xzr, x21
             0xD340_FEA5,    // lsr x5, x21, #0
             0x5300_7EA5,    // lsr w5, w21, #0
             0x9340_FEA5,    // asr x5, x21, #0
@@ -1338,6 +1346,13 @@ mod tests {
             0xEA15_02A5,    // ands x5, x21, x21
             0xAA15_02A5,    // orr x5, x21, x21
             0x2A15_02A5,    // orr w5, w21, w21
+            0xAA1F_0EA5,    // orr x5, x21, xzr, lsl #3
+            0xAADF_1EA5,    // orr x5, x21, xzr, ror #7
+            0xCA1F_02A5,    // eor x5, x21, xzr
+            0xCA1F_12A5,    // eor x5, x21, xzr, lsl #4
+            0xCA15_03E5,    // eor x5, xzr, x21
+            0x8A3F_02A5,    // bic x5, x21, xzr
+            0xEA3F_02A5,    // bics x5, x21, xzr
             0x9ADF_22A5,    // lsl x5, x21, xzr
             0x9ADF_26A5,    // lsr x5, x21, xzr
             0x9ADF_2AA5,    // asr x5, x21, xzr
@@ -1389,11 +1404,12 @@ mod tests {
 
     /// Words that only look like a copy are not one: a nonzero immediate, a
     /// negation (`sub x5, xzr, x21`), an `and`/`orr` with a different second
-    /// register, a nonzero shift, a `csel` with different sources, a
-    /// conditional select that computes a different value (`csinc`/`csinv`),
-    /// a zero-producing `eor`/`bic`, and a move of the zero register itself
-    /// all leave the destination without a named origin, so the branch stays
-    /// admitted.
+    /// register, a nonzero shift of a nonzero source, an `orn` that computes
+    /// all ones, an `and` with a zero source that computes zero, a `csel`
+    /// with different sources, a conditional select that computes a different
+    /// value (`csinc`/`csinv`), a zero-producing `eor`/`bic`, and a move of
+    /// the zero register itself all leave the destination without a named
+    /// origin, so the branch stays admitted.
     #[test]
     fn a_non_copy_arithmetic_is_not_read_as_a_copy() {
         for word in [
@@ -1401,7 +1417,11 @@ mod tests {
             0xCB15_03E5,    // sub x5, xzr, x21 (neg)
             0xAA00_02A5,    // orr x5, x21, x0
             0xAA1F_03E5,    // mov x5, xzr
-            0x8B1F_06A5,    // add x5, x21, xzr, lsl #1
+            0x8B15_07E5,    // add x5, xzr, x21, lsl #1
+            0xCA15_07E5,    // eor x5, xzr, x21, lsl #1
+            0xAA15_07E5,    // orr x5, xzr, x21, lsl #1
+            0xAA3F_02A5,    // orn x5, x21, xzr (all ones)
+            0x8A1F_02A5,    // and x5, x21, xzr (zero)
             0x8A14_02A5,    // and x5, x21, x20
             0xAA14_02A5,    // orr x5, x21, x20
             0x9AD4_22A5,    // lsl x5, x21, x20

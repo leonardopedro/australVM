@@ -198,27 +198,46 @@ disassemble() {
             # both sources the same register. A zero source writes no
             # provenance.
             copy_dst = ""; copy_src = ""
-            if (m == "mov" && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+$/) {
+            # An optional shift after a three-operand form prints as two more
+            # tokens (`lsl`, `#3`); only an explicit nonzero amount is a shift.
+            shift_zero = 1
+            if ($(k + 4) ~ /^(lsl|lsr|asr|ror)$/ &&
+                !($(k + 5) == "#0" || $(k + 5) == "#0x0")) shift_zero = 0
+            if (m == "mov" && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,?$/) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-            } else if (m == "orr" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 2) ~ /^[xw][0-9]+,$/ || zero($(k + 2))) &&
-                       ($(k + 3) ~ /^[xw][0-9]+$/ || zero($(k + 3)))) {
-                if (zero($(k + 2)) && !zero($(k + 3))) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 3)) }
-                else if (zero($(k + 3)) && !zero($(k + 2))) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 2)) }
-                else if (regof($(k + 2)) == regof($(k + 3))) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 2)) }
-            } else if (m ~ /^(and|ands)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ &&
-                       $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+$/ &&
-                       regof($(k + 2)) == regof($(k + 3))) {
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m ~ /^(and|ands|orr|eor|bic|bics)$/ &&
+                       $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)))) {
+                if ((m == "and" || m == "ands") &&
+                    regof($(k + 2)) == regof($(k + 3)) && shift_zero &&
+                    !zero($(k + 2))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                } else if ((m == "bic" || m == "bics") && zero($(k + 3)) &&
+                           !zero($(k + 2))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                } else if ((m == "orr" || m == "eor") && zero($(k + 3)) &&
+                           !zero($(k + 2))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                } else if ((m == "orr" || m == "eor") && zero($(k + 2)) &&
+                           !zero($(k + 3)) && shift_zero) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
+                } else if (m == "orr" && regof($(k + 2)) == regof($(k + 3)) &&
+                           shift_zero && !zero($(k + 2))) {
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                }
             } else if (m == "csel" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
                        $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+,$/ &&
                        regof($(k + 2)) == regof($(k + 3))) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-            } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/) {
-                if ($(k + 3) == "#0" || $(k + 3) == "#0x0" || zero($(k + 3))) {
+            } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)) || $(k + 3) ~ /^#0x?0?,?$/)) {
+                if ($(k + 3) ~ /^#0x?0?,?$/) {
                     copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
                 } else if ((m == "add" || m == "adds") && zero($(k + 2))) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
+                    if (shift_zero) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 3)) }
+                } else if (zero($(k + 3))) {
+                    # Rm zero: the shifted operand is zero whatever the shift.
+                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
                 }
             } else if (m ~ /^(lsl|lsr|asr|ror)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ && ($(k + 3) == "#0" || $(k + 3) == "#0x0" || zero($(k + 3)))) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
