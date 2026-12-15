@@ -1516,23 +1516,27 @@ Done (elevated, 2026-12-05):
   x21 reach a branch or a store admitted: `and`/`ands`/`orr xd, xn, xn` (the
   same register in both operands, 32- and 64-bit), the variable shifts
   `lsl`/`lsr`/`asr`/`ror` with the zero register as the count, `csel xd, xn,
-  xn, cond` (both sources the same register), and `extr xd, xn, xn, #0` (the
-  assembler spells it `ror #0`). `effect` now decodes each one and returns a
-  copy; the zero-register operands still write zero. Measured:
-  `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **fifteen** more
-  encodings (thirty in all) against both a `br x5` and a `str x5, [x0]`, and
-  `a_non_copy_arithmetic_is_not_read_as_a_copy` adds nine near misses
-  (`and`/`orr`/`lsl` with a different second register, a `csel` with different
-  sources, a nonzero rotate, `csinv`/`csinc`, and the zero-producing `bic`/
-  `eor`); `lfi-verify --selftest` holds **46 cases (10 admitted, 36 refused)**
+  xn, cond` (both sources the same register), and `extr xd, xn, xm, #0` (which
+  copies the second source `xm` whatever `xn` is; `ror #0` is the
+  same-register spelling — measured on the aarch64 host: `extr x5, x20, x21,
+  #0` returned `0x2222`). `effect` now decodes each one and returns a copy; the
+  zero-register operands still write zero. Measured:
+  `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **seventeen**
+  more encodings (thirty-two in all) against both a `br x5` and a `str x5,
+  [x0]`, and `a_non_copy_arithmetic_is_not_read_as_a_copy` adds eleven near
+  misses (`and`/`orr`/`lsl` with a different second register, a `csel` with
+  different sources, a nonzero rotate, an `extr` whose second source is not
+  x21 or whose lsb is nonzero, `csinv`/`csinc`, and the zero-producing `bic`/
+  `eor`); `lfi-verify --selftest` holds **47 cases (10 admitted, 37 refused)**
   with the fixtures `branch-through-a-logical-copy-of-the-arena-base`,
+  `branch-through-an-extract-copy-of-the-arena-base`,
   `store-through-a-conditional-select-copy-of-the-arena-base`,
   `store-through-a-variable-shift-copy-of-the-arena-base` and
   `store-through-a-rotate-copy-of-the-arena-base`. The crosscheck's own
   decoder follows the same forms, so `scripts/lfi-aarch64-crosscheck` reads
-  **compared=43 clean=11 forbidden=30 leaves=2 skipped=3 mismatched=0** (32
+  **compared=44 clean=11 forbidden=31 leaves=2 skipped=3 mismatched=0** (33
   fixtures blinded) with the four aarch64 real cells still clean. The same L4
-  shape check pins the four new mask lines and the four fixture names.
+  shape check pins the four new mask lines and the five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

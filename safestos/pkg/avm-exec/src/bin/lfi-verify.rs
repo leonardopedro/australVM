@@ -423,6 +423,15 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-an-extract-copy-of-the-arena-base",
+            "aarch64",
+            // extr x5, x20, x21, #0 (copies x21, the second source); br x5
+            &[BTI_C, 0x93D5_0285, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "store-through-a-conditional-select-copy-of-the-arena-base",
             "aarch64",
             // csel x5, x21, x21, eq; str x5, [x0]

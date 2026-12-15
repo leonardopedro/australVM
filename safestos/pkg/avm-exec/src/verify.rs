@@ -747,22 +747,16 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
-    // `extr xd, xn, xm, #0` (the assembler spells it `ror #0`) with both
-    // sources the same register extracts the whole register, so it copies xn.
+    // `extr xd, xn, xm, #0` extracts the whole low register of the pair, so it
+    // copies xm whatever xn is (`ror #0` is the same when both are the same).
     // N must match the width (sf) and the lsb must be 0.
     if (word & 0x7FE0_FC00) == (0x1380_0000 | (((word >> 31) & 1) << 22)) {
-        let rn = (word >> 5) & 0x1F;
-        let rm = (word >> 16) & 0x1F;
-        if rn == rm {
-            return Some(if rn == 31 {
-                Effect::Writes { dst }
-            } else {
-                Effect::Copy {
-                    dst,
-                    src: rn as usize,
-                }
-            });
-        }
+        let rm = ((word >> 16) & 0x1F) as usize;
+        return Some(if rm == 31 {
+            Effect::Writes { dst }
+        } else {
+            Effect::Copy { dst, src: rm }
+        });
     }
     // ADD/SUB (immediate) with a zero immediate (`add`, `adds`, `sub`, `subs`,
     // with or without the `lsl #12` shift). Rn=31 is `sp` here, so copying it
@@ -1318,8 +1312,8 @@ mod tests {
     /// register operand is zero, the full-width bitfield moves (which print as
     /// `lsl`/`lsr`/`asr #0`), the logical forms with the same register in both
     /// operands (`and`/`ands`/`orr xd, xn, xn`), the variable shifts by zero,
-    /// `csel` with both sources the same register, and `ror #0` (`extr` with
-    /// both sources the same register). Each encoding is assembled with
+    /// `csel` with both sources the same register, and `extr`/`ror #0`
+    /// (which copies the second source, whatever the first is). Each encoding is assembled with
     /// `aarch64-linux-gnu-as` and read back with `objdump`.
     #[test]
     fn a_copy_alias_is_followed_to_a_branch_and_a_store() {
@@ -1354,6 +1348,8 @@ mod tests {
             0x1A95_12A5,    // csel w5, w21, w21, ne
             0x93D5_02A5,    // ror x5, x21, #0
             0x1395_02A5,    // ror w5, w21, #0
+            0x93D5_0285,    // extr x5, x20, x21, #0
+            0x1395_0285,    // extr w5, w20, w21, #0
         ];
         for alias in aliases {
             // alias; br x5
@@ -1411,6 +1407,8 @@ mod tests {
             0x9AD4_22A5,    // lsl x5, x21, x20
             0x9A94_02A5,    // csel x5, x21, x20, eq
             0x93D5_06A5,    // ror x5, x21, #1
+            0x93D4_02A5,    // extr x5, x21, x20, #0 (second source is x20)
+            0x93D5_1285,    // extr x5, x20, x21, #4 (nonzero lsb)
             0xDA95_02A5,    // csinv x5, x21, x21, eq
             0x9A95_06A5,    // csinc x5, x21, x21, eq
             0x8A35_02A5,    // bic x5, x21, x21 (zero)

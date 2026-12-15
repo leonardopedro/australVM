@@ -222,6 +222,12 @@ disassemble() {
                 }
             } else if (m ~ /^(lsl|lsr|asr|ror)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ && ($(k + 3) == "#0" || $(k + 3) == "#0x0" || zero($(k + 3)))) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m == "extr" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 4) == "#0" || $(k + 4) == "#0x0")) {
+                # `extr xd, xn, xm, #0` extracts the low register, which is the
+                # second source (the third operand), whatever the first is.
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
             }
             if (copy_dst != "") {
                 if (copy_src == "x21" || copy_src == "x18") copy[copy_dst] = copy_src
