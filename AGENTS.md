@@ -941,7 +941,7 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   still green. One full gate run.
 - `scripts/w3-drift-controls` — one case for each of the thirteen checks the
   census classified `copy`, plus the certification run with an approval present
-  (`<case>`, `--list`, `all`, `-j N`); 21 cases: Phase D's two
+  (`<case>`, `--list`, `all`, `-j N`); 22 cases: Phase D's two
   trust splits and its four coverage/vocabulary claims, the W8 hypothesis pin,
   the `clif_step` vocabulary and pinned citations, the witness's axiom table, the
   memsafe edge census, the Liquid golden, the refinement's certificate with an
@@ -956,7 +956,12 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   must read `[gap]` with the run still exiting 0 — otherwise every control above
   that needs a green baseline is unrunnable on a host without them; added in
   `4c7fce429`, dropped from `CASES` by a later edit, and restored on 2026-12-12 so
-  `--list` and this paragraph agree), and `pinned-export-gap` (the
+  `--list` and this paragraph agree), `why3-prover-gap` (the same absent-tool
+  branch for Why3's prover: `alt-ergo` is taken out of `PATH` through a shim
+  that keeps its sibling entries, and the four checks that need it — the
+  extraction pins, the A1 band, the LFI CPS gate proof and the Liquid golden
+  parse check — must read `[gap]` with the run still exiting 0), and
+  `pinned-export-gap` (the
   mirror case: the certificate's recorded `-- Kernel export` digest is zeroed in
   a scratch `mm0/` copy, so the four checks that read the sibling `unfer`
   fixture must become `[gap]` with the run still exiting 0 and the digest it

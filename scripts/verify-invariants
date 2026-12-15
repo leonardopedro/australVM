@@ -4392,12 +4392,25 @@ if command -v why3 >/dev/null 2>&1; then
     for mlw in "$repo_root"/lib/liquid/golden/*.mlw; do
         [ -e "$mlw" ] || continue
         name="$(basename "$mlw")"
+        # Why3 without its prover exits before reading the file, so the
+        # syntax-error branch below would be silent and the check would record
+        # a pass for a file the prover never parsed. That is an unavailable
+        # toolchain, not evidence the file parses -- report a gap, matching the
+        # gate's other alt-ergo checks (which guard on `command -v alt-ergo`)
+        # and the fold block's z3 treatment below.
+        if ! command -v alt-ergo >/dev/null 2>&1; then
+            gap "Liquid golden $name parses under Why3 (alt-ergo not on PATH)"
+            continue
+        fi
         # Exit 0 = all goals proved, 1 = unproved goals, 2 = unknown. Anything
         # else -- and specifically a parse failure -- is the real signal here.
         out="$(why3 prove -P alt-ergo "$mlw" 2>&1)"
+        # A prover why3 has not configured never reaches the file either.
         # `check` owns the pass/fail bookkeeping; reporting the offending line
         # here keeps the diagnostic useful without double-counting the failure.
-        if printf '%s' "$out" | grep -q "syntax error"; then
+        if printf '%s' "$out" | grep -qE "No prover|cannot find|No such file|not found"; then
+            gap "Liquid golden $name parses under Why3 (alt-ergo not configured for why3)"
+        elif printf '%s' "$out" | grep -q "syntax error"; then
             echo "  [detail] $name does not parse under Why3:" >&2
             printf '%s\n' "$out" | grep "syntax error" | head -2 >&2
             check "Liquid golden $name parses under Why3" false

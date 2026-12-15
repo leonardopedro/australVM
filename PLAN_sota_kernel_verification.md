@@ -1132,7 +1132,7 @@ the artifact, so `mm0-c` checks them too.
   `scripts/w3-drift-controls` is those thirteen controls under one entry point
   (`<case>`, `--list`, or `all`), plus `cert-approved` for the digest the
   certificate's approval citation carries — fourteen cases then (`--list`
-  reports 21 today). Each case builds a
+  reports 22 today). Each case builds a
   scratch copy, drifts one claim in it, runs the whole gate with the read-only
   override that points at the copy, and requires exit 1 with the expected
   `[FAIL]` line — and the `[pass]` lines that must not move. Since 2026-11-19
@@ -1195,7 +1195,7 @@ the artifact, so `mm0-c` checks them too.
   2x because a single gate run is itself mostly serial, and every case still
   holds under `-j 2` (the same 14 `holds` as at `-j 1`), which is the check that
   the cases really are independent: own scratch tree, own `TMPDIR`, repository
-  read-only. The set has grown since: `--list` reports 21 cases, and the whole
+  read-only. The set has grown since: `--list` reports 22 cases, and the whole
   21-case sweep in one command at `-j 1` on 2026-12-13 (`09a4f16b3`) is the
   `2026-12-13\t09a4f16b3\t1\t21\t17615\t838\t21/21\t0\theld` row — 838 s per
   case, all 21 held. That row is the current figure; the 62m43s/44m9s pair is
@@ -1303,7 +1303,7 @@ the artifact, so `mm0-c` checks them too.
   | `PC02: word.mm0 + word.mm1 accepted, clamp bounds and map laws proved` | tool | runs `mm0-rs` + `mm0-c`; a missing toolchain is the failure mode observed so far |
   | `W5: the binary note is silent when the binary is newest, and names the newer source` | control | a scratch source/binary pair is stamped both ways on every run and the note must be empty in one and name the newer source in the other |
   | `W5: the staleness note is silent when the artifact is newest, and names the newer binary` | control | a scratch artifact/binary pair is stamped both ways on every run and the note must be empty in one and name the file in the other |
-  | `Liquid golden $name parses under Why3` | tool | needs `why3`; the `.mlw` copy is the driftable data |
+  | `Liquid golden $name parses under Why3` | tool | needs `why3` + `alt-ergo`; an absent prover is a `[gap]`, not a pass; the `.mlw` copy is the driftable data |
   | `Liquid golden $name type-checks under Why3` | tool | needs `why3` |
   | `Liquid golden vc-fold-premises.mlw proves in full under z3` | tool | needs `why3` + `z3` |
   | `Liquid subset extraction matches its pinned golden` | control | `scripts/w3-drift-controls liquid-golden` appends a line to an `AUSTRALVM_LIQUID_GOLDEN` copy and the diff refuses it; the one case conditional on the shell — the gate guards that check on `command -v why3`, so a prover-less shell reports `[gap] … not covered in this shell` rather than a false hold |
