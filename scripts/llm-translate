@@ -1501,7 +1501,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Fifty rows, each a property of the loop rather than of a model: a missing
+# Fifty-seven rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1531,7 +1531,10 @@ cmd_behaviour() {
 # `(i64, i64)` return and the `&mut i64` pair compared through `coreir`, with a
 # swapped pair refused), and the Rust->CPS lowering against the compiler on the
 # same function (`rust-cps`: straight-line, expression if, let, tuple return
-# and the `&mut i64` pair, with a changed operator refused).
+# and the `&mut i64` pair, with a changed operator refused), and M3's loop rows
+# (a Rust `for` and a bounded `while` lowered to the compiler's finite-range
+# loop, a changed body refused, the behavioural gate agreeing and its control
+# refusing, and the structural gate still refusing loops by name).
 
 SELFTEST_FAIL=0
 
@@ -1568,6 +1571,9 @@ cmd_selftest() {
     local if_expr="$fixtures/IfExpr.aum"
     local let_rust="$fixtures/LetSum.rs"
     local let_ref="$fixtures/LetSum.aum"
+    local loop_for_rust="$fixtures/LoopFor.rs"
+    local loop_while_rust="$fixtures/LoopWhile.rs"
+    local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -1599,6 +1605,9 @@ cmd_selftest() {
     [ -r "$if_expr" ] || die 2 "missing fixture: $if_expr"
     [ -r "$let_rust" ] || die 2 "missing fixture: $let_rust"
     [ -r "$let_ref" ] || die 2 "missing fixture: $let_ref"
+    [ -r "$loop_for_rust" ] || die 2 "missing fixture: $loop_for_rust"
+    [ -r "$loop_while_rust" ] || die 2 "missing fixture: $loop_while_rust"
+    [ -r "$loop_ref" ] || die 2 "missing fixture: $loop_ref"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -2131,6 +2140,103 @@ BEH_EOF
             fi
         fi
 
+        # 51-53 and 57 need the logos binary from ../unfer (rows 51-53 also need
+        # the compiler; 54-56 are behavioural and need only rustc and austral).
+        if [ -x "$austral" ] && find_logos >/dev/null 2>&1; then
+            local loop_rust_cps_probe has_loop_rust_cps=1
+            loop_rust_cps_probe=$("$(find_logos)" rust-cps 2>&1 || true)
+            case "$loop_rust_cps_probe" in
+                *"Unknown subcommand"*) has_loop_rust_cps=0 ;;
+            esac
+            if [ "$has_loop_rust_cps" -eq 0 ]; then
+                st_gap "rows 51-53 not made: this logos has no rust-cps subcommand"
+            else
+            # 51. M3: a counted Rust `for` lowers to the same finite-range
+            #     fold the compiler emits for Austral's `for` loop (the
+            #     loop variable, the bound temporaries, and the appended
+            #     increment), compared after `let`-local renaming.
+            out=$("$SELF" rust-cps --rust "$loop_for_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopFor.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a counted for lowers to the compiler's finite-range loop"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 52. M3: a bounded Rust `while` (a mutable counter, guard
+            #     `counter <= END`, body ending `counter = counter + 1;`)
+            #     lowers to the same finite-range fold as the `for` above.
+            out=$("$SELF" rust-cps --rust "$loop_while_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopWhile.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a bounded while lowers to the same finite-range loop"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 53. The control: a changed loop body is a different CPS body,
+            #     reported with both sides shown.
+            sed 's/total := total + n;/total := total + 1;/' "$loop_ref" > "$tmp/loop-wrong.aum"
+            out=$("$SELF" rust-cps --rust "$loop_for_rust" --austral "$tmp/loop-wrong.aum" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*LoopFor.rs: sum_to lowers to a different CPS body' \
+                && printf '%s' "$out" | grep -q 'austral: .*(v1 + 1)'; then
+                st_ok "rust-cps control: a changed loop body is a different CPS body, with both shown"
+            else
+                st_no "rust-cps control: expected exit 1 naming (v1 + 1) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+            fi
+        else
+            st_gap "rows 51-53 not made: the compiler and logos are both needed"
+        fi
+
+        # 54. M3 behavioural gate: the Rust `for` and the Austral `for`
+        #     print the same results on the input set.
+        out=$("$SELF" behaviour --rust "$loop_for_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopFor.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the Rust for and the Austral for agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 55. M3 behavioural gate for the bounded `while`: it lowers and
+        #     runs as the same fold, so the outputs must match too.
+        out=$("$SELF" behaviour --rust "$loop_while_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhile.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the bounded while and the Austral for agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 56. M3 behavioural control: a reference one iteration short is
+        #     a counterexample on input 1 (Rust 10, Austral 9).
+        sed 's/for i from 0 to 9 do/for i from 0 to 8 do/' "$loop_ref" > "$tmp/loop-short.aum"
+        out=$("$SELF" behaviour --rust "$loop_for_rust" --austral "$tmp/loop-short.aum" --function sum_to \
+            --inputs "1;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*LoopFor.rs: sum_to differs on the input set' \
+            && printf '%s' "$out" | grep -q 'input 1: rust 10, austral 9'; then
+            st_ok "behaviour control: a loop one iteration short is a counterexample"
+        else
+            st_no "behaviour control: expected exit 1 naming input 1: rust 10, austral 9 (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 27-31, 34-35 and 38-40 need the logos binary from ../unfer: the Rust->CoreIR lowering
         # lives there (`logos iso-rust`) and no other tool lowers the Rust side.
         local logos_bin=${UNFER_LOGOS_BIN:-} cand
@@ -2308,6 +2414,30 @@ BEH_EOF
                     st_no "rust-cps control: expected exit 1 naming return (x - y) (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
+            fi
+
+            if [ -x "$austral" ]; then
+                # 57. M3 keeps the structural gate refusing loops: the CoreIR
+                #     lowering is not widened by the CPS loop lowering and names
+                #     the loop keyword it refuses.
+                cat > "$tmp/for-structure.rs" <<'RS_EOF'
+pub fn sum_to(n: i64) -> i64 {
+    for i in 0..=9 {
+        return n;
+    }
+    0
+}
+RS_EOF
+                out=$("$SELF" coreir --rust "$tmp/for-structure.rs" --austral "$loop_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`for` is a keyword the fragment does not lower'; then
+                    st_ok "coreir control: the structural gate still refuses a loop and names it"
+                else
+                    st_no "coreir control: expected exit 2 naming the refused `for` keyword (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+            else
+                st_gap "row 57 not made: the compiler is needed for the structural control"
             fi
 
             # 30. G12.10 wired into `run`: before the generator is called, the

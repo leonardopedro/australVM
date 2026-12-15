@@ -32,6 +32,8 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `BumpMutCps.aum` | the same pair as a compiler-valid union, for the `rust-cps` differential |
 | `MutWrong.rs` | the G12.7 control: a second `&mut` parameter the reader refuses as `parameter` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
+| `LoopFor.rs` / `LoopWhile.rs` | the M3 loop fixtures: a counted `for i in 0..=9` and a bounded `while` that must lower to the same finite-range fold |
+| `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
@@ -241,6 +243,16 @@ Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
 expects the refusal with both bodies shown. A `rust-cps` comparison needs both
 `logos` and `austral`; a missing either is exit 2, `[gap]`.
 
+M3 adds the finite-range loop (rows 51–53): a counted Rust
+`for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
+`i <= 9`, body ending `i = i + 1;`) both lower to the same CPS body the
+compiler emits for the Austral `for i from 0 to 9` in `LoopSum.aum` — the two
+bound temporaries, the loop variable, `while (i <= end)` with the increment
+appended, and a temporary per assignment. Row 53 changes the loop body in the
+reference and requires the refusal with both bodies shown. The CoreIR
+lowering is not widened: `coreir` still refuses a loop and names the keyword
+(row 57).
+
 ## The CPS pair (G12.9)
 
 The net layer refuses an `if` body (row 10), so the CPS lowering is the only
@@ -315,7 +327,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: fifty rows over the fixtures, no model involved
+# the whole selftest: fifty-seven rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -348,5 +360,7 @@ field reads `not covered — no --inputs given`, because no sample set was named
 with `--inputs` it reads `agreed on inputs: ...` and `inputs` holds the set.
 The output channel is Pervasive `printLn` to stdout (G12.8): selftest rows 47–50
 pin an agreeing input set, a differing one, both sides stopping, and the record
-fields through `run`. The trap pair also compares a stop and a message, not a
-value.
+fields through `run`. Rows 54–56 do the same for M3's loops: the Rust `for`
+and the bounded `while` agree with the Austral `for` on `0;1;4;-3`, and a
+reference one iteration short is refused with `input 1: rust 10, austral 9`.
+The trap pair also compares a stop and a message, not a value.
