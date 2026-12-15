@@ -342,10 +342,12 @@ jobs:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
         run: nix develop -c bash ./examples/nix-pkg/run.sh
 
-      # §12's translation loop had no CI job: its twenty-six-row selftest was
+      # §12's translation loop had no CI job: its thirty-row selftest was
       # hand-run only, so the gates that decide whether a generated candidate is
       # accepted could regress green. It needs exactly what this job already built — the
-      # `austral` from `make bridge` and the pinned `dnx-verify` — and its
+      # `austral` from `make bridge`, the pinned `dnx-verify`, and the sibling
+      # `logos` binary from the build step above (rows 27-29 compare the Rust
+      # lowering through it; without it they report `[gap]`) — and its
       # fixture generator is a stub, so no model and no credential is involved.
       # A host missing either binary reports rows 2-6 as `[gap]` and still exits
       # 0, so a green step here also means the oracle was found; the last line
@@ -359,6 +361,7 @@ jobs:
       - name: §12 translation loop selftest (stub generator)
         env:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
+          UNFER_LOGOS_BIN: ${{ github.workspace }}/../unfer/target/release/logos
         run: |
           set +e
           out=$(nix develop -c bash -c '

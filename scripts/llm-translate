@@ -23,6 +23,7 @@
 #                            [--message TEXT]
 #   scripts/llm-translate mir --rust FILE [--function NAME] [--rustc PATH]
 #   scripts/llm-translate cps --reference FILE --candidate FILE --function NAME
+#   scripts/llm-translate coreir --rust FILE --austral FILE --function NAME
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
@@ -1001,9 +1002,73 @@ cmd_mir() {
     return 0
 }
 
+# ── coreir ──────────────────────────────────────────────────────────────────
+#
+# M2's differential check on the same source: the Rust reference is not only
+# named from its MIR (G12.7) but lowered, and its CoreIR normal form is
+# compared with the Austral reference's. The Rust front end lives in
+# `../unfer/logos` (`rust_front`); `logos iso-rust` lowers both sides through
+# their own front ends and compares them by UNF hash plus the isomorphism
+# witness. No logos binary (`UNFER_LOGOS_BIN`, else
+# `../unfer/target/{release,debug}/logos`) is a gap: nothing was compared.
+# Exit 0: same normal form. 1: different. 2: no binary, or a source outside the
+# fragment of its front end.
+
+cmd_coreir() {
+    local rust='' austral='' function=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral reference: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+
+    local logos=${UNFER_LOGOS_BIN:-} cand
+    if [ -n "$logos" ]; then
+        [ -x "$logos" ] || gap "UNFER_LOGOS_BIN=$logos is not executable"
+    else
+        for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+            if [ -x "$cand" ]; then
+                logos=$cand
+                break
+            fi
+        done
+        [ -n "$logos" ] || gap "no logos binary: the Rust->CoreIR lowering cannot run (set UNFER_LOGOS_BIN)"
+    fi
+
+    local out rc line
+    out=$("$logos" iso-rust "$rust" "$austral" --entry "$function" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        gap "logos could not lower the pair: $out"
+    fi
+    line=$(printf '%s\n' "$out" | head -n 1)
+    local fn eq verified unf_rust unf_aust witness sym_rust sym_aust
+    IFS=$'\t' read -r fn eq verified unf_rust unf_aust witness sym_rust sym_aust <<< "$line"
+    if [ "$rc" -eq 0 ] && [ "$eq" = true ] && [ "$verified" = true ]; then
+        printf '[pass] %s: %s lowers to the same normal form as in %s: %s (unf %s, witness %s)\n' \
+            "$rust" "$function" "$austral" "$sym_rust" "$unf_rust" "$witness"
+        return 0
+    fi
+    printf '[FAIL] %s: %s lowers to a different normal form than in %s\n' \
+        "$rust" "$function" "$austral"
+    printf '       rust:    %s  unf %s\n' "$sym_rust" "$unf_rust"
+    printf '       austral: %s  unf %s\n' "$sym_aust" "$unf_aust"
+    return 1
+}
+
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Twenty-six rows, each a property of the loop rather than of a model: a missing
+# Thirty rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1020,7 +1085,10 @@ cmd_mir() {
 # rather than refused by the net layer, with a candidate whose `main` differs
 # refused through `run` and not only through the `cps` subcommand, and the
 # tuple return M2's subset lists (an `(i64, i64)` read as `tuple`, and an
-# `(i64, bool)` return refused with its type shown).
+# `(i64, bool)` return refused with its type shown), and the differential check
+# through logos (`coreir`): the Rust source lowered to the same normal form as
+# the Austral reference, a changed operator refused, and an absent logos binary
+# a gap.
 
 SELFTEST_FAIL=0
 
@@ -1044,6 +1112,7 @@ cmd_selftest() {
     local if_swapped="$fixtures/IfSwapped.aum"
     local if_other="$fixtures/IfOther.aum"
     local if_rust="$fixtures/IfChoose.rs"
+    local if_choose="$fixtures/IfChoose.aum"
     local tuple_rust="$fixtures/TuplePair.rs"
     local tuple_wrong="$fixtures/TupleWrong.rs"
     ST_TMP=$(mktemp -d)
@@ -1064,6 +1133,7 @@ cmd_selftest() {
     [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
     [ -r "$if_other" ] || die 2 "missing fixture: $if_other"
     [ -r "$if_rust" ] || die 2 "missing fixture: $if_rust"
+    [ -r "$if_choose" ] || die 2 "missing fixture: $if_choose"
     [ -r "$tuple_rust" ] || die 2 "missing fixture: $tuple_rust"
     [ -r "$tuple_wrong" ] || die 2 "missing fixture: $tuple_wrong"
 
@@ -1492,6 +1562,75 @@ cmd_selftest() {
             st_no "mir control: expected exit 1 naming the (i64, bool) return (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
+
+        # 27-29 need the logos binary from ../unfer: the Rust->CoreIR lowering
+        # lives there (`logos iso-rust`) and no other tool lowers the Rust side.
+        local logos_bin=${UNFER_LOGOS_BIN:-} cand
+        if [ -z "$logos_bin" ]; then
+            for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+                if [ -x "$cand" ]; then
+                    logos_bin=$cand
+                    break
+                fi
+            done
+        fi
+        if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
+            st_gap "rows 27-29 not made: no logos binary (set UNFER_LOGOS_BIN)"
+        else
+            # 27. M2's differential check: the Rust reference is lowered, not
+            #     only named, and its normal form matches the Austral
+            #     reference's. Without this row nothing would check that the
+            #     lowering is wired to a real front end.
+            out=$("$SELF" coreir --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair lowers to the same normal form as in .*AddPair.aum: (Add64 x y)'; then
+                st_ok "coreir: the Rust reference lowers to the same normal form as the Austral one"
+            else
+                st_no "coreir: expected exit 0 naming (Add64 x y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 28. The same check on the `if` fragment. The Austral form uses
+            #     `let` literals plus `return (if ... then a else b);`, which
+            #     both the compiler and the logos parser accept, so the two
+            #     front ends really compare the same function.
+            out=$("$SELF" coreir --rust "$if_rust" --austral "$if_choose" --function choose 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*IfChoose.rs: choose lowers to the same normal form as in .*IfChoose.aum: (ite (Lt64 n 2) 1 2)'; then
+                st_ok "coreir: an if body lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming the ite on both sides (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 29. The control: one operator changed in the Austral body lowers
+            #     to a different normal form, and the gate must say so with
+            #     both forms shown.
+            sed 's/return (x + y);/return (x - y);/' "$ref" > "$tmp/ref-sub.aum"
+            out=$("$SELF" coreir --rust "$rust" --austral "$tmp/ref-sub.aum" --function add_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair lowers to a different normal form' \
+                && printf '%s' "$out" | grep -q 'austral: (Sub64 x y)'; then
+                st_ok "coreir control: a changed operator is a different normal form, with both shown"
+            else
+                st_no "coreir control: expected exit 1 naming (Sub64 x y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+        fi
+
+        # 30. No logos binary: a gap, not a failure and not a pass.
+        out=$(UNFER_LOGOS_BIN="$tmp/absent-logos" "$SELF" coreir \
+            --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\] UNFER_LOGOS_BIN=.* is not executable'; then
+            st_ok "coreir: an absent logos binary is exit 2 + [gap]"
+        else
+            st_no "coreir: expected exit 2 + [gap] for an absent logos binary (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
     fi
 
     if [ "$SELFTEST_FAIL" -ne 0 ]; then
@@ -1508,6 +1647,7 @@ case ${1:-} in
     trap) shift; cmd_trap "$@" ;;
     cps) shift; cmd_cps "$@" ;;
     mir) shift; cmd_mir "$@" ;;
+    coreir) shift; cmd_coreir "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

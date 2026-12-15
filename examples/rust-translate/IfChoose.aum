@@ -1,0 +1,11 @@
+module body IfChoose is
+    function choose(n: Int64): Int64 is
+        let one: Int64 := 1;
+        let two: Int64 := 2;
+        return (if n < 2 then one else two);
+    end;
+
+    function main(): Int64 is
+        return choose(3);
+    end;
+end module body.

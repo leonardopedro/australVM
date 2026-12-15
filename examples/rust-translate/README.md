@@ -19,6 +19,7 @@ only when three gates agree.
 | `IfSwapped.aum` | the G12.9 control: swapped arms, so the CPS bodies must differ |
 | `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
 | `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
+| `IfChoose.aum` | the same `choose` in the `let` + `return (if … then … else …)` form, for the `coreir` differential |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
 | `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
@@ -26,11 +27,13 @@ only when three gates agree.
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
-`AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
-and is not done. What exists since 2026-12-14 is a MIR reader (`scripts/llm-translate mir`)
-that names the ops of a Rust body (arithmetic and the `if` shape) and refuses any
-other construct, so the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
-ground truth the gates compare against.
+`AddPair.rs` has a Rust→CoreIR lowering in `../unfer/logos` (`rust_front`, M2 of
+§12) but no lowering to the compiler's CPS yet. On this side a MIR reader
+(`scripts/llm-translate mir`) names the ops of a Rust body (arithmetic, the `if`
+shape, the tuple return) and refuses any other construct, so the Rust file is
+read rather than quoted, and `coreir` (below) lowers it through logos and
+compares the normal form with the Austral reference. `AddPair.aum` stays the
+human-authored ground truth the gates compare against.
 
 ## The three gates
 
@@ -144,6 +147,32 @@ or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `run` itself; rows 25 and 26 pin M2's tuple return — `(i64, i64)` read as one
 `tuple`, and `(i64, bool)` refused with its type named.
 
+## The Rust lowering (`coreir`)
+
+Naming the ops from MIR is not lowering them. The Rust→CoreIR front end lives
+in `../unfer/logos` (`rust_front`), and `scripts/llm-translate coreir` runs it
+through `logos iso-rust`: the Rust source is lowered, the Austral reference is
+parsed by logos' straight-line Austral parser, and the two normal forms are
+compared by UNF hash plus the isomorphism witness:
+
+```sh
+./scripts/llm-translate coreir \
+  --rust examples/rust-translate/AddPair.rs \
+  --austral examples/rust-translate/AddPair.aum \
+  --function add_pair
+# [pass] …AddPair.rs: add_pair lowers to the same normal form as in …AddPair.aum: (Add64 x y) (unf a2c99368…)
+```
+
+`IfChoose.aum` is the same `choose` written `let one: Int64 := 1; let two: Int64
+:= 2; return (if n < 2 then one else two);`, which both the compiler and the
+logos parser accept, so the `if` fragment has a differential too (row 28). The
+symbolic lowering is `(ite (Lt64 n 2) 1 2)`. The binary is found through
+`UNFER_LOGOS_BIN`, else `../unfer/target/{release,debug}/logos`; without it the
+rows are `[gap]`, and the subcommand exits 2. A changed operator is refused
+with both normal forms shown (row 29). This compares the Rust front end with
+the Austral one, not with the compiler's CPS lowering: that lowering and the
+differential against it are still missing.
+
 ## The CPS pair (G12.9)
 
 The net layer refuses an `if` body (row 10), so the CPS lowering is the only
@@ -209,7 +238,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twenty-six rows over the fixtures, no model involved
+# the whole selftest: thirty rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
