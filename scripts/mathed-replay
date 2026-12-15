@@ -202,6 +202,8 @@ def run_adapter(cases):
             "--jit-server",
             "--allow-all",
         ]
+        if os.environ.get("EGISON_SPECIALIZE") == "1":
+            command.append("--egison-specialize")
         script = "".join(
             "call %s\n" % entry_name(op) for _, op, _, _ in cases
         ) + "exit\n"

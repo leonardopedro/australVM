@@ -87,6 +87,8 @@ def run(bench, group, entries, iterations):
     command = [os.path.join(ROOT, "austral"), "compile"] + bench.module_sources(
         group
     ) + ["--target-type=tc", "--jit-server", "--allow-all"]
+    if os.environ.get("EGISON_SPECIALIZE") == "1":
+        command.append("--egison-specialize")
     server = bench.Server(command, stderr_path)
     out = {}
     try:
@@ -112,6 +114,8 @@ def cold_call(bench, group, entry, repeats):
     command = [os.path.join(ROOT, "austral"), "compile"] + bench.module_sources(
         group
     ) + ["--target-type=tc", "--jit-server", "--allow-all"]
+    if os.environ.get("EGISON_SPECIALIZE") == "1":
+        command.append("--egison-specialize")
     server = bench.Server(command, stderr_path)
     try:
         _value, _cells, elapsed = server.call(entry)

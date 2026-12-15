@@ -650,6 +650,37 @@ the floor for `acc * 131 mod 1000000007` with the opcodes the JIT has. A
 further cut of the scans means changing the generated rule or its pattern, not
 this file.
 
+### E6: worker/wrapper specialization of the generated accessors
+
+The current profile's largest row in generated code is the cursor scans (2.4 µs,
+36% of the normal ordering's 6.7 µs) in `ListPairs.aum`. The matching technique
+row is worker/wrapper specialization: `rowLeft`, `rowRight`, `streamRowLeft`,
+`streamRowRight` and `streamReach` are one-expression field reads on a borrowed
+cursor, and the cursor record's fields are private to the rule module, so a
+caller pays a call for each read.
+
+`--egison-specialize` is a compiler flag (off by default; the Egison scripts
+forward it when `EGISON_SPECIALIZE=1`). It runs an AST-to-AST pass on the typed
+module and replaces a call to one of those generated helpers with the helper's
+own typed field read, already type-checked and linearity-checked in the rule
+module. Only a function declared in an `Egison.Rules.*` module with one
+region-polymorphic value parameter and a single `return cursor->field;` is a
+candidate; every other function is left alone, and the default path is
+unchanged.
+
+Both modes pass the whole E2/E3 corpus (`scripts/egison-conformance`) and all 34
+frozen checksums (`scripts/egison-bench --check`), and the hardware gate admits
+all eight rule modules and their consumers in both modes. The pass adds no
+opcode or CLIF form: `scripts/isa-census` reports the emitted opcodes covered
+in both modes (full corpus: 24 distinct, 24 declared) and `scripts/clif2mm0
+--write` rewrites `mm0/clif.mm0` identically (27 forms, 1110 instructions).
+
+The named probe is `fo_bench_order_batch`. Pinned to CPU 0 with `taskset -c 0
+scripts/egison-call-split --iterations 30 --cold 0` on 2026-12-15, its batch
+minimum falls from **6.53 µs to 6.42 µs** (median 6.55 to 6.45 µs); an
+alternated 25-round A/B in one process agrees (`fo_bench_order_batch` minimum
+6.554 to 6.414 µs, `fo_bench_first_batch` 0.0492 to 0.0479 µs).
+
 ### Per-case bound
 
 The reference job names the cases that miss the bound, so a red or warning run

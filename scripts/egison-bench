@@ -322,6 +322,8 @@ def measure(rows, iterations):
             "--jit-server",
             "--allow-all",
         ]
+        if os.environ.get("EGISON_SPECIALIZE") == "1":
+            command.append("--egison-specialize")
         if rule == "MathedAdapter":
             cases, _ = editor_cases(group_rows)
             generated = tempfile.mkdtemp(prefix="egison-bench-request-")

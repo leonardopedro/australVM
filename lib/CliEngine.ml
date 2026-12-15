@@ -89,7 +89,7 @@ let rec exec (cmd: cmd): unit =
      print_version ()
   | CompileHelp ->
      print_compile_usage ()
-  | WholeProgramCompile { modules; target; error_reporting_mode; use_cps_jit; jit_server; lfi_sandbox; allow_all; auth_manifest; emit_cps_path; emit_cps_only; emit_cps_bundle; emit_adapters_path; pkg_totality; liquid_required; emit_derivations; emit_linearity_ledger } ->
+  | WholeProgramCompile { modules; target; error_reporting_mode; use_cps_jit; jit_server; lfi_sandbox; allow_all; auth_manifest; emit_cps_path; emit_cps_only; emit_cps_bundle; emit_adapters_path; pkg_totality; liquid_required; egison_specialize; emit_derivations; emit_linearity_ledger } ->
      if emit_cps_only && emit_cps_path = None then
        err "--emit-cps-only requires --emit-cps=<path>.";
      if emit_cps_bundle && not emit_cps_only then
@@ -137,6 +137,7 @@ let rec exec (cmd: cmd): unit =
      Compiler.emit_adapters_path := emit_adapters_path;
      Compiler.pkg_totality := pkg_totality;
      Compiler.liquid_required := liquid_required;
+     Compiler.egison_specialize := egison_specialize;
      Compiler.emit_derivations_path := emit_derivations;
      Compiler.emit_linearity_ledger_path := emit_linearity_ledger;
      (* C output is a cell to be linked later: a symbol the JIT cannot
@@ -216,6 +217,8 @@ and compile_help_lines (): string list =
     "                    I/O, and other constructs whose termination cannot be";
     "                    proven. Off by default; plans record each derivation as";
     "                    proven only when this flag ran.";
+    "    --egison-specialize  Inline the generated Egison rule modules' trivial";
+    "                    field-accessor helpers at their call sites (E6).";
     "    --liquid-required  Require liquid verification: a missing or";
     "                    inconclusive prover fails the compile instead of being";
     "                    reported as a structured skip.";

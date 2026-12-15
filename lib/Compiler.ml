@@ -110,6 +110,9 @@ let admit_cps ~(module_name: string) (funcs: CpsGen.function_def list): unit =
    JSON export. Both are opt-in per invocation — `--pkg-totality` and
    `--emit-derivations <path>` — so ordinary compilation is untouched. *)
 let pkg_totality = ref false
+(* PLAN_egison.md E6: opt-in worker/wrapper specialization of the generated
+   rule modules' field accessors. Off by default; `--egison-specialize`. *)
+let egison_specialize = ref false
 let emit_derivations_path = ref (None: string option)
 (* memsafe (docs/memsafe.md §3): `--emit-linearity-ledger <path>` turns on the
    linearity ledger and writes it as JSON. Off by default; when off the
@@ -257,6 +260,9 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
        | Some _ -> LinearityLedger.clear (); LinearityLedger.set_enabled true
        | None -> ());
       let _ = check_module_linearity typed in
+      let typed: typed_module =
+        if !egison_specialize then EgisonSpecialize.run env typed else typed
+      in
       (match !emit_linearity_ledger_path with
        | Some path ->
           LinearityLedger.write_json ~path ~name:(mod_name_string name);

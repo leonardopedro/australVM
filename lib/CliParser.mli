@@ -90,6 +90,8 @@ type cmd =
       (** D18: require liquid verification; a missing or inconclusive prover is
           a compile error, not a structured skip. *)
       liquid_required: bool;
+      (** E6: specialize the generated Egison rule modules' field accessors. *)
+      egison_specialize: bool;
       (** Export the module's `Derivation` constants as plan JSON to this
           path (avm-pkg), merging with an existing file. *)
       emit_derivations: string option;
