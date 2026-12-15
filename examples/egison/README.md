@@ -236,8 +236,18 @@ four that are not are named by the reference job itself (see "Per-case
 bound" below): `fock_normal_order` 3.02x, `first_hit_end` 2.06x, `no_hit`
 2.05x and `set_stream_prefix_50` 2.05x. Those are the recorded ratios of that
 run; `fock_normal_order`'s own work has since fallen from 25.4 µs to 6.7 µs
-(see "Where the normal ordering's 25 µs goes"), and the ratio it would read
-now needs a new reference run.
+(see "Where the normal ordering's 25 µs goes").
+
+A reference run on 2026-12-15 (`docs/data/egison/2026-12-15-reference.tsv`,
+tree 1106e0021, 20 pairs, comparator built with `nix build
+.#egison-comparator`) measured overall **0.52x, 95% [0.49, 0.57]** — inside
+the 1.25 target — with fair_search 0.25x, fock 0.44x, list_scan 0.84x and
+non_free 0.81x. On the per-case bound, 20 of 25 are under 2.0x and five are
+over: `set_stream_prefix_50` 7.11x, `fock_normal_order` 2.38x [1.75, 4.65],
+`set_pairs_100` 2.34x, `first_hit_end` 2.05x and `no_hit` 2.05x. So the
+overall target stays met and the milestone stays open on the per-case bound.
+The run's Austral samples carry the cold first call recorded below, which is
+part of why `set_stream_prefix_50` and `fock_normal_order` read high.
 
 Every case this round targeted is now under the bound: `set_pairs_100` 1.82x
 [1.64, 2.00], `set_pairs_200` 1.46x, `comb2_1600` and `comb2_3200` 1.11x,
@@ -294,8 +304,10 @@ differently:
   round trip + **25.4 µs of own work**. Its 3.02x was a real gap in the
   16-term normal ordering (Sweet's whole case is 20 µs), not transport, which
   is why the changes below target the ordering rather than the transport. The
-  ordering's own work is now 6.7 µs, so at about 14.2 µs for the one call the
-  ratio would read about 1.2-1.4x; only a reference run can confirm it.
+  ordering's own work is now 6.7 µs. The 2026-12-15 reference run measured
+  its median paired ratio at 2.38x [1.75, 4.65], down from 3.02x and still
+  over the 2.0 per-case bound; the run's samples (37-105 µs) include the
+  cold-call cost recorded below, not only the ordering.
 
 ### Where the normal ordering's 25 µs goes
 
@@ -344,9 +356,10 @@ first entry asked for pays the most), which is page-in and symbol binding, not
 the rule; the reference job's per-pair samples include some of it. Neither
 decomposition changes a threshold: the recommit is `--enforce-bound`'s. Its
 blocker was `fock_normal_order`'s own work, and the eleven changes below took
-that from 25.4 µs to 6.7 µs, so the remaining question is the ratio itself,
-which
-only a reference run on a host with the comparator can answer.
+that from 25.4 µs to 6.7 µs. The 2026-12-15 reference run reads 2.38x
+[1.75, 4.65] for `fock_normal_order` (still over the bound, with the cold
+first call in its samples), 20 of 25 cases within bound and overall 0.52x
+[0.49, 0.57] inside the 1.25 target.
 
 ### The scan stopped copying the string
 
@@ -498,10 +511,10 @@ That is **0.9 µs more** (7.1-7.2 against 8.1-8.2). The fold probe alone falls
 from 0.12 to 0.10 µs, which is the second change's share.
 
 Those ten changes together take 17.9 µs off the original 25.0 µs, and the
-ordering's own work is now about one JIT round trip. At 13.1-14.8 µs for the
-one call the 3.02x would read about 1.2-1.4x, clear of the 2.0 bound: only a
-`scripts/egison-reference` run settles it, and this host has no comparator to
-run it with.
+ordering's own work is now about one JIT round trip. The 2026-12-15 reference
+run, with the cursor reuse included, reads 2.38x [1.75, 4.65], down from
+3.02x and still over the 2.0 bound; its samples carry the cold first call as
+well as the 6.7 µs of own work.
 
 All 34 frozen checksums still reproduce (`python3 scripts/egison-bench
 --check`), and `scripts/egison-conformance` still agrees with its Python
@@ -655,7 +668,7 @@ comparator and the Austral measurement over 20 pairs (a fresh process per
 sample), verifies the comparator's checksums on every run, keeps the raw
 pairs, and publishes the per-case median ratios with paired bootstrap 95%
 intervals (10 000 resamples, recorded seed). Its report is
-`docs/data/egison/2026-12-12-reference.tsv`; `--require` makes a missing
+`docs/data/egison/2026-12-15-reference.tsv`; `--require` makes a missing
 comparator exit 2 where the job must not pass without one.
 
 Four caveats travel with those numbers. The Austral time includes the JIT
