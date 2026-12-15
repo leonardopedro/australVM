@@ -3643,7 +3643,7 @@ a message, not a value. The record says so in `behavioural_gate`.
 | milestone | content | status |
 |---|---|---|
 | M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
-| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. The lowering to CoreIR/CPS and the differential test are still missing; the reader means the Rust side is measured, not that it is translated |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **partly built 2026-12-14**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64`, and refuses everything else, `loop` and `match` included. Since 2026-12-15 the Rust→CoreIR half exists on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64` parameters, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name, and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's. The lowering to CPS, the differential test against the compiler and the wiring into `run` are still missing; the reader means the Rust side is measured, not that it is translated |
 | M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **unbuilt** — depends on M2, and its behavioural gate depends on G12.8's output channel |
 | M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
 
@@ -3745,7 +3745,10 @@ belongs here as `scripts/llm-translate` with its fixtures under
 coverage is narrow (straight-line `Int64`/`F64`/`Bool`), so a green run says
 two bodies agree in that fragment and the candidate compiles linearly. G12.7
 reads the Rust side's MIR but does not lower it: a `[pass]` there says the body
-is one arithmetic op or one `if`, not that any net describes it. Loops,
+is one arithmetic op or one `if`, not that any net describes it. The CoreIR
+lowering of that fragment exists in `../unfer/logos` (`rust_front.rs`, 2026-12-15)
+for the same shapes, but `run` does not call it and no CPS lowering exists yet,
+so the loop still compares a human-written reference module. Loops,
 `u8`/`u32` widths and enums have no net-level check at all, an `if` is named by
 the reader and refused by the net layer; G12.9 compares it one layer down, at
 the CPS lowering, over the whole module's lowering, and that comparison is
