@@ -5136,6 +5136,7 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"store-exclusive-pair-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-atomic-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-compare-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-memory-tag-pair-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordinary-value-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

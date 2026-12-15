@@ -1330,6 +1330,10 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xF83F_9010],
             vec![BTI_C, 0xAA15_03E5, 0xF828_B000],
             vec![BTI_C, 0xAA15_03E5, 0xF828_A000],
+            // The memory-tag store pair `stgp` stores its two general
+            // registers and sets the tag, so the pair mask reads it too:
+            // mov x5, x21; stgp x5, x6, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0x6900_1805],
         ] {
             let doc = avce(
                 "aarch64",
@@ -1353,7 +1357,8 @@ mod tests {
         // str x0, [x5]; mov x9, x0; str x9, [x5]; strb w0, [x5];
         // strh w9, [x5]; str w0, [x5]; stxp w6, x0, x9, [x5];
         // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5];
-        // stlur x0, [x5, #8]; st64b x0, [x5]; st64bv x8, x0, [x5]
+        // stlur x0, [x5, #8]; st64b x0, [x5]; st64bv x8, x0, [x5];
+        // stgp x0, x9, [x5]
         let words = vec![
             BTI_C,
             0xF900_00A0,
@@ -1369,6 +1374,7 @@ mod tests {
             0xD900_80A0,
             0xF83F_90A0,
             0xF828_B0A0,
+            0x6900_24A0,
             0xD65F03C0,
         ];
         let doc = avce(

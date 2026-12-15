@@ -1466,6 +1466,21 @@ Done (elevated, 2026-12-05):
   anything else by encoding), so an indirect branch is a form the scan admitted
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
+- **L4 (the memory-tag store pair is read, 2026-12-15):** `stgp` stores two
+  general registers and sets an allocation tag, so it is a value store, not
+  one of the tag-only forms (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`). The
+  pair mask already matched its encoding
+  (`mov x5, x21; stgp x5, x6, [x0]` was refused), but nothing tested or named
+  it, and the independent crosscheck decoder did not list the mnemonic. It is
+  now the thirty-seventh refused form in
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused`, admitted with an
+  ordinary value in `a_store_of_an_ordinary_value_is_admitted`, and the
+  fixture `store-memory-tag-pair-arena-base-to-memory` holds it.
+  `scripts/lfi-aarch64-crosscheck` reads `stgp` like `stp` (its first two
+  operands are the sources), so `lfi-verify --selftest` holds **38 cases (10
+  admitted, 28 refused)** and the crosscheck reads **compared=35 clean=11
+  forbidden=22 leaves=2**; the fixture name is pinned by the same L4 shape
+  check.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

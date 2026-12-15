@@ -222,7 +222,7 @@ disassemble() {
             # value of that register, so the scan decodes them too and this
             # side; only the 64-bit `str`/`stur` through `sp` is a slot there,
             # which is why a narrowed store to `sp` is still read here.
-            store_word = (m == "str" || m == "stur" || m == "stp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
+            store_word = (m == "str" || m == "stur" || m == "stp" || m == "stgp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
             slot_store = slot_base && (m == "str" || m == "stur")
             if (store_word && !slot_store) {
                 # `stxr`/`stlxr` name a status register first and the stored
