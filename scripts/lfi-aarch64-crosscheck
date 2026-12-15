@@ -194,9 +194,10 @@ disassemble() {
             # with a zero operand or the same register in both sources, `and`/
             # `ands` with the same register, an ADD/SUB with a zero immediate or
             # zero register operand, a full-width bitfield move (`lsl`/`lsr`/
-            # `asr #0`), a variable shift by zero or `ror #0`, and `csel` with
-            # both sources the same register. A zero source writes no
-            # provenance.
+            # `asr #0`), a variable shift by zero or `ror #0`, `csel` with
+            # both sources the same register, and any conditional select whose
+            # condition is `al`/`nv` (which copies the first source whatever
+            # the second is). A zero source writes no provenance.
             copy_dst = ""; copy_src = ""
             # An optional shift after a three-operand form prints as two more
             # tokens (`lsl`, `#3`); only an explicit nonzero amount is a shift.
@@ -228,6 +229,11 @@ disassemble() {
             } else if (m == "csel" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
                        $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+,$/ &&
                        regof($(k + 2)) == regof($(k + 3))) {
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m ~ /^(csel|csinc|csinv|csneg)$/ &&
+                       $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       $(k + 3) ~ /^[xw][0-9]+,$/ &&
+                       ($(k + 4) == "al" || $(k + 4) == "nv")) {
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
             } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
                        ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)) || $(k + 3) ~ /^#0x?0?,?$/)) {

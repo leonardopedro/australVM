@@ -732,12 +732,28 @@ fn effect(word: u32) -> Option<Effect> {
         });
     }
     // `csel xd, xn, xn, cond` picks between two copies of xn, so it copies xn
-    // whatever the condition. The other conditional-select operations
-    // (`csinc`, `csinv`, `csneg`) compute a different value.
+    // whatever the condition. A condition of `al` or `nv` is always true, so any
+    // of the four conditional-select operations (`csel`, `csinc`, `csinv`,
+    // `csneg`) copies Rn whatever Rm is. Register 31 is the zero register here,
+    // so a zero Rn writes zero instead.
     if word & 0x7FE0_0C00 == 0x1A80_0000 {
         let rn = (word >> 5) & 0x1F;
         let rm = (word >> 16) & 0x1F;
         if rn == rm {
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
+    }
+    if word & 0x3FE0_0800 == 0x1A80_0000 {
+        let cond = (word >> 12) & 0xF;
+        if cond == 0xE || cond == 0xF {
+            let rn = (word >> 5) & 0x1F;
             return Some(if rn == 31 {
                 Effect::Writes { dst }
             } else {
@@ -1315,8 +1331,10 @@ mod tests {
     /// register operand is zero, the full-width bitfield moves (which print as
     /// `lsl`/`lsr`/`asr #0`), the logical forms with the same register in both
     /// operands (`and`/`ands`/`orr xd, xn, xn`), the variable shifts by zero,
-    /// `csel` with both sources the same register, and `extr`/`ror #0`
-    /// (which copies the second source, whatever the first is). Each encoding is assembled with
+    /// `csel` with both sources the same register, `al`/`nv` conditional
+    /// selects in all four operations (which copy the first source whatever
+    /// the second is), and `extr`/`ror #0` (which copies the second source,
+    /// whatever the first is). Each encoding is assembled with
     /// `aarch64-linux-gnu-as` and read back with `objdump`.
     #[test]
     fn a_copy_alias_is_followed_to_a_branch_and_a_store() {
@@ -1365,6 +1383,16 @@ mod tests {
             0x1395_02A5,    // ror w5, w21, #0
             0x93D5_0285,    // extr x5, x20, x21, #0
             0x1395_0285,    // extr w5, w20, w21, #0
+            0x9A94_E2A5,    // csel x5, x21, x20, al
+            0x9A94_F2A5,    // csel x5, x21, x20, nv
+            0x9A94_E6A5,    // csinc x5, x21, x20, al
+            0x9A94_F6A5,    // csinc x5, x21, x20, nv
+            0xDA94_E2A5,    // csinv x5, x21, x20, al
+            0xDA94_F2A5,    // csinv x5, x21, x20, nv
+            0xDA94_E6A5,    // csneg x5, x21, x20, al
+            0xDA94_F6A5,    // csneg x5, x21, x20, nv
+            0x1A94_E2A5,    // csel w5, w21, w20, al
+            0x5A94_F6A5,    // csneg w5, w21, w20, nv
         ];
         for alias in aliases {
             // alias; br x5
@@ -1431,6 +1459,9 @@ mod tests {
             0x93D5_1285,    // extr x5, x20, x21, #4 (nonzero lsb)
             0xDA95_02A5,    // csinv x5, x21, x21, eq
             0x9A95_06A5,    // csinc x5, x21, x21, eq
+            0xDA95_06A5,    // csneg x5, x21, x21, eq (prints as cneg)
+            0x9A95_E3E5,    // csel x5, xzr, x21, al (zero source)
+            0x9A95_F7E5,    // csinc x5, xzr, x21, nv (zero source)
             0x8A35_02A5,    // bic x5, x21, x21 (zero)
             0xCA15_02A5,    // eor x5, x21, x21 (zero)
         ] {

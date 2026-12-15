@@ -1560,6 +1560,23 @@ Done (elevated, 2026-12-05):
   forbidden=35 leaves=2 skipped=3 mismatched=0** (37 fixtures blinded) with
   the four aarch64 real cells still clean. The same L4 shape check pins the
   new mask lines and the four fixture names.
+- **L4 (the always-true conditional selects are read too, 2026-12-15):** a
+  conditional select with condition `al` or `nv` is always true, so all four
+  operations (`csel`, `csinc`, `csinv`, `csneg`) copy their first source
+  whatever the second source is. Measured on the aarch64 host: `csel`, `csinc`,
+  `csinv` and `csneg` with `al` or `nv` all returned the first source's value
+  (`0x1234`) in 64-bit and 32-bit forms. The copy pass now decodes the whole
+  conditional-select group with condition `0xE` or `0xF` in either width (and
+  keeps the earlier same-register `csel` rule). The alias test now holds
+  **fifty-four** encodings and the near-miss test **twenty-three** (a
+  nonzero-condition `csneg` and two `al`/`nv` selects with a zero first source
+  added). `lfi-verify --selftest` holds **53 cases (10 admitted, 43 refused)**
+  with the fixtures `branch-through-an-al-select-copy-of-the-arena-base` and
+  `store-through-an-nv-select-copy-of-the-arena-base`. The crosscheck's own
+  decoder follows the same `al`/`nv` rule, so `scripts/lfi-aarch64-crosscheck`
+  reads **compared=50 clean=11 forbidden=37 leaves=2 skipped=3 mismatched=0**
+  (39 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the new mask, condition check and the two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
