@@ -33,6 +33,8 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `MutWrong.rs` | the G12.7 control: a second `&mut` parameter the reader refuses as `parameter` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `LoopFor.rs` / `LoopWhile.rs` | the M3 loop fixtures: a counted `for i in 0..=9` and a bounded `while` that must lower to the same finite-range fold |
+| `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
+| `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
@@ -245,13 +247,16 @@ Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
 expects the refusal with both bodies shown. A `rust-cps` comparison needs both
 `logos` and `austral`; a missing either is exit 2, `[gap]`.
 
-M3 adds the finite-range loop (rows 51–53 and 58–60): a counted Rust
+M3 adds the finite-range loop (rows 51–53 and 58–62): a counted Rust
 `for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
 `i <= 9`, body ending `i = i + 1;`) both lower to the same CPS body the
 compiler emits for the Austral `for i from 0 to 9` in `LoopSum.aum` — the two
 bound temporaries, the loop variable, `while (i <= end)` with the increment
 appended, and a temporary per assignment. Row 53 changes the loop body in the
-reference and requires the refusal with both bodies shown. The CoreIR
+reference and requires the refusal with both bodies shown. The exclusive
+range `0..10` folds to the same bound `9` (row 61), and a variable exclusive
+end (`0..n`) is refused, not read as inclusive (row 62); row 63 checks the
+exclusive range on the behavioural inputs. The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
 recorded as not covered and the Rust side read by `rust-cps` as the reference
@@ -332,7 +337,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: sixty rows over the fixtures, no model involved
+# the whole selftest: sixty-three rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

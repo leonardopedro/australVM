@@ -1571,7 +1571,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Sixty rows, each a property of the loop rather than of a model: a missing
+# Sixty-three rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1607,7 +1607,9 @@ cmd_behaviour() {
 # refusing, and the structural gate still refusing loops by name), and the loop
 # pair wired into `run` (a loop reference compared at the CPS lowering, with
 # the Rust side read by rust-cps and the MIR gate not covered; a changed loop
-# body refused; a disagreeing reference pair refused before generation).
+# body refused; a disagreeing reference pair refused before generation), and
+# the exclusive range `0..10` (ten iterations, the same fold as `to 9`), with
+# a variable exclusive end refused rather than read as inclusive.
 
 SELFTEST_FAIL=0
 
@@ -1646,6 +1648,8 @@ cmd_selftest() {
     local let_ref="$fixtures/LetSum.aum"
     local loop_for_rust="$fixtures/LoopFor.rs"
     local loop_while_rust="$fixtures/LoopWhile.rs"
+    local loop_excl_rust="$fixtures/LoopExclusive.rs"
+    local loop_excl_var_rust="$fixtures/LoopExclusiveVar.rs"
     local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
@@ -2265,6 +2269,30 @@ BEH_EOF
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
 
+            # 61. M3 exclusive range: `for i in 0..10` is ten iterations, so
+            #     it lowers to the same fold as `for i from 0 to 9`.
+            out=$("$SELF" rust-cps --rust "$loop_excl_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopExclusive.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: an exclusive range lowers to the inclusive finite-range fold"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 62. The exclusive-range control: a variable end is refused rather
+            #     than treated as inclusive, with the range shape named.
+            out=$("$SELF" rust-cps --rust "$loop_excl_var_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 2 ] \
+                && printf '%s' "$out" | grep -q 'exclusive range `A..B` is admitted only with a positive integer literal end'; then
+                st_ok "rust-cps control: a variable exclusive end is refused, not read as inclusive"
+            else
+                st_no "rust-cps control: expected exit 2 naming the exclusive-range rule (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
             # 58. M3 wired into `run`: a loop reference used to stop the run at
             #     the MIR read as a gap (row 15). The MIR gate is now recorded
             #     as not covered, the Rust side is read by rust-cps (the
@@ -2346,6 +2374,19 @@ BEH_EOF
         if [ "$rc" -eq 0 ] \
             && printf '%s' "$out" | grep -q '\[pass\].*LoopWhile.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
             st_ok "behaviour: the bounded while and the Austral for agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 63. M3 behavioural gate for the exclusive range: `0..10` runs ten
+        #     times, so it prints the same outputs as the Austral `to 9`.
+        out=$("$SELF" behaviour --rust "$loop_excl_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopExclusive.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the exclusive range agrees with the Austral for on the input set"
         else
             st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
