@@ -1159,7 +1159,7 @@ cmd_coreir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Thirty-seven rows, each a property of the loop rather than of a model: a missing
+# Forty rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1183,9 +1183,11 @@ cmd_coreir() {
 # the Austral reference, a changed operator refused, an absent logos binary a
 # gap — and that same comparison wired into `run`, which records an agreeing
 # pair, refuses a disagreeing one before generation, and records a missing
-# binary as not covered; and the expression-form `if` reference `IfChoose.aum`
+# binary as not covered; the expression-form `if` reference `IfChoose.aum`
 # routed to the CPS gate rather than stopped as a gap, and its swapped-arms
-# control refused there.
+# control refused there; and the differential over M2's tuple pair (the
+# `(i64, i64)` return and the `&mut i64` pair compared through `coreir`, with a
+# swapped pair refused).
 
 SELFTEST_FAIL=0
 
@@ -1212,8 +1214,10 @@ cmd_selftest() {
     local if_choose="$fixtures/IfChoose.aum"
     local tuple_rust="$fixtures/TuplePair.rs"
     local tuple_wrong="$fixtures/TupleWrong.rs"
+    local tuple_ref="$fixtures/TuplePair.aum"
     local mut_rust="$fixtures/BumpMut.rs"
     local mut_wrong="$fixtures/MutWrong.rs"
+    local mut_ref="$fixtures/BumpMut.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -1235,8 +1239,10 @@ cmd_selftest() {
     [ -r "$if_choose" ] || die 2 "missing fixture: $if_choose"
     [ -r "$tuple_rust" ] || die 2 "missing fixture: $tuple_rust"
     [ -r "$tuple_wrong" ] || die 2 "missing fixture: $tuple_wrong"
+    [ -r "$tuple_ref" ] || die 2 "missing fixture: $tuple_ref"
     [ -r "$mut_rust" ] || die 2 "missing fixture: $mut_rust"
     [ -r "$mut_wrong" ] || die 2 "missing fixture: $mut_wrong"
+    [ -r "$mut_ref" ] || die 2 "missing fixture: $mut_ref"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1691,7 +1697,7 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
-        # 27-29 need the logos binary from ../unfer: the Rust->CoreIR lowering
+        # 27-31, 34-35 and 38-40 need the logos binary from ../unfer: the Rust->CoreIR lowering
         # lives there (`logos iso-rust`) and no other tool lowers the Rust side.
         local logos_bin=${UNFER_LOGOS_BIN:-} cand
         if [ -z "$logos_bin" ]; then
@@ -1703,7 +1709,7 @@ cmd_selftest() {
             done
         fi
         if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
-            st_gap "rows 27-31, 34-35 not made: no logos binary (set UNFER_LOGOS_BIN)"
+            st_gap "rows 27-31, 34-35, 38-40 not made: no logos binary (set UNFER_LOGOS_BIN)"
         else
             # 27. M2's differential check: the Rust reference is lowered, not
             #     only named, and its normal form matches the Austral
@@ -1745,6 +1751,47 @@ cmd_selftest() {
                 st_ok "coreir control: a changed operator is a different normal form, with both shown"
             else
                 st_no "coreir control: expected exit 1 naming (Sub64 x y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 38. The tuple return that M2's `&mut T` convention produces: both
+            #     sides build the same tagged pair, so the differential covers
+            #     the tuple as well as the straight-line arithmetic.
+            out=$("$SELF" coreir --rust "$tuple_rust" --austral "$tuple_ref" --function swap_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair lowers to the same normal form as in .*TuplePair.aum: Tag200(y, x)'; then
+                st_ok "coreir: the tuple return lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming Tag200(y, x) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 39. The `&mut i64` convention: the Austral side reads the same
+            #     pair `(Add64 x y)` twice, through the clone chain the linear
+            #     checker needs, so the pair matches the Rust lowering.
+            out=$("$SELF" coreir --rust "$mut_rust" --austral "$mut_ref" --function bump 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump lowers to the same normal form as in .*BumpMut.aum: Tag200((Add64'; then
+                st_ok "coreir: a &mut i64 pair lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming Tag200((Add64 ... (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 40. The control: the pair with its elements swapped is a
+            #     different normal form, so the tuple differential compares the
+            #     values and not only the constructor.
+            sed 's/Tag200(y, x)/Tag200(x, y)/' "$tuple_ref" > "$tmp/tuple-swapped.aum"
+            out=$("$SELF" coreir --rust "$tuple_rust" --austral "$tmp/tuple-swapped.aum" --function swap_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*TuplePair.rs: swap_pair lowers to a different normal form' \
+                && printf '%s' "$out" | grep -q 'austral: Tag200(x, y)'; then
+                st_ok "coreir control: a swapped pair is a different normal form, with both shown"
+            else
+                st_no "coreir control: expected exit 1 naming Tag200(x, y) (rc=$rc)"
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
 

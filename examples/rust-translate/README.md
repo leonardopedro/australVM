@@ -22,8 +22,10 @@ only when three gates agree.
 | `IfChoose.aum` | the same `choose` in the `let` + `return (if … then … else …)` form, for the `coreir` differential |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
 | `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
+| `TuplePair.aum` | the same pair in the `Tag200(y, x)` wire form, for the `coreir` differential |
 | `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
 | `BumpMut.rs` | the G12.7 `&mut i64` fixture: one `&mut i64` parameter read as the returned `(i64, i64)` pair |
+| `BumpMut.aum` | the same returned pair in the `Tag200` wire form, for the `coreir` differential |
 | `MutWrong.rs` | the G12.7 control: a second `&mut` parameter the reader refuses as `parameter` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
@@ -174,7 +176,14 @@ compared by UNF hash plus the isomorphism witness:
 `IfChoose.aum` is the same `choose` written `let one: Int64 := 1; let two: Int64
 := 2; return (if n < 2 then one else two);`, which both the compiler and the
 logos parser accept, so the `if` fragment has a differential too (row 28). The
-symbolic lowering is `(ite (Lt64 n 2) 1 2)`. The binary is found through
+symbolic lowering is `(ite (Lt64 n 2) 1 2)`. The tuple return has one too
+(row 38): `TuplePair.aum` writes the returned pair as the constructor
+`Tag200(y, x)`, the wire form the emitter uses for `Con(TUPLE_TAG, …)`, and
+both sides read `Tag200(y, x)`; a swapped pair is refused (row 40). The
+`&mut i64` pair is row 39: `BumpMut.aum` reads `(Add64 x y)` into `nx`, uses
+the clone chain the linear checker needs to consume it twice, and returns
+`Tag200(a, b)`, which matches the Rust lowering's `(new x, Rust result)` pair.
+The binary is found through
 `UNFER_LOGOS_BIN`, else `../unfer/target/{release,debug}/logos`; without it the
 rows are `[gap]`, and the subcommand exits 2. A changed operator is refused
 with both normal forms shown (row 29). This compares the Rust front end with
@@ -262,7 +271,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: thirty-seven rows over the fixtures, no model involved
+# the whole selftest: forty rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
