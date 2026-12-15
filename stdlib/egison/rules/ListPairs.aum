@@ -39,6 +39,7 @@ module body Egison.Rules.ListPairs is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -54,6 +55,7 @@ module body Egison.Rules.ListPairs is
             position => 0,
             inner => 1,
             strategy => strategy,
+            breadth => isBreadthFirst(strategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -68,7 +70,7 @@ module body Egison.Rules.ListPairs is
 
     generic [R: Region]
     function advanceRow(cursor: &![Cursor, R]): Bool is
-        if isBreadthFirst(cursor->strategy) then
+        if cursor->breadth then
             var i: Index := cursor->position;
             var span: Index := cursor->inner;
             if span = 0 then
@@ -99,31 +101,24 @@ module body Egison.Rules.ListPairs is
             skip;
         end if;
         var i: Index := cursor->position;
-        var found: Bool := false;
-        var searching: Bool := true;
-        while searching do
-            if ((i + 2) > cursor->count) then
-                searching := false;
-                cursor->position := cursor->count;
-            else
-                let left: Int64 := get(cursor->target, i);
-                let j: Index := cursor->inner;
-                let right: Int64 := get(cursor->target, j);
-                let nextInner: Index := j + 1;
-                if nextInner >= cursor->count then
-                    cursor->position := i + 1;
-                    cursor->inner := i + 2;
-                else
-                    cursor->position := i;
-                    cursor->inner := nextInner;
-                end if;
-                cursor->left := left;
-                cursor->right := right;
-                found := true;
-                searching := false;
-            end if;
-        end while;
-        return found;
+        if (i + 2) > cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let left: Int64 := get(cursor->target, i);
+        let j: Index := cursor->inner;
+        let right: Int64 := get(cursor->target, j);
+        let nextInner: Index := j + 1;
+        if nextInner >= cursor->count then
+            cursor->position := i + 1;
+            cursor->inner := i + 2;
+        else
+            cursor->position := i;
+            cursor->inner := nextInner;
+        end if;
+        cursor->left := left;
+        cursor->right := right;
+        return true;
     end;
 
     generic [R: Region]
@@ -150,19 +145,20 @@ module body Egison.Rules.ListPairs is
         cursor->position := 0 : Index;
         cursor->inner := 1 : Index;
         cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
         cursor->left := 0 : Int64;
         cursor->right := 0 : Int64;
         return nil;
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
         release(target);
         return nil;
     end;
 
     function finishKeeping(cursor: Cursor): Target is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
         return target;
     end;
 
