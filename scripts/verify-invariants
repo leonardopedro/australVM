@@ -5050,6 +5050,33 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
                echo 'lfi-ring: no austral/modhost in this tree, so the module-side push is not measured here'; \
              fi )"
 
+# §2c item 3: the umbrella front-end takes the hardening posture as data. The
+# switches reach the compiler only when the posture asks, the ambient lowering
+# variables are scrubbed (and re-added only by the posture), the audit policy
+# is carried as fields, and the front-end cache key hashes both switches and
+# both policy fields, so a sandboxed, totality-checked or narrowed-policy
+# artifact cannot collide with an unhardened one. The behaviour is measured by
+# the two test pairs named here; this pin keeps the wiring from drifting out
+# from under them.
+check "LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)" \
+    bash -c "grep -q 'pub struct Hardening' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'flags.push(\"--lfi-sandbox\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'flags.push(\"--pkg-totality=true\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env_remove(\"AVM_LFI_SANDBOX\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env_remove(\"AVM_FUEL_BUDGET\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env(\"AVM_LFI_SANDBOX\", \"1\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q '(\"AVM_LFI_ALLOW\", hardening.allow.as_deref())' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q '(\"AVM_LFI_DENY\", hardening.deny.as_deref())' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'fn the_unhardened_posture_passes_no_switch_and_scrubs_the_fold_replaced_budget' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'fn a_hardened_posture_passes_its_switches_and_its_own_audit_policy' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'pub const SCHEMA: &str = \"umbrella.frontend-cache/2\"' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'if hardening.sandbox { b\"on\" } else { b\"off\" }' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'if hardening.totality { b\"on\" } else { b\"off\" }' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q '(\"lfi-allow\", hardening.allow.as_deref())' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q '(\"lfi-deny\", hardening.deny.as_deref())' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'fn the_hardening_posture_and_its_audit_policy_are_part_of_the_key' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'doc.hardening()' '$repo_root/umbrella/src/main.rs'"
+
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
 # not built — the verifier exists, the loader calls it on the cell and on every

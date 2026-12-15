@@ -2915,7 +2915,10 @@ refuses — and neither plan claims the other's evidence.
    fuel counter bounds a loop by aborting, so `AVM_FUEL_BUDGET` is neither
    threaded nor hashed here. `AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are
    mapped-code properties applied after the `--emit-cps-only` artifact exists,
-   so they are not part of its key.
+   so they are not part of its key. The gate pins the wiring — the struct, the
+   two switches, the scrubbed and re-added variables, the policy fields, the
+   cache schema and both test names — as
+   `LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)`.
 4. **Memory-model boundary with host `cap-std` & adapter handles (`avm-adapter-rt`):**
    Under L6, `au_alloc`/`au_calloc` bump-allocate in `[arena_base, arena_base + arena_len)`
    with **`au_free` as a no-op** (`LFI-6001` on exhaustion). Host `cap-std`
@@ -2999,10 +3002,14 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
 ## 5. Open decisions
 
 1. L3: **answered** — `--lfi-sandbox` is now an explicit compiler CLI flag and
-   `[limits] sandbox = true` is mandatory on hosted compiles (L3). Remaining
-   Umbrella integration seam: threading `--lfi-sandbox` explicitly through
-   `umbrella/src/frontend.rs` and keying LFI flags in `umbrella/src/cache.rs`
-   (§2c).
+   `[limits] sandbox = true` is mandatory on hosted compiles (L3). The Umbrella
+   seam is landed too (§2c item 3): `umbrella/src/frontend.rs` takes the
+   posture as `Hardening`, passes `--lfi-sandbox`/`--pkg-totality=true` only
+   when asked, scrubs the ambient `AVM_LFI_SANDBOX`/`AVM_FUEL_BUDGET` and
+   carries `AVM_LFI_ALLOW`/`DENY` as data, and `umbrella/src/cache.rs`
+   (`umbrella.frontend-cache/2`) keys the switches and the policy pair; the
+   gate pins this wiring as
+   `LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)`.
 2. L5: **answered & implemented** — `enable_pinned_reg` (`x21`) plus `x18`
    exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
    `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5.

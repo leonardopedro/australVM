@@ -1231,10 +1231,10 @@ the artifact, so `mm0-c` checks them too.
   against the evidence, and the counter is `scripts/check-census` — the numbers
   below are its output on this tree, not a hand count. It runs in CI on every
   push and pull request (`build-and-test.yml`'s `census` job), so a `check` that
-  lands without this paragraph moving fails the run. Of 430 `check` statements,
-  266 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
+  lands without this paragraph moving fails the run. Of 431 `check` statements,
+  267 distinct texts remain once a trailing count parenthetical (`($n name(s))`,
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
-  number, not a different claim. 41 of those 266 have a measured perturbed-tree
+  number, not a different claim. 41 of those 267 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
   per-artifact name rather than one of the 265 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
@@ -1426,6 +1426,7 @@ the artifact, so `mm0-c` checks them too.
   | `Egison: the conformance pin has a negative control` | none | the control script's existence; the gate cannot run it, because it runs the gate |
   | `Egison: the conformance control moves the copy through the gate's own hook` | none | greps the control for the hook it names, and the gate for that hook |
   | `Egison: the conformance control drifts an expectation the oracle declares` | none | compares an expectation in the oracle with the control's copy of it |
+  | `LFI: the umbrella front-end passes the hardening posture and keys it in the cache` | none | greps `umbrella/src/frontend.rs`, `cache.rs` and `main.rs` for the posture struct, the two switch flags, the scrubbed and re-added variables, the policy fields, the cache schema and the two test names; the tests themselves run in the umbrella suite |
   | `LFI: the LFI-5001 audit keeps its clamp, allocator and field-offset legs` | none | greps the audit body for the three recognisers, their refusal wording and the three behavioural test names; the row below carries the mutation |
   | `LFI: the audit-leg pin refuses each removed leg in turn` | control | writes a scratch copy per leg (clamp, allocator, field-offset) and one with the refusal gone, and requires the pin to fail on each, with the mutation checked as applied |
   | `LFI: the L8 acceptance script still runs its six transcripts` | none | greps `scripts/lfi-acceptance` for each transcript pass line and the marker that makes it that case (b, d, e, f); the row below carries the mutation |
