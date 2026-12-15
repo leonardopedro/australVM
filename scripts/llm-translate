@@ -166,6 +166,7 @@ GENERATOR=
 FUNCTION=add_pair
 MIR_GATE=unknown
 BODY_GATE=net
+REF_GATE=unknown
 MAX_RETRIES=3
 RECORD=
 ORACLE=${DNX_VERIFY:-}
@@ -401,6 +402,7 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "attempts": %s,\n' "$2"
         printf '  "max_retries": %s,\n' "$MAX_RETRIES"
         printf '  "mir_gate": "%s",\n' "$6"
+        printf '  "reference_gate": "%s",\n' "$REF_GATE"
         printf '  "body_gate": "%s",\n' "$([ "$BODY_GATE" = cps ] && printf 'cps lowering (G12.9)' || printf 'net-layer open body')"
         printf '  "static_gate": "%s",\n' "$3"
         printf '  "closed_value_gate": "%s",\n' "$4"
@@ -411,6 +413,24 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "verdict": "%s"\n' "$1"
         printf '}\n'
     } > "$RECORD"
+}
+
+# The logos binary that carries the Rust->CoreIR lowering (G12.10):
+# `UNFER_LOGOS_BIN` when set, else the sibling checkout's build.
+find_logos() {
+    local logos=${UNFER_LOGOS_BIN:-} cand
+    if [ -n "$logos" ]; then
+        [ -x "$logos" ] || return 1
+        printf '%s\n' "$logos"
+        return 0
+    fi
+    for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
 }
 
 cmd_run() {
@@ -435,6 +455,33 @@ cmd_run() {
         | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
     MIR_GATE="in_fragment ($mir_ops)"
     printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
+
+    # Stage 0c: the Rust reference and the Austral reference must describe the
+    # same function when the Rust->CoreIR front end is available (G12.10). A
+    # host without the logos binary records the check as not covered; a pair
+    # that lowers to different normal forms is refused before a candidate is
+    # generated, because the loop would otherwise verify a candidate against a
+    # reference that contradicts the Rust source.
+    local logos_bin iso_out iso_rc
+    if logos_bin=$(find_logos); then
+        iso_out=$("$logos_bin" iso-rust "$RUST" "$REFERENCE" --entry "$FUNCTION" 2>&1)
+        iso_rc=$?
+        case $iso_rc in
+            0) REF_GATE="equivalent (rust_front vs Austral parser)" ;;
+            1)
+                printf '%s\n' "$iso_out" >&2
+                printf '[FAIL] %s: the Rust reference and %s lower to different normal forms\n' \
+                    "$RUST" "$REFERENCE" >&2
+                return 1
+                ;;
+            *)
+                REF_GATE="not covered — logos could not lower the pair: $(printf '%s\n' "$iso_out" | head -n 1)"
+                ;;
+        esac
+    else
+        REF_GATE="not covered — no logos binary (set UNFER_LOGOS_BIN, G12.10)"
+    fi
+    printf 'llm-translate: reference gate: %s\n' "$REF_GATE"
 
     # Stage 0b: which body gate can compare this reference? A `let`/`return`
     # body goes to the net layer. An `if` body is refused there (its statement
@@ -1068,7 +1115,7 @@ cmd_coreir() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Thirty rows, each a property of the loop rather than of a model: a missing
+# Thirty-three rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1087,8 +1134,10 @@ cmd_coreir() {
 # tuple return M2's subset lists (an `(i64, i64)` read as `tuple`, and an
 # `(i64, bool)` return refused with its type shown), and the differential check
 # through logos (`coreir`): the Rust source lowered to the same normal form as
-# the Austral reference, a changed operator refused, and an absent logos binary
-# a gap.
+# the Austral reference, a changed operator refused, an absent logos binary a
+# gap — and that same comparison wired into `run`, which records an agreeing
+# pair, refuses a disagreeing one before generation, and records a missing
+# binary as not covered.
 
 SELFTEST_FAIL=0
 
@@ -1511,7 +1560,8 @@ cmd_selftest() {
         rc=$?
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/if.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/if.json" \
-            && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json"; then
+            && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json" \
+            && grep -q '"reference_gate": "not covered' "$tmp/if.json"; then
             st_ok "run: an if body is verified at the CPS lowering with no net oracle, and the record says what was not covered"
         else
             st_no "run: expected an if body to be compared, not refused (rc=$rc)"
@@ -1575,7 +1625,7 @@ cmd_selftest() {
             done
         fi
         if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
-            st_gap "rows 27-29 not made: no logos binary (set UNFER_LOGOS_BIN)"
+            st_gap "rows 27-31 not made: no logos binary (set UNFER_LOGOS_BIN)"
         else
             # 27. M2's differential check: the Rust reference is lowered, not
             #     only named, and its normal form matches the Austral
@@ -1619,9 +1669,55 @@ cmd_selftest() {
                 st_no "coreir control: expected exit 1 naming (Sub64 x y) (rc=$rc)"
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
+
+            # 30. G12.10 wired into `run`: before the generator is called, the
+            #     Rust reference and the Austral reference are checked to lower
+            #     to the same normal form, and the record says the gate ran.
+            out=$("$SELF" run --rust "$rust" --reference "$ref" \
+                --candidate "$tmp/refgate.aum" --generator "$stub clean" \
+                --record "$tmp/refgate.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/refgate.json" \
+                && grep -q '"reference_gate": "equivalent' "$tmp/refgate.json"; then
+                st_ok "run: the reference pair is lowered and compared before the loop runs"
+            else
+                st_no "run: expected the reference gate to report equivalent (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 31. The control: a Rust reference whose body disagrees with the
+            #     Austral reference stops the run before any candidate is
+            #     generated, so a contradictory pair cannot be "verified".
+            sed 's/x + y/x - y/' "$rust" > "$tmp/add-sub.rs"
+            out=$("$SELF" run --rust "$tmp/add-sub.rs" --reference "$ref" \
+                --candidate "$tmp/refdiff.aum" --generator "$stub clean" \
+                --record "$tmp/refdiff.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q 'lower to different normal forms' \
+                && [ ! -e "$tmp/refdiff.aum" ]; then
+                st_ok "run control: a Rust and an Austral reference that disagree are refused before generation"
+            else
+                st_no "run control: expected exit 1 and no candidate written (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
         fi
 
-        # 30. No logos binary: a gap, not a failure and not a pass.
+        # 32. No logos binary in `run`: the gate is recorded as not covered, not
+        #     a gap and not a silent pass.
+        out=$(UNFER_LOGOS_BIN="$tmp/absent-logos" "$SELF" run --rust "$rust" \
+            --reference "$ref" --candidate "$tmp/nologos.aum" \
+            --generator "$stub clean" --record "$tmp/nologos.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/nologos.json" \
+            && grep -q '"reference_gate": "not covered — no logos binary' "$tmp/nologos.json"; then
+            st_ok "run: no logos binary is recorded as not covered, not a silent pass"
+        else
+            st_no "run: expected verified + not covered for the missing logos binary (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 33. No logos binary: a gap, not a failure and not a pass.
         out=$(UNFER_LOGOS_BIN="$tmp/absent-logos" "$SELF" coreir \
             --rust "$rust" --austral "$ref" --function add_pair 2>&1)
         rc=$?

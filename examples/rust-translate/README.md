@@ -173,6 +173,13 @@ with both normal forms shown (row 29). This compares the Rust front end with
 the Austral one, not with the compiler's CPS lowering: that lowering and the
 differential against it are still missing.
 
+`run` uses the same comparison as its stage 0c, before the generator is called.
+An agreeing pair is recorded in `reference_gate` as `equivalent`; a pair that
+lowers to different normal forms stops the run with exit 1 before any candidate
+is written (row 31); and a host without the logos binary or a reference the
+logos parser cannot read records `not covered` (rows 32 and 23), the same way
+`behavioural_gate` records what the loop cannot compare.
+
 ## The CPS pair (G12.9)
 
 The net layer refuses an `if` body (row 10), so the CPS lowering is the only
@@ -238,7 +245,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: thirty rows over the fixtures, no model involved
+# the whole selftest: thirty-three rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
