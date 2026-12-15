@@ -62,9 +62,11 @@ truth the gates compare against.
 3. **Body gate** — the net layer's `dnx-verify austral-hash --expr '<body>'`
    for each side; the two digests must match. The body is the function itself
    with its parameters unknown, so this gate compares the program and not one
-   of its values. An `if` body is not that shape: the net layer refuses it, so
+   of its values. An `if` or loop body is not that shape: the net layer refuses it, so
    the run compares the two modules' CPS lowering instead (G12.9, below), and
-   the record names which gate decided in `body_gate`.
+   the record names which gate decided in `body_gate`. A loop reference also
+takes the CPS gate to bypass the MIR read, and its Rust side is compared with
+`rust-cps` as the reference gate (rows 58–60).
 
 The third gate is not redundant. A body of `((x - y) + 8)` returns the
 reference's 7 on `main`'s fixed call and passes the second gate; only the third
@@ -243,7 +245,7 @@ Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
 expects the refusal with both bodies shown. A `rust-cps` comparison needs both
 `logos` and `austral`; a missing either is exit 2, `[gap]`.
 
-M3 adds the finite-range loop (rows 51–53): a counted Rust
+M3 adds the finite-range loop (rows 51–53 and 58–60): a counted Rust
 `for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
 `i <= 9`, body ending `i = i + 1;`) both lower to the same CPS body the
 compiler emits for the Austral `for i from 0 to 9` in `LoopSum.aum` — the two
@@ -251,7 +253,10 @@ bound temporaries, the loop variable, `while (i <= end)` with the increment
 appended, and a temporary per assignment. Row 53 changes the loop body in the
 reference and requires the refusal with both bodies shown. The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
-(row 57).
+(row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
+recorded as not covered and the Rust side read by `rust-cps` as the reference
+gate; row 58 pins the verified run, row 59 a changed loop body refused, and
+row 60 a disagreeing loop reference pair refused before generation.
 
 ## The CPS pair (G12.9)
 
@@ -327,7 +332,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: fifty-seven rows over the fixtures, no model involved
+# the whole selftest: sixty rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -363,4 +368,7 @@ pin an agreeing input set, a differing one, both sides stopping, and the record
 fields through `run`. Rows 54–56 do the same for M3's loops: the Rust `for`
 and the bounded `while` agree with the Austral `for` on `0;1;4;-3`, and a
 reference one iteration short is refused with `input 1: rust 10, austral 9`.
+Rows 58–60 cover the loop pair through `run`: verified at the CPS lowering
+with the MIR gate not covered, a changed loop body refused, and a disagreeing
+loop reference pair refused before generation.
 The trap pair also compares a stop and a message, not a value.

@@ -161,6 +161,22 @@ uses_if() { # file function
     ' "$1"
 }
 
+# Does the named function's body carry a `for` or `while` keyword? The MIR
+# reader refuses a loop (G12.7) and the net body gate refuses it too, so `run`
+# takes the CPS lowering gate for such a reference and reads the Rust side
+# with `rust-cps` instead of the MIR.
+uses_loop() { # file function
+    awk -v fn="$2" '
+        !inside {
+            if ($0 ~ ("^[ \\t]*function[ \\t]+" fn "\\(")) inside = 1
+            next
+        }
+        /^[ \t]*end;[ \t]*$/ { exit }
+        /(^|[^A-Za-z0-9_])(for|while)[ \t]/ { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
+}
+
 # ── run ─────────────────────────────────────────────────────────────────────
 
 RUST=
@@ -170,6 +186,7 @@ GENERATOR=
 FUNCTION=add_pair
 MIR_GATE=unknown
 BODY_GATE=net
+LOOP_REF=0
 REF_GATE=unknown
 MAX_RETRIES=3
 RECORD=
@@ -206,7 +223,19 @@ parse_run() {
 
 prompt_text() { # feedback
     local feedback=${1:-} rule shape call
-    if [ "$BODY_GATE" = cps ]; then
+    if [ "$LOOP_REF" -eq 1 ]; then
+        call="$FUNCTION(<literal>)"
+        rule="- the body is one bounded finite-range \`for\` fold (\`for i from A to B do ... end for;\`)
+  followed by \`return <expr>;\` — no \`while\`, no second loop, no call other
+  than the one below;"
+        shape="    function $FUNCTION(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 9 do
+            total := total + n;
+        end for;
+        return total;
+    end;"
+    elif [ "$BODY_GATE" = cps ]; then
         call="$FUNCTION(<literal>)"
         rule="- the body is exactly one \`if\`: a comparison of \`n\` with a literal,
   and \`return <literal>;\` in each arm — no loop, no second \`if\`, no call other
@@ -349,7 +378,9 @@ $value_log"
             if [ "$cps_rc" -ne 0 ]; then
                 gate_b=different
                 printf '%s\n' "$cps_out" >&2
-                feedback="body gate (the net layer refuses an \`if\` body, so the CPS
+                local refused_shape="an \`if\` body"
+                [ "$LOOP_REF" -eq 1 ] && refused_shape="a loop body"
+                feedback="body gate (the net layer refuses $refused_shape, so the CPS
 lowering is compared instead):
 $cps_out"
                 printf 'llm-translate: attempt %s: CPS lowering gate: different\n' "$attempt" >&2
@@ -407,7 +438,7 @@ form, not only its value."
 
         record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE" "$behaviour_gate"
         if [ "$BODY_GATE" = cps ]; then
-            printf "llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses an \`if\` body, so the closed-value gate is not covered)\n"
+            printf 'llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses this body, so the closed-value gate is not covered)\n'
             return 0
         fi
         printf 'llm-translate: verified — static gate accepted, closed value identical, body net identical (attempt %s)\n' "$attempt"
@@ -442,7 +473,11 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir, behaviour
         else
             printf '  "inputs": "none given (--inputs; the fixed call in main is not a sample set)",\n'
         fi
-        printf '  "step_bound": "none (no loop in the compared fragment)",\n'
+        if [ "$LOOP_REF" -eq 1 ]; then
+            printf '  "step_bound": "bounded finite-range fold (the compared body has a counted loop)",\n'
+        else
+            printf '  "step_bound": "none (no loop in the compared fragment)",\n'
+        fi
         printf '  "behavioural_gate": "%s",\n' "$7"
         printf '  "verdict": "%s"\n' "$1"
         printf '}\n'
@@ -477,18 +512,26 @@ cmd_run() {
     # Stage 0: the Rust side is read, not quoted (G12.7). The loop compares an
     # Austral body against a Rust body, so a Rust body the reader cannot see
     # makes the run unmeasured: it exits 2 as a gap, and a `rustc` that is
-    # absent is a gap too; neither is a pass.
+    # absent is a gap too; neither is a pass. The MIR reader refuses a loop
+    # (row 15), so a loop reference is read by `rust-cps` in stage 0c instead,
+    # and the MIR gate is recorded as not covered rather than as a gap.
     local mir_log mir_rc mir_ops
-    mir_log=$("$SELF" mir --rust "$RUST" --function "$FUNCTION" 2>&1)
-    mir_rc=$?
-    if [ "$mir_rc" -ne 0 ]; then
-        printf '%s\n' "$mir_log" >&2
-        gap "the Rust reference is not readable as the compared fragment (above); the loop cannot translate what it cannot read"
+    if uses_loop "$REFERENCE" "$FUNCTION"; then
+        LOOP_REF=1
+        MIR_GATE="not covered — the MIR reader refuses a loop (G12.7); the Rust side is read by rust-cps"
+        printf 'llm-translate: the reference body contains a loop; the MIR reader refuses it, so the Rust side is read by rust-cps\n'
+    else
+        mir_log=$("$SELF" mir --rust "$RUST" --function "$FUNCTION" 2>&1)
+        mir_rc=$?
+        if [ "$mir_rc" -ne 0 ]; then
+            printf '%s\n' "$mir_log" >&2
+            gap "the Rust reference is not readable as the compared fragment (above); the loop cannot translate what it cannot read"
+        fi
+        mir_ops=$(printf '%s\n' "$mir_log" \
+            | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
+        MIR_GATE="in_fragment ($mir_ops)"
+        printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
     fi
-    mir_ops=$(printf '%s\n' "$mir_log" \
-        | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
-    MIR_GATE="in_fragment ($mir_ops)"
-    printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
 
     # Stage 0c: the Rust reference and the Austral reference must describe the
     # same function when the Rust->CoreIR front end is available (G12.10). A
@@ -497,7 +540,30 @@ cmd_run() {
     # generated, because the loop would otherwise verify a candidate against a
     # reference that contradicts the Rust source.
     local logos_bin iso_out iso_rc
-    if logos_bin=$(find_logos); then
+    if [ "$LOOP_REF" -eq 1 ]; then
+        # The CoreIR lowering refuses loops (row 57), so a loop reference pair
+        # is compared through `rust-cps` instead: the Rust side's CPS lowering
+        # against the compiler's CPS body for the Austral reference.
+        if logos_bin=$(find_logos); then
+            iso_out=$("$SELF" rust-cps --rust "$RUST" --austral "$REFERENCE" \
+                --function "$FUNCTION" 2>&1)
+            iso_rc=$?
+            case $iso_rc in
+                0) REF_GATE="equivalent (rust_front CPS vs Austral CPS)" ;;
+                1)
+                    printf '%s\n' "$iso_out" >&2
+                    printf '[FAIL] %s: the Rust reference and %s lower to different CPS bodies\n' \
+                        "$RUST" "$REFERENCE" >&2
+                    return 1
+                    ;;
+                *)
+                    REF_GATE="not covered — rust-cps could not lower the pair: $(printf '%s\n' "$iso_out" | head -n 1)"
+                    ;;
+            esac
+        else
+            REF_GATE="not covered — no logos binary (set UNFER_LOGOS_BIN, G12.10)"
+        fi
+    elif logos_bin=$(find_logos); then
         iso_out=$("$logos_bin" iso-rust "$RUST" "$REFERENCE" --entry "$FUNCTION" 2>&1)
         iso_rc=$?
         case $iso_rc in
@@ -527,7 +593,11 @@ cmd_run() {
     # that is neither stops the run as a gap: nothing compared it.
     local body_err
     body_err=$(mktemp)
-    if uses_if "$REFERENCE" "$FUNCTION"; then
+    if [ "$LOOP_REF" -eq 1 ]; then
+        BODY_GATE=cps
+        REF_BODY=
+        printf 'llm-translate: the reference body contains a loop, which the net layer refuses; the CPS lowering gate compares it (G12.9)\n'
+    elif uses_if "$REFERENCE" "$FUNCTION"; then
         BODY_GATE=cps
         REF_BODY=
         printf "llm-translate: the reference body contains an \`if\`, which the net layer refuses or cannot hash; the CPS lowering gate compares it (G12.9)\n"
@@ -1501,7 +1571,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Fifty-seven rows, each a property of the loop rather than of a model: a missing
+# Sixty rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1534,7 +1604,10 @@ cmd_behaviour() {
 # and the `&mut i64` pair, with a changed operator refused), and M3's loop rows
 # (a Rust `for` and a bounded `while` lowered to the compiler's finite-range
 # loop, a changed body refused, the behavioural gate agreeing and its control
-# refusing, and the structural gate still refusing loops by name).
+# refusing, and the structural gate still refusing loops by name), and the loop
+# pair wired into `run` (a loop reference compared at the CPS lowering, with
+# the Rust side read by rust-cps and the MIR gate not covered; a changed loop
+# body refused; a disagreeing reference pair refused before generation).
 
 SELFTEST_FAIL=0
 
@@ -2191,9 +2264,65 @@ BEH_EOF
                 st_no "rust-cps control: expected exit 1 naming (v1 + 1) (rc=$rc)"
                 printf '%s\n' "$out" | sed 's/^/         /'
             fi
+
+            # 58. M3 wired into `run`: a loop reference used to stop the run at
+            #     the MIR read as a gap (row 15). The MIR gate is now recorded
+            #     as not covered, the Rust side is read by rust-cps (the
+            #     reference gate), and the candidate is compared at the CPS
+            #     lowering with no net oracle named.
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$loop_ref" --candidate "$tmp/loop-run.aum" \
+                --generator "$stub loopbody" --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loop-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loop-run.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loop-run.json" \
+                && grep -q '"closed_value_gate": "not-covered"' "$tmp/loop-run.json" \
+                && grep -q '"mir_gate": "not covered — the MIR reader refuses a loop' "$tmp/loop-run.json" \
+                && grep -q '"reference_gate": "equivalent (rust_front CPS vs Austral CPS)"' "$tmp/loop-run.json" \
+                && grep -q '"step_bound": "bounded finite-range fold' "$tmp/loop-run.json"; then
+                st_ok "run: a loop reference is verified at the CPS lowering, read by rust-cps, with the MIR gate not covered"
+            else
+                st_no "run: expected a loop reference to be compared, not refused (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 59. The loop run's control: a changed loop body is refused there.
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$loop_ref" --candidate "$tmp/loop-wrong-run.aum" \
+                --generator "$stub loopwrong" --max-retries 0 \
+                --oracle "$tmp/absent-oracle" --record "$tmp/loop-wrong-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loop-wrong-run.json" \
+                && grep -q '"open_body_gate": "different"' "$tmp/loop-wrong-run.json" \
+                && printf '%s' "$out" | grep -q 'lowers to a different CPS body'; then
+                st_ok "run control: a loop candidate with a changed body is refused by the CPS gate"
+            else
+                st_no "run control: expected exit 1 + a CPS difference for the loop body (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 60. The loop reference gate's control: a Rust source and an
+            #     Austral reference that lower to different loop bodies stop
+            #     the run before any candidate is generated.
+            sed 's/total := total + n;/total := total + 1;/' "$loop_ref" > "$tmp/loop-ref-wrong.aum"
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$tmp/loop-ref-wrong.aum" --candidate "$tmp/loop-refdiff.aum" \
+                --generator "$stub loopbody" --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loop-refdiff.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q 'lower to different CPS bodies' \
+                && [ ! -e "$tmp/loop-refdiff.aum" ]; then
+                st_ok "run control: a Rust and an Austral loop reference that disagree are refused before generation"
+            else
+                st_no "run control: expected exit 1 and no candidate written for the loop references (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
             fi
         else
-            st_gap "rows 51-53 not made: the compiler and logos are both needed"
+            st_gap "rows 51-53 and 58-60 not made: the compiler and logos are both needed"
         fi
 
         # 54. M3 behavioural gate: the Rust `for` and the Austral `for`
