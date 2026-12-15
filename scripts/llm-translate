@@ -1396,9 +1396,10 @@ cmd_rust_cps() {
 # Austral side is a driver module that imports the function and prints each
 # call with `printLn`. The two output lists must match; when both sides stop on
 # the input set (a trap), that input counts as equal, as step 5 says. Only
-# `i64`/`Int64` and `i64`/`Index` parameters (an `Index` argument must be a
-# non-negative integer, because the Austral side builds it as one) and an
-# `Int64` return are in this gate; anything else is a gap.
+# `i64`/`Int64`, `i64`/`Index` (an `Index` argument must be a non-negative
+# integer, because the Austral side builds it as one), `bool`/`Bool` (the
+# input token is `true` or `false`) parameters and an `Int64` or `Bool`
+# return are in this gate; anything else is a gap.
 
 behaviour_signature() { # file function -> module|params|return
     local file=$1 fn=$2 module sig
@@ -1455,8 +1456,10 @@ cmd_behaviour() {
     case $module in
         *[!A-Za-z0-9_.]*) gap "not a module name: $module" ;;
     esac
-    [ "$ret" = "Int64" ] \
-        || gap "the behavioural gate covers an Int64 return; $austral returns $ret"
+    case $ret in
+        Int64 | Bool) ;;
+        *) gap "the behavioural gate covers an Int64 or Bool return; $austral returns $ret" ;;
+    esac
 
     local -a param_parts param_types param_names
     IFS=',' read -ra param_parts <<< "$params"
@@ -1467,7 +1470,8 @@ cmd_behaviour() {
         case $p in
             *:Int64) ptype=Int64 ;;
             *:Index) ptype=Index ;;
-            *) gap "the behavioural gate covers Int64 and Index parameters; $function has $p" ;;
+            *:Bool) ptype=Bool ;;
+            *) gap "the behavioural gate covers Int64, Index and Bool parameters; $function has $p" ;;
         esac
         pname=${p%%:*}
         valid_name "$pname" || gap "not a parameter name: $pname"
@@ -1492,6 +1496,10 @@ cmd_behaviour() {
                 Index)
                     printf '%s' "$v" | grep -Eq '^[0-9]+$' \
                         || die 2 "not a non-negative integer in input '$row' for Index parameter ${param_names[$k]}: $v"
+                    ;;
+                Bool)
+                    printf '%s' "$v" | grep -Eq '^(true|false)$' \
+                        || die 2 "not a boolean (true or false) in input '$row' for Bool parameter ${param_names[$k]}: $v"
                     ;;
                 *)
                     printf '%s' "$v" | grep -Eq '^-?[0-9]+$' \
@@ -1612,7 +1620,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Sixty-eight rows, each a property of the loop rather than of a model: a missing
+# Seventy rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1654,7 +1662,8 @@ cmd_behaviour() {
 # variable inclusive bound with an `Index` parameter in the behavioural gate
 # (a negative `Index` argument refused by name), and that loop through `run`
 # (the prompt follows the reference's signature and loop header, and
-# `run --inputs` also passes the behavioural gate).
+# `run --inputs` also passes the behavioural gate), and a `Bool` parameter and
+# return in the behavioural gate (a non-boolean token refused by name).
 
 SELFTEST_FAIL=0
 
@@ -1697,6 +1706,8 @@ cmd_selftest() {
     local loop_excl_var_rust="$fixtures/LoopExclusiveVar.rs"
     local loop_bound_rust="$fixtures/LoopBound.rs"
     local loop_bound_ref="$fixtures/LoopBound.aum"
+    local bool_pick_rust="$fixtures/BoolPick.rs"
+    local bool_pick_ref="$fixtures/BoolPick.aum"
     local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
@@ -2515,6 +2526,33 @@ BEH_EOF
             st_ok "behaviour control: a negative Index argument is refused by name"
         else
             st_no "behaviour control: expected exit 2 naming the Index parameter rule (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 69. The behavioural gate with a `Bool` parameter and a `Bool`
+        #     return: the inputs use `true`/`false` tokens and the outputs
+        #     print as `true`/`false` on both sides.
+        out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
+            --inputs "true 3;false -2;true -2;false 3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick agrees on 4 input(s): true 3 => true; false -2 => true; true -2 => false; false 3 => false;'; then
+            st_ok "behaviour: a Bool parameter and Bool return agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four Bool outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 70. The `Bool` parameter control: a token other than `true`/`false`
+        #     is refused before either side is built, naming the parameter.
+        out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
+            --inputs "yes 3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] \
+            && printf '%s' "$out" | grep -q "not a boolean (true or false) in input 'yes 3' for Bool parameter flag: yes"; then
+            st_ok "behaviour control: a non-boolean input token is refused by name"
+        else
+            st_no "behaviour control: expected exit 2 naming the Bool parameter rule (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 

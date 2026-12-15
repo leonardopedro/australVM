@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, sixty-eight-row
+  shipped the loop and its gates for one fragment (`§12.1b`, seventy-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3379,7 +3379,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a sixty-eight-row
+`examples/rust-translate/` implement §12.3's loop and pass a seventy-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3485,11 +3485,11 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — sixty-eight rows, all `[pass]` on this host
+`scripts/llm-translate selftest` — seventy rows, all `[pass]` on this host
 (rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67 and 68 need the `../unfer` `logos`
 binary; rows 41–46, 51–53, 58–62 and 67 also need `austral`; rows 47–49, 54–56, 63,
-65 and 68 need `rustc` and `austral`, row 50 also needs `dnx-verify`, row 66 needs
-neither binary (input validation); they are `[gap]`
+65, 68 and 69 need `rustc` and `austral`, row 50 also needs `dnx-verify`, rows 66
+and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose):
 
 | row | what it pins |
@@ -3562,6 +3562,8 @@ on a host without them, and rows 32–33 name an absent one on purpose):
 | 66 | M3 behavioural control: a negative `Index` argument (`4 -1`) is refused (exit 2) naming parameter `m` and the non-negative rule, before either side is built |
 | 67 | M3 `run` with the `Index`-bound loop reference: verified at the CPS lowering, the prompt names the reference's own signature `sum_to(n: Int64, m: Index): Int64` and loop header `for i from 0 to m do` |
 | 68 | M3 `run --inputs` on that loop: verified, and the record says `agreed on inputs: 1 9;4 4` with the bounded-fold `step_bound` |
+| 69 | G12.8 behavioural gate with a `Bool` parameter and `Bool` return: `BoolPick.rs` and `BoolPick.aum` agree on `true 3;false -2;true -2;false 3` (`true, true, false, false` through `printLn`/`println!`) |
+| 70 | G12.8 behavioural control: a non-boolean input token (`yes 3`) is refused (exit 2) naming Bool parameter `flag` and the `true`/`false` rule, before either side is built |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3729,8 +3731,9 @@ that gate itself for such a reference. Step 5 — the behavioural gate — is no
  with `-C overflow-checks=on -C panic=abort`; the Austral side is a driver
  module that imports the function. The two output lists must match; both sides
  stopping on the input set (a trap) counts as equal. The gate covers
- `i64`/`Int64` and `i64`/`Index` parameters and an `Int64` return (an `Index`
- argument must be non-negative); other signatures are a gap.
+ `i64`/`Int64`, `i64`/`Index` and `bool`/`Bool` parameters and an `Int64` or
+ `Bool` return (an `Index` argument must be non-negative, a `Bool` argument is
+ `true` or `false`); other signatures are a gap.
  Without `--inputs` the record still says `not covered`, never a pass
  (selftest rows 47–50).
 
@@ -3821,9 +3824,11 @@ belongs here as `scripts/llm-translate` with its fixtures under
   sides stopping is accepted. `run --inputs` runs the gate and records
   `agreed on inputs: …`; without `--inputs` the record says `not covered`, and
   `inputs`/`step_bound` describe a body comparison. The gate covers
-  `i64`/`Int64` and `i64`/`Index` parameters and an `Int64` return; an `Index`
-  argument must be a non-negative integer (row 66 refuses a negative one by
-  name); other signatures are a gap.
+  `i64`/`Int64`, `i64`/`Index` and `bool`/`Bool` parameters and an `Int64` or
+  `Bool` return; an `Index` argument must be a non-negative integer (row 66
+  refuses a negative one by name), and a `Bool` argument is `true` or `false`
+  (row 69 gives a `Bool` pair, row 70 refuses a non-boolean token by name);
+  other signatures are a gap.
   *Shipped; selftest rows 47–50, with row 48 the cheat body control and row 49
   the trap case. Rows 54–56 apply the same gate to M3's loops: the Rust `for`
   and bounded `while` agree with `LoopSum.aum` on `0;1;4;-3`, and a reference
@@ -3921,7 +3926,7 @@ structural — a differently shaped but
 equivalent `if` is refused, not judged, and the run takes that gate by itself
 when the reference body is one `if` — the
 behavioural gate of §12.3 step 5 exists (`behaviour`, `run --inputs`; G12.8)
-for `i64`/`Index` parameters and an `i64` return, with the output read from stdout
+for `i64`/`Index`/`bool` parameters and an `i64`/`Bool` return, with the output read from stdout
 through `printLn`, but no run here has passed `--inputs` with a model. M3's
 counted `for` (inclusive, or exclusive with a positive literal end) and bounded
 `while` lower in the Rust→CPS path to the compiler's finite-range loop and are
@@ -3929,6 +3934,8 @@ checked by `rust-cps`, `behaviour` and `run` at the CPS lowering (rows 51–68);
 variable exclusive end is refused and an `Index` parameter is covered by the
 behavioural gate on non-negative inputs; the loop prompt follows the
 reference's own signature and loop header and `run --inputs` works for it; the
+behavioural gate also takes `Bool` parameters and returns (`true`/`false`
+tokens, rows 69–70); the
 CoreIR lowering, the net body gate and the MIR
 reader still refuse loops (so `run` records the MIR gate as not covered for a
 loop reference and reads the Rust side with `rust-cps`), and no model has been

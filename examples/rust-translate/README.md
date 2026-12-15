@@ -36,6 +36,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
 | `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
+| `BoolPick.rs` / `BoolPick.aum` | the behavioural `Bool` pair: a `bool`/`Bool` parameter and return, with `true`/`false` input tokens |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
@@ -84,8 +85,9 @@ selftest row 4 pins it.
    the compiler refuses an `Int64` entrypoint, but an `ExitCode` entrypoint
    can print a computed `Int64`. The two output lists must match; if both
    sides stop on the input set (a trap), step 5 counts that as equal. The gate
-   covers `i64`/`Int64` and `i64`/`Index` parameters and an `Int64` return (an
-   `Index` argument must be non-negative); anything else is a gap. Without `--inputs` the record reads `not covered`, never a pass.
+   covers `i64`/`Int64`, `i64`/`Index` and `bool`/`Bool` parameters and an
+   `Int64` or `Bool` return (an `Index` argument must be non-negative; a `Bool`
+   argument is `true` or `false`); anything else is a gap. Without `--inputs` the record reads `not covered`, never a pass.
 
 ## What the compared fragment is
 
@@ -263,7 +265,9 @@ now takes `i64`/`Index` parameters too (row 65): `Index` arguments must be
 non-negative, and row 66 pins the refusal of a negative one by parameter name.
 Row 67 runs that `Index`-bound reference through `run` and checks that the
 prompt names the reference's own signature and loop header; row 68 adds
-`--inputs` to that run so the behavioural gate runs too.
+`--inputs` to that run so the behavioural gate runs too. Rows 69–70 add the
+behavioural gate's `Bool` parameter and `Bool` return: `true`/`false` input
+tokens and outputs, with a non-boolean token refused by parameter name.
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -345,7 +349,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: sixty-eight rows over the fixtures, no model involved
+# the whole selftest: seventy rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
