@@ -234,7 +234,10 @@ above 2.0. Measured 2026-12-14 in two ways:
 The overall target is met. 21 of the 25 measured cases are under 2.0x, and the
 four that are not are named by the reference job itself (see "Per-case
 bound" below): `fock_normal_order` 3.02x, `first_hit_end` 2.06x, `no_hit`
-2.05x and `set_stream_prefix_50` 2.05x.
+2.05x and `set_stream_prefix_50` 2.05x. Those are the recorded ratios of that
+run; `fock_normal_order`'s own work has since fallen from 25.4 µs to 6.7 µs
+(see "Where the normal ordering's 25 µs goes"), and the ratio it would read
+now needs a new reference run.
 
 Every case this round targeted is now under the bound: `set_pairs_100` 1.82x
 [1.64, 2.00], `set_pairs_200` 1.46x, `comb2_1600` and `comb2_3200` 1.11x,
@@ -250,9 +253,10 @@ divisor and on `i64::MIN / -1` with a hardware exception instead of the
 own abort first (`safestos/cranelift/src/cps.rs`). The opcode carries its
 `ISA_REGISTRY` entry, its `-- op 0x0B div` line and `encdec_div` proof in
 `mm0/isa.mm0` (now 24 opcodes, 27 theorems), and its census entry:
-`div` is declared and modelled but no module in `scripts/cps-corpus` divides,
-so it is the one row in `scripts/isa-census`'s `UNREACHABLE_OPCODES`, with
-that reason written there. The rule side did not change this round. The
+`examples/div-op` divides one runtime `Int64` by another and it joined
+`scripts/cps-corpus` on 2026-12-14, so the census reads 0x0B (24 of 24) and
+`mm0/clif.mm0` measures its `sdiv` form (27 forms). The rule side did not
+change this round. The
 representative construction is still O(n²) (27 µs of the 100-cell case) and
 cannot become a hash index: `Index` and `Int64` do not convert, so a hash
 position has no way back into `get`/`put`.
@@ -267,32 +271,324 @@ solved for instead of assumed, and it prints two independent witnesses of the
 overhead (`fo_empty`, `bs_setup_200` — they build the input and call the rule
 with nothing to match).
 
-Measured 2026-12-14 (100 warm calls per entry, median):
+Measured 2026-12-14 (100 warm calls per entry, median); the Fock rows were
+measured again after the normal ordering's changes, which are described below:
 
 | entry | µs | what it is |
 | --- | --- | --- |
-| `fo_empty` | 7.8 | call + a rule pass with 0 codes |
-| `fo_bench_first` | 7.9 | one first-violation scan of 8 cells |
-| `fo_bench_first_batch` | 0.07 | the same scan, 512x in one call |
-| `fo_bench_order` | 33.3 | the full normal ordering of 8 codes |
-| `bs_stream_first` | 7.5 | `streamPrefix(1)` |
-| `bs_stream_prefix_50` | 8.8 | `streamPrefix(50)`, 50 rows |
+| `fo_empty` | 7.4-10.1 | call + a rule pass with 0 codes |
+| `fo_bench_first` | 7.4-10.0 | one first-violation scan of 8 cells |
+| `fo_bench_first_batch` | 0.06 | the same scan, 512x in one call |
+| `fo_bench_order` | 13.1-17.1 | the full normal ordering of 8 codes |
+| `fo_bench_order_batch` | 7.1-7.2 | the same ordering, 512x in one call |
+| `bs_stream_first` | 9.3-9.8 | `streamPrefix(1)` |
+| `bs_stream_prefix_50` | 10.7-11.1 | `streamPrefix(50)`, 50 rows |
 
-So the round trip is **7.5-7.9 µs**, and the two cases split very differently:
+So the round trip is **7.4-10.1 µs** on this host, and the two cases split very
+differently:
 
-- `set_stream_prefix_50` (8.8 µs) = 7.5 µs round trip + **1.2 µs of own work**.
-  Its 2.05x is the fixed cost, not the matcher: the comparator answers the
-  same 50-row prefix in 5 µs with no process boundary in the measurement.
-- `fock_normal_order` (33.3 µs) = 7.9 µs round trip + **25.4 µs of own work**.
-  Its 3.02x is a real gap in the 16-term normal ordering (Sweet's whole case
-  is 20 µs), not transport. Batching it would remove the transport from the
-  number but not the 25 µs.
+- `set_stream_prefix_50` (11.1 µs) = 9.9 µs round trip + **1.2 µs of own
+  work**. Its 2.05x is the fixed cost, not the matcher: the comparator answers
+  the same 50-row prefix in 5 µs with no process boundary in the measurement.
+- `fock_normal_order` (33.3 µs when the reference job measured it) = 7.9 µs
+  round trip + **25.4 µs of own work**. Its 3.02x was a real gap in the
+  16-term normal ordering (Sweet's whole case is 20 µs), not transport, which
+  is why the changes below target the ordering rather than the transport. The
+  ordering's own work is now 6.7 µs, so at about 14.2 µs for the one call the
+  ratio would read about 1.2-1.4x; only a reference run can confirm it.
+
+### Where the normal ordering's 25 µs goes
+
+The model of the same case (`normal_order_events([2,3,4,5,6,7,8,9])`, the one
+`scripts/egison-conformance` checks) counts the work: **48** recursive
+`normalFold` calls, each starting with one `firstViolation` (a cursor scan of
+the target), **47** of them building a child (`without` for the delta term,
+`swapped` for the main one), and **16** terminal terms.
+
+`scripts/egison-call-split` times one of each piece, 512 times in one call
+(2026-12-14, on the build before the changes below):
+
+| probe | µs | what it is |
+| --- | --- | --- |
+| `fo_bench_copy_batch` | 0.13 | one 8-cell copy: allocate, 8 gets, 8 puts, release (the scan no longer pays this) |
+| `fo_bench_scan_batch` | 1.60 | one full cursor scan of 8 cells (28 pair comparisons) |
+| `fo_bench_fold_batch` | 0.12 | one terminal checksum fold (9 `foldEvent` calls) |
+| `fo_bench_allocate_batch` | 0.11 | one `allocate(8)` and its `release` |
+| `fo_bench_order_batch` | 25.0 (min) / 40.2 (median) | the whole ordering 512x in one call |
+
+Multiplying that out over the 25 µs of own work (the state before the next six
+sections' changes):
+
+| part | count | µs |
+| --- | --- | --- |
+| the 48 scans' copies | 48 x 0.13 | 6.2 |
+| the 47 `without`/`swapped` children | 47 x ~0.13 | 6.1 |
+| the scans themselves | 153 pair comparisons x 0.057 | 8.7 |
+| the terminal folds | 96 `foldEvent` x 0.013 | 1.3 |
+| remainder (cursor records, `release`, loop) | | ~2.7 |
+
+So the cost is not one hot spot: **half of it is building whole arrays**
+(47 arrays of 6-8 cells each, because every recursion node builds its
+children), and a third is the matcher reading pairs (the DFS `advance` reads
+153 pairs over the 16 terms, against 28 for a scan with no violation). The
+checksum fold is 5%. Sweet runs the same algorithm in 20 µs total, so the gap
+is per-element array work, not a different shape.
+
+The batched ordering reads 40 µs as a median and 25.0 as a minimum: repeating
+it 512 times in one call holds more live memory than the single call, so the
+per-call figure is taken from `fo_bench_order` minus the round trip, not from
+the batch.
 
 A cold first call in a fresh server costs much more (52-120 µs here, and the
 first entry asked for pays the most), which is page-in and symbol binding, not
 the rule; the reference job's per-pair samples include some of it. Neither
-decomposition changes a threshold: the recommit is `--enforce-bound`'s, and it
-needs `fock_normal_order`'s own 25 µs to come down.
+decomposition changes a threshold: the recommit is `--enforce-bound`'s. Its
+blocker was `fock_normal_order`'s own work, and the eleven changes below took
+that from 25.4 µs to 6.7 µs, so the remaining question is the ratio itself,
+which
+only a reference run on a host with the comparator can answer.
+
+### The scan stopped copying the string
+
+`firstViolation` copied the target because `finish` releases the buffer a
+cursor consumes. The generated rules also export `finishKeeping`, which gives
+the target back, and the scan only reads, so the scan runs over the caller's
+own cells now (`examples/egison/FockOrderRunner.aum`). The 48 scans a normal
+ordering makes no longer each allocate, fill and release an 8-cell array.
+
+Measured on the same day, 100 warm calls per entry:
+
+| entry | before | after the copy | after the code test | after the strategy | after the stop | after the child builds | after the row test | after the in-place children | after the narrowed passes | after the one-pass delta |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `fo_empty` (round trip) | 7.8 | 10.0 | 7.3-7.7 | 7.7-10.1 | 9.8-10.1 | 8.1-10.1 | 9.5-10.2 | 9.4-10.0 | 7.7-10.1 | 7.4-7.7 |
+| `fo_bench_order` | 33.3 | 32.1 | 26.9-27.0 | 21.5-23.9 | 21.8-22.1 | 18.6-20.6 | 17.0-19.7 | 17.6-17.9 | 15.4-17.9 | 13.1-14.8 |
+| `fo_bench_order` own work | 25.4 | 22.0 | 19.4-19.5 | 13.9-14.4 | 12.0 | 10.9 | 9.5 | 8.2 | 7.8 | 7.1 |
+| `fo_bench_order_batch` (min) | 25.0 | 22.0 | 19.1 | 13.8-14.0 | 12.2 | 11.0-11.1 | 9.4-9.5 | 8.1-8.2 | 7.7-7.8 | 7.1-7.2 |
+
+The round trip is host-load dependent (7.3-10.1 µs across five runs of the
+same binary), so the figures to compare between runs are the own work and the
+batch minimum. Removing the copies is **about 3 µs of the 25** (22.0 against
+25.0), not the 6.2 the isolated copy row multiplies out to: that probe pays a
+hot allocator that returns the same block each time, while the recursion keeps
+several arrays live at once, so 0.13 µs over-states one copy's cost there.
+`copyCells` stays in the runner as the probe for both.
+
+### The code test ran on every cursor row
+
+`firstViolation` asked for the first adjacent Annihilate-then-Create pair with
+`(rightPos = leftPos + 1) and (opOf(left) = 0) and (opOf(right) = 1)`. `and`
+lowers to opcode 0x16, which reads both sides, so `opOf` ran on every row the
+cursor yields, not only on the adjacent rows. The DFS cursor yields n(n-1)/2
+rows per scan and only n-1 of those are adjacent, so most of that decoding was
+thrown away. Nested `if`s test the position first and decode only the adjacent
+rows. The events and the checksum do not change.
+
+That is **another 3 µs of the ordering's own work** (19.1-19.5 against 22.0),
+so that change and the copy together take 5.9 µs off the original 25.
+
+### The scan asks the rule for breadth-first
+
+The rule's default order is depth-first, which visits `(0,1)`, then `(0,2)`
+through `(0,n-1)`, then `(1,2)` and so on. The scan accepts only adjacent rows,
+so most of the 153 rows a normal ordering reads were read and thrown away.
+Breadth-first visits every adjacent row first (`(0,1)`, `(1,2)`, ...,
+`(n-2,n-1)`) and only then the wider rows, so a scan that finds a violation
+stops before it reads a non-adjacent row. Both orders visit the adjacent rows
+in position order, so both return the same pair; only the work differs. The
+scan names the strategy with `startWith(cells, count, BreadthFirst())`; the
+rule file is unchanged.
+
+That is **5.3 µs more** (13.8-14.4 against 19.1-19.5).
+
+### The scan stops when every adjacent row has been read
+
+Breadth-first alone leaves the scans that find nothing walking to `Done` over
+all n(n-1)/2 rows, and 16 of the 48 scans a normal ordering makes are terminal
+ones. A string of `count` cells has `count - 1` adjacent pairs, so once the
+scan has read that many adjacent rows and none of them is a violation, the
+answer is -1 and the wider rows cannot change it. The scan counts them and
+stops there. The saving depends on breadth-first's order; if the rule yielded
+the adjacent rows in another order the count would not be reached and the scan
+would run to `Done`, as before, so a change of order costs speed and never a
+wrong answer.
+
+That is **1.8 µs more** (12.0 against 13.9-14.4). The four changes together
+take 13.4 µs off the original 25.4. At that point the ordering's own work was
+below one JIT round trip, and at 21.8-22.1 µs for the one call the 3.02x would
+read about 2.0x, which is at the bound rather than clear of it.
+
+### The child builds stopped decoding
+
+`without` and `swapped` rebuilt every cell with `(newPos * 64) + codeOf(cell)`,
+which decodes with a division and re-encodes with a multiply, per cell, for the
+47 children a normal ordering builds. Neither step is needed:
+
+* a survivor in `swapped` keeps its code and its position, so its cell is
+  unchanged; the two exchanged cells read their neighbour's cell and correct
+  the position part by 64, one way or the other;
+* a survivor in `without` keeps its code and moves two positions down, so its
+  new cell is its old cell minus `2 * 64`.
+
+Both functions now copy cells and adjust the ones that move, with no division
+and no multiply by the position. The cells are the same cells as before.
+
+That is **1.1 µs more** (11.0-11.1 against 12.2). The terminal fold had the same
+pattern (`codeOf` per cell, where the position is the loop index), and turning
+it into `cell - index * 64` did **not** measure: 11.08 against 11.13 on the
+batch minimum is inside the run-to-run spread, so it is kept as a
+simplification and not counted as a saving.
+
+### The scan stopped building a value per row
+
+`advance` reports each row as a `Verdict`, and a `Found` value is an allocation,
+so the scan paid one allocation per row it read. The rule also exports
+`advanceRow` (`true` or `false`, with the row left in the cursor) and
+`rowLeft`/`rowRight`, which its own docstring describes as saving exactly that
+allocation. `firstViolation` uses those now; the loop ends when `advanceRow`
+reports `false`, so the `Done` and `Limit` arms are gone too.
+
+That is **1.6 µs more** (9.4-9.5 against 11.0-11.1).
+
+### The child builds stopped allocating
+
+Every child of the fold was a fresh `allocate`: 47 of them for 8 codes, and one
+`allocate(8)` with its `release` measured 0.10 µs, so about 4.6 µs of the
+ordering was memory that a recursive step threw away again. The children are
+now built **inside the caller's own cells** and undone after the recursion:
+
+* `swapPair` exchanges the two cells of the violation in place and returns the
+  code it took from `pos`; `unswapPair` puts it back;
+* `dropPair` compacts the tail two positions down in place (the same pass the
+  old `without` did into a new buffer), and `restorePair` puts the two dropped
+  codes back and moves the tail up again.
+
+One detail decided the shape of the code: the violation's position is an
+`Int64` (`violation / 100`) and a cell index is an `Index`, so a pass cannot
+start at `pos`. `toIndex` would convert it, but the JIT has no symbol for
+`Austral.Pervasive::toIndex`, so the conversion aborts the compile. Each pass
+instead walks the cells from 0 with an `Int64` mirror of the position, which is
+what `swapped` and `without` already did.
+
+That is **1.3 µs more** (8.1-8.2 against 9.4-9.5), less than the 4.6 µs the
+allocation count suggested: the swap and its undo are two passes over the
+string where the old `swapped` was one, and a delta child reads its two dropped
+cells with `cellAt` first (the next section removes that). `fo_bench_copy_batch` and
+`fo_bench_allocate_batch` stay as probes of what nothing pays now.
+
+### The passes stopped at the pair, and the fold stopped dividing twice
+
+Three smaller costs were left from those changes:
+
+* `swapPair` and `unswapPair` wrote two cells but walked the whole string to
+  find them. Only the pair changes, so each pass now stops once the cell at
+  `pos + 1` is written. `dropPair` and `restorePair` still walk the string,
+  because they move the tail.
+* `foldEvent` reduced modulo 1000000007 twice per event. The second reduction
+  only needs to add a value below 101 to a number below the modulus, so one
+  subtraction replaces it; the first reduction keeps its division, because
+  `acc * 131` needs one.
+* a delta child read its two dropped cells with `cellAt` (a pass each) before
+  `dropPair` walked the string again. `dropPair` now returns the two codes,
+  packed as `first * 64 + second` (a code is below 64 by the cell encoding), so
+  each cell is read once; `restorePair` unpacks them. Both passes count the
+  cells before `pos` instead of copying them, because the head does not move,
+  and `cellAt` is gone.
+
+That is **0.9 µs more** (7.1-7.2 against 8.1-8.2). The fold probe alone falls
+from 0.12 to 0.10 µs, which is the second change's share.
+
+Those ten changes together take 17.9 µs off the original 25.0 µs, and the
+ordering's own work is now about one JIT round trip. At 13.1-14.8 µs for the
+one call the 3.02x would read about 1.2-1.4x, clear of the 2.0 bound: only a
+`scripts/egison-reference` run settles it, and this host has no comparator to
+run it with.
+
+All 34 frozen checksums still reproduce (`python3 scripts/egison-bench
+--check`), and `scripts/egison-conformance` still agrees with its Python
+oracle.
+
+### Where the 7.1 µs went, and the cursor reuse
+
+A second decomposition of the batched ordering (`fo_bench_order_batch`
+7.119 µs minimum, on a host with a load average of 9.9 — the batch minima
+were unchanged from the idle runs, so load moved the single-call medians, not
+these):
+
+| part | measured probe | count | µs | share |
+| --- | --- | --- | --- | --- |
+| the 48 cursor scans | `fo_bench_first_batch` 0.059 | 48 | 2.8 | 40% |
+| the 16 terminal folds | `fo_bench_fold_batch` 0.097 | 16 | 1.6 | 22% |
+| the 47 child passes and the loop | remainder | | 2.7 | 38% |
+
+Read the scan row as a floor. `fo_bench_first_batch` times one
+`firstViolation` on a prebuilt string that fails early, so a scan that walks
+further costs more: a scan all the way to `Done` over 8 cells is
+`fo_bench_scan_batch` 0.581 µs. The ordering's scans sit in between — the
+deepest ones read few rows because a violation is near the front — so the
+48 scans cost at least 2.8 µs and the two rows above bound the remainder from
+the other side. The fold row is not a bound: 16 terminals of 9 `foldEvent`
+calls each is the count the model gives, and `fo_bench_fold_batch` times
+exactly one of them.
+
+That scan row split again, because most of a scan was not a pair read. A
+scratch probe (`fo_bench_setup_batch`, 512 iterations of `startWith`,
+`rowLeft`, `rowRight`, `finishKeeping` and one `get` over the same prebuilt
+string, measured the same way as the rows above and then removed) reads
+0.0394 µs against 0.0641 for `fo_bench_first_batch` and 0.0526 for
+`fo_bench_allocate_batch` on that run. So about three fifths of each scan was
+the cursor's own allocation and hand-back: the 48 cursors carried roughly
+1.9 µs and the per-row work about 1.2 µs. That was the largest single item
+left.
+
+#### The scan reuses one cursor
+
+The generated list rule now exports `rewind(cursor: &![Cursor, R], count: Index,
+strategy: SearchStrategy)`, which puts the count, the strategy, the position,
+the inner index and the two row fields back to `startWith`'s values in place.
+It is emitted to `ListPairs` only, from `scripts/egison-gen`. `FockOrderRunner`
+creates one cursor per normal ordering and threads it by borrow through
+`normalFold` and `firstViolation`; each scan rewinds it, so an ordering
+allocates one cursor instead of 48.
+
+Measured 2026-12-15, two runs of `scripts/egison-call-split --cold 0` (100 and
+200 warm calls per entry):
+
+| entry | before | after |
+| --- | --- | --- |
+| `fo_bench_first_batch` (min) | 0.059 | 0.05 |
+| `fo_bench_order_batch` (min) | 7.1-7.2 | 6.67-6.68 |
+| `fo_bench_order_batch` (median) | | 6.73-6.74 |
+| `fo_bench_order` single call | 13.1-14.8 | 14.22 |
+| `fo_bench_order` own work (call-split) | 7.1 | 6.39-6.68 |
+
+That is about **0.45 µs**, not the 1.9 µs the setup probe suggested: the
+allocation is gone, but `rewind` is still a generic call that writes six fields
+through the borrow. Forty-eight scans at 0.05 µs are 2.4 µs of the remaining
+6.67 µs; the 16 terminal folds are 1.6 µs and the 47 child passes and the loop
+are about 2.7 µs, as before.
+
+The borrow threading needed a compiler bug fixed first. A region-polymorphic
+function that calls itself was refused with `No binding for this parameter: R`.
+A region parameter never needed an inference binding, because `make_substs`
+erases every region to the static region; `check_bindings` in
+`lib/TypeCheckExpr.ml` required one anyway. A recursive call matches the
+callee's region parameter against the caller's own variable, and
+`match_type_var` deliberately adds no binding when the two sides are the same
+variable, so every self-recursive region-polymorphic function was refused. The
+check now skips a `RegionUniverse` parameter; a recursive `generic [T: Type]`
+call is still refused the same way, which is a separate limitation that is not
+fixed.
+
+All 34 frozen checksums still reproduce (`python3 scripts/egison-bench --check`)
+and `scripts/egison-conformance` still agrees with its oracle after the change.
+
+So the matcher's own pair reads are now the largest single part, and the
+terminal fold is a fifth. Neither is in the runner: the scans are
+`startWith`/`rewind`/`advanceRow` calls from `stdlib/egison/rules/ListPairs.aum`,
+which `scripts/egison-gen` generates, and the fold is one division per event,
+the floor for `acc * 131 mod 1000000007` with the opcodes the JIT has. A
+further cut of the scans means changing the generated rule or its pattern, not
+this file.
 
 ### Per-case bound
 

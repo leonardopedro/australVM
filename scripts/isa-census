@@ -88,15 +88,10 @@ fi
 # about the *emitter*, and it is checked both ways: an opcode that becomes
 # emittable but stays pinned fails the gate, and so does one that stops being
 # emitted without a reason being written here.
-#   div       Since 2026-12-13 the lowering *does* emit it (`a / b` reaches the
-#             emitter as a call to `trappingDivide`, which
-#             `Compiler_cps.trapping_arith_op` turns into `Div` 0x0B), but no
-#             module in this corpus divides: the callers are the Egison
-#             checksum folds, and that corpus is not this one. Measuring it
-#             means a dividing module here, which would also add an `sdiv`
-#             form to `mm0/clif.mm0`'s measured set, so it is a separate
-#             change rather than a silent one.
-UNREACHABLE_OPCODES="div"
+#   0x0B `div` left this list on 2026-12-14: `examples/div-op` divides one
+#   runtime `Int64` by another and is in `scripts/cps-corpus`, so the opcode is
+#   measured rather than assumed, and its CLIF shape (`sdiv`) is measured too.
+UNREACHABLE_OPCODES=""
 
 if [ "$corpus" -eq 1 ]; then
     tmp="$(mktemp -d)"

@@ -1,0 +1,13 @@
+module body IfSwapped is
+    function choose(n: Int64): Int64 is
+        if n >= 2 then
+            return 2;
+        else
+            return 1;
+        end if;
+    end;
+
+    function main(): Int64 is
+        return choose(3);
+    end;
+end module body.

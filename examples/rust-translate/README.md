@@ -3,7 +3,8 @@
 This directory is the fixture set for [`scripts/llm-translate`](../../scripts/llm-translate),
 the bounded translation loop of [PLAN_avm_pkg.md §12](../../PLAN_avm_pkg.md).
 A model, or `stub-generator` standing in for one, writes an Austral module; the
-loop accepts it only when three gates agree.
+loop first reads the Rust reference from its MIR and then accepts a candidate
+only when three gates agree.
 
 ## The pair
 
@@ -11,26 +12,43 @@ loop accepts it only when three gates agree.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `mutant`, `cheat`, `broken`, `eventually` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
+| `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
+| `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
+| `IfSwapped.aum` | the G12.9 control: swapped arms, so the CPS bodies must differ |
+| `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
+| `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
+| `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
+| `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
+| `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
-`AddPair.rs` has no Rust-to-net frontend behind it. The Rust file is the
-*specification* the prompt carries; `AddPair.aum` is the human-authored ground
-truth the gates compare against. Writing the Rust→net lowering is M2 in §12 and
-is not done.
+`AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
+and is not done. What exists since 2026-12-14 is a MIR reader (`scripts/llm-translate mir`)
+that names the ops of a Rust body (arithmetic and the `if` shape) and refuses any
+other construct, so the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
+ground truth the gates compare against.
 
 ## The three gates
 
+0. **The Rust read** — `scripts/llm-translate mir` reads the reference
+   function out of `rustc -Zunpretty=mir` before anything is compared. A body
+   outside the fragment (a loop, a call, a non-`i64` parameter) stops the run
+   as a gap, and so does a missing `rustc`. Without this stage a loop could be
+   "verified" against a straight-line Austral reference, because the Rust file
+   would be prompt text only.
 1. **Static gate** — `austral compile --pkg-totality=true`. Types, linearity
    and the fold-only totality rules. A candidate with an unused parameter never
    reaches the comparison.
 2. **Closed-value gate** — `dnx-verify austral-check --reference-file … `
    reduces both modules' `main` and compares canonical nets.
-3. **Open-body gate** — `dnx-verify austral-hash --expr '<body>'` for each side;
-   the two digests must match. The body is the function itself with its
-   parameters unknown, so this gate compares the program and not one of its
-   values.
+3. **Body gate** — the net layer's `dnx-verify austral-hash --expr '<body>'`
+   for each side; the two digests must match. The body is the function itself
+   with its parameters unknown, so this gate compares the program and not one
+   of its values. An `if` body is not that shape: the net layer refuses it, so
+   the run compares the two modules' CPS lowering instead (G12.9, below), and
+   the record names which gate decided in `body_gate`.
 
 The third gate is not redundant. A body of `((x - y) + 8)` returns the
 reference's 7 on `main`'s fixed call and passes the second gate; only the third
@@ -42,10 +60,15 @@ selftest row 4 pins it.
 The net translator (`../unfer/logos`) accepts `let` / `return` / `clone` /
 `destroy` bodies with `Int64` / `Float64` / `Bool` values — no `if`, no loop, no
 `for`, and no recursive call. `scripts/llm-translate` therefore enforces a
-narrower shape of its own: the function body must be exactly one
-`return <expr>;`. A two-statement body is refused with exit 2 (outside the
-fragment), not half-parsed, because a half-parsed comparison could call two
-different expressions equal.
+narrower shape of its own: the function body is `let NAME: TYPE := <expr>;`
+lines and then exactly one `return <expr>;`, one statement per line. It is
+returned as one statement list, which is what the body gate hashes, and
+`let s: Int64 := x + y; return s;` reads as the same net as `x + y`. Any other
+statement — a mutation (`x = y;`), a second `return`, an `if` — is refused with
+exit 2 (outside the fragment), not half-parsed, because a half-parsed comparison
+could call two different programs equal. That is the net path's shape only: a
+body that is exactly one `if` is not refused, it is compared at the CPS
+lowering instead.
 
 Two limits measured on 2026-12-14 with the `../dnx` build of that day:
 
@@ -83,6 +106,79 @@ frontend is absent. A file both refuse prints a `[gap]` line and does not change
 the exit status: the frontends agree, but nothing was compared. Selftest rows 9 and 10 pin both
 halves, and `IfBranch.aum` is the control: it must stay a disagreement.
 
+## The Rust side, read from MIR (G12.7)
+
+A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set; the flake's
+1.99.1 prints it that way. `scripts/llm-translate mir --rust FILE [--function NAME]`
+reads the function out of that dump and decides whether its body is inside the
+compared fragment:
+
+```sh
+./scripts/llm-translate mir --rust examples/rust-translate/AddPair.rs --function add_pair
+# [pass] …AddPair.rs: add_pair is in the fragment: add (2 i64 parameter(s), i64 return)
+./scripts/llm-translate mir --rust examples/rust-translate/BranchSum.rs --function branch_sum
+# [pass] …BranchSum.rs: branch_sum is in the fragment: sub, cmp_gt, if (2 i64 parameter(s), i64 return)
+./scripts/llm-translate mir --rust examples/rust-translate/LoopSum.rs --function loop_sum
+# [FAIL] …LoopSum.rs: loop_sum is outside the compared fragment: loop
+#        loop      goto -> bb1;
+```
+
+`x + y` lowers to `AddWithOverflow` plus its `assert`, and that pair is reported
+as one `add`; `sub` and `mul` are the same shape. A comparison followed by
+`switchInt(move _3)` on a `bool` temporary is M2's `if` shape, and it reads as
+one comparison name and one `if`. A `while` body has the same comparison and the
+same switch, so only a back edge (`goto -> bb1` from a later block) separates a
+loop from an `if`; the reader refuses that as `loop`, and a `switchInt` on a
+value that is not a `bool` as `match`. Every parameter must be `i64`; a header
+with any other parameter type is refused as `parameter`, because counting the
+`: i64` in the header dropped the other parameters and still reported the body
+as inside the fragment. Everything else is a finding: the reader
+is a whitelist, so a construct it does not know is refused with its line, never
+admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
+measured (no `rustc`, the file does not compile, or the function is not in it).
+This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
+or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
+`if`, the loop and the parameter rule; row 18 pins the read running first in
+`run` itself.
+
+## The CPS pair (G12.9)
+
+The net layer refuses an `if` body (row 10), so the CPS lowering is the only
+layer that sees it. `scripts/llm-translate cps` lowers both modules with
+`--use-cps-jit --emit-cps-only`, reads each function's body from the compiler's
+`CPS_DEBUG` text, and requires the two bodies to be equal — and the two whole
+lowerings too:
+
+```sh
+./scripts/llm-translate cps \
+  --reference examples/rust-translate/IfSame.aum \
+  --candidate examples/rust-translate/IfRenamed.aum \
+  --function choose
+# [pass] …IfRenamed.aum: choose lowers to the same CPS body as in …IfSame.aum, and both modules lower identically
+#        let _t132 = (n < 2); skip; if _t132 { return 1 } else { return 2 }
+```
+
+The whole-lowering half was measured on the gate as first written: a candidate
+whose `choose` was identical and whose `main` called it with `4` instead of `3`
+had the same body and passed a body-only check. `IfOther.aum` is that fixture
+and row 22 requires it to fail, naming the line that differs outside the
+compared function. `IfRenamed.aum` is `IfSame.aum` under another module name,
+so the module name is not part of the comparison.
+
+The text is comparable across modules: the module name does not enter it, and
+temporary names are unchanged by a rename. The check is
+structural equality, so an equivalent `if` written another way reads as
+different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
+0 means equal, 1 means different (body, or the rest of the module), 2 means a
+module did not lower or has no such function.
+
+`run` uses the same comparison, so an `if` candidate is compared and not
+refused. When the reference body is one `if`, the run selects the CPS gate, the
+closed-value gate is recorded as `not-covered`, and the net oracle is not
+needed at all — a host without `dnx-verify` still gets a verdict. Row 23 makes
+that run with an absent oracle named; row 24 is its control, the candidate
+`IfOther.aum` refused through `run` because the whole lowering differs.
+
 ## The trap pair (G12.5)
 
 A product that does not fit is not a value, so both sides must stop the
@@ -110,7 +206,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twelve rows over the fixtures, no model involved
+# the whole selftest: twenty-four rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -128,4 +224,13 @@ two executables and needs `rustc` and `austral`.
 
 Exit 0 means verified, 1 means refused (with the gate that refused it in the
 record), 2 means the run could not be made — no generator, no `dnx-verify`, no
-`austral`, or a body outside the fragment. The `[gap]` lines are not passes.
+`austral`, no `rustc` for the Rust read, or a body outside the fragment. The
+`[gap]` lines are not passes.
+
+`--record` writes the bounds with the verdict: `attempts`, `max_retries`,
+`inputs`, `step_bound`, and `behavioural_gate`. That last field reads
+`not covered`, and it is not modesty: an Austral entrypoint returns `ExitCode`,
+which is success or failure and carries no value, so a sampled-input comparison
+has nothing to read (G12.8). Selftest row 19 measures both halves of that
+reason. The trap pair is the only executed comparison today, and it compares a
+stop and a message, not a value.

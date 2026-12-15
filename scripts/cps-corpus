@@ -62,6 +62,10 @@ entries=(
     "examples/identity:Example.Identity"
     "examples/kernel:TestKernel:UnferKernel.aui,UnferKernel.aum TestKernel.aum"
     "examples/memory-ops:Example.MemoryOps"
+    # 0x0B `div` is measured here and nowhere else: no other example divides a
+    # runtime value on the `Int64` path (the Egison checksum folds do, but that
+    # tree is compiled by `scripts/egison-bench`, not by this list).
+    "examples/div-op:Example.DivOp"
     # L9's module-side ring binding: `Ring` carries the host's control page as a
     # linear value, and `RingDemo` is the module that receives it. Two modules in
     # one entry, so the corpus measures the accessor calls and the comparison

@@ -144,6 +144,17 @@ module body Egison.Rules.ListPairs is
         return cursor->right;
     end;
 
+    generic [R: Region]
+    function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit is
+        cursor->count := count;
+        cursor->position := 0 : Index;
+        cursor->inner := 1 : Index;
+        cursor->strategy := strategy;
+        cursor->left := 0 : Int64;
+        cursor->right := 0 : Int64;
+        return nil;
+    end;
+
     function finish(cursor: Cursor): Unit is
         let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
         release(target);

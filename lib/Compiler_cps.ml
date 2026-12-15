@@ -176,6 +176,20 @@ let au_printf_format (code: string) (argc: int): string option =
          | _ -> None)
     | _ -> None
 
+(* `((uint64_t)256)` — the width the ring writer compares against. It is a
+   literal cast in the source, so the value is the literal itself, and the arm
+   below reads it instead of leaving an `__embed` the JIT cannot resolve. *)
+let uint64_cast_literal (code: string): int64 option =
+  let s = String.trim code in
+  let prefix = "((uint64_t)" in
+  let plen = String.length prefix in
+  if String.length s > plen + 1 && String.sub s 0 plen = prefix
+     && ends_with s ")"
+  then
+    Int64.of_string_opt
+      (String.trim (String.sub s plen (String.length s - plen - 1)))
+  else None
+
 let mono_ty_to_cps_type (ty: mono_ty): CpsGen.cps_type =
   match ty with
   | MonoInteger (_, (Width8 | Width16 | Width32 | Width64 | WidthByteSize | WidthIndex)) -> I64
@@ -1091,6 +1105,25 @@ let trapping_arith_op (q: qident): [ `Add | `Sub | `Mul | `Div ] option =
   else if ends_with name "trappingDivide" then Some `Div
   else None
 
+(* An unsigned integer type: `Nat*`, `Index`, `ByteSize`. `div` (0x0B) is the
+   *signed* division of `trappingDivide`, which is exact for `Int*` and exact
+   only below 2^63 for these, so they take the bridge's unsigned symbol instead
+   — the same operation the C backend renders for the same embed. *)
+let unsigned_mono_ty (ty: mono_ty): bool =
+  match ty with MonoInteger (Unsigned, _) -> true | _ -> false
+
+(* `rem` has no opcode: `Austral.Pervasive`'s instances are the embed
+   `($1 % $2)` and this ISA keeps `div` alone (the opcode table is closed and
+   `scripts/isa-census` pins it). A call to the method becomes one of the
+   bridge's two remainder symbols, chosen by the result's signedness, so a
+   writer that divides can take a remainder instead of leaving an
+   `Austral.Pervasive::rem` import the JIT cannot resolve. *)
+let remainder_call (q: qident) (ty: mono_ty) (a: cps_expr)
+    (b: cps_expr) : cps_expr option =
+  if ends_with (qident_to_string q) "Pervasive::rem" then
+    Some (App ((if unsigned_mono_ty ty then "au_urem" else "au_rem"), [ a; b ]))
+  else None
+
 (* Float arithmetic must not reach the integer opcodes below: `Sub`/`Mul` on an
    f64 word would subtract/multiply two IEEE bit patterns as integers (and trap
    on "overflow" for perfectly ordinary sums), and the `trapping*` symbols the
@@ -1432,15 +1465,18 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
       (match args with
        | [a; b] ->
            let ca = convert_expr a and cb = convert_expr b in
-           (match scalar_method_call q ty ca cb with
+           (match remainder_call q ty ca cb with
             | Some e -> e
             | None ->
-              (match trapping_arith_op q with
-               | Some `Add -> Add (ca, cb)
-               | Some `Sub -> Sub (ca, cb)
-               | Some `Mul -> Mul (ca, cb)
-               | Some `Div -> Div (ca, cb)
-               | None -> App (concrete_method_call_name id q, [ca; cb])))
+              (match scalar_method_call q ty ca cb with
+               | Some e -> e
+               | None ->
+                 (match trapping_arith_op q with
+                  | Some `Add -> Add (ca, cb)
+                  | Some `Sub -> Sub (ca, cb)
+                  | Some `Mul -> Mul (ca, cb)
+                  | Some `Div -> Div (ca, cb)
+                  | None -> App (concrete_method_call_name id q, [ca; cb]))))
        | _ -> App (concrete_method_call_name id q, List.map convert_expr args))
   | Mt.MGenericMethodCall (_, id, args, ty) ->
       let key = callee_mono_key id in
@@ -1556,7 +1592,36 @@ let rec convert_expr (expr: Mt.mexpr): CpsGen.cps_expr =
                       ^ "context (see convert_stmt's MDiscarding case)")
        | "$1 + $2", [a; b] -> Add (a, b)
        | "$1 - $2", [a; b] -> Sub (a, b)
-       | _ -> App ("__embed", cargs)))
+       (* `Austral.Pervasive`'s `trappingDivide`/`divide` instances are
+          `$1 / $2` and its `rem` instances `($1 % $2)`. Signed division is the
+          `div` opcode `trappingDivide` already lowers to (0x0B, which traps on
+          a zero divisor); the unsigned types take the bridge's `au_udiv`
+          because that opcode is `sdiv`. `rem` has no opcode — the ISA table is
+          closed and `scripts/isa-census` pins it — so it is a runtime symbol on
+          the model of `au_calloc` (`0` for a zero divisor, which every instance
+          checks before calling). *)
+       | "$1 / $2", [a; b] ->
+           if unsigned_mono_ty embed_ty then App ("au_udiv", [a; b])
+           else Div (a, b)
+       | "$1 % $2", [a; b] ->
+           App ((if unsigned_mono_ty embed_ty then "au_urem" else "au_rem"),
+                [a; b])
+       (* L9's handoff as a module can name it: `hand_ring_page` records the
+          page against the running module's arena, and this symbol answers it
+          (`au_ring_page`, 0 when none). A value, not an entry argument — an
+          `.aum` entrypoint takes a `RootCapability` or nothing. *)
+       | "au_ring_page()", [] -> App ("au_ring_page", [])
+       | "(size_t)($1)", [a] | "(uint64_t)($1)", [a] | "(int64_t)($1)", [a] -> a
+       | "(uint8_t)($1)", [a] -> And (a, IntLit 255L)
+       (* `(int64_t)($1.size)` is the span width widened to a word: the size is
+          the second word of the `{data@0, size@8}` box, exactly what `$1.size`
+          alone reads. *)
+       | "(int64_t)($1.size)", [a] ->
+           slot_load_expr ~sandbox:(sandbox_lowering ()) a (IntLit 8L)
+       | _ ->
+           (match (uint64_cast_literal code, cargs) with
+            | Some n, _ -> IntLit n
+            | None, _ -> App ("__embed", cargs))))
   | Mt.MDeref (Mt.MArrayIndex (base, _, _) as inner) when tile_of_base base <> None ->
       (* The element of a static tile is a register: the index already yields
          the value, so the load the desugarer inserted has nothing to load. *)

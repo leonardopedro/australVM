@@ -1,0 +1,9 @@
+module body Scratch.T is
+    function t1(count: Index, pos: Int64): Int64 is
+        var seen: Int64 := pos + 1;
+        while seen < count do
+            seen := seen + 1;
+        end while;
+        return seen;
+    end;
+end module body.

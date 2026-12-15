@@ -314,6 +314,98 @@ device), and reconciled with
     `RingFrameDemo.aum` pushes and decodes its own tree at run time (suite
     `034-lfi-ring/003-push-a-tree`). The remaining L10 work is stage C, the
     host repository's renderer, which this plan does not claim.
+  - **L10 stage B (the sink has a pump, 2026-12-14):** the two sinks
+    (`mount_ui`/`patch_ui`) existed but nothing in this host called them, so a
+    module could describe a tree and the page was never read — the asymmetry
+    L12's batch loop did not have. `ui::drain_from_ring` is now the pump:
+    it pops every frame the module left in its ring page in send order, mounts
+    each description (replacing the host's current tree) and applies each
+    patch to it, so a patch can only name a node id the host issued in this
+    run; an empty ring is `Ok(vec![])` rather than a refusal, which is what
+    lets a loop call it after every call, and a patch before any description or
+    an unknown `UI_TAG_*` is refused by name. `modhost host` calls it after
+    every call (`drain_ui_frames`) and reports `ui_mount` (`nodes`) and
+    `ui_patch` (`id`) events; the deployment names its style vocabulary with
+    `--ui-style token=<u32>` (pinned) and `--ui-theme token` (settable), because
+    a token with no rule refuses the whole mount. The page `--ring-page` hands
+    out is now 8 x 512 bytes instead of 8 x 64: the module is told the layout at
+    `attachRing`, and the demo tree's description frame is 112 bytes (its own
+    length checks), so a 64-byte slot could carry no tree at all. Measured:
+    `tests/ui.rs` adds three cases (the drain applies a description then a patch
+    in send order and reports an empty ring as no work; a patch before any
+    description is refused; an unknown tag is refused), 14 tests in the suite;
+    `tests/modhost_cli.rs` runs the real binary with `--ring-page` and reads the
+    8 x 512 page, so the pump's empty path runs in that test. **Not measured end
+    to end:** no module has pushed a tree through the host's page. A probe on
+    2026-12-14 measured why, and the answer is two walls, not one:
+    - *The handoff words reach no Austral entry* (closed 2026-12-14). An
+      entrypoint takes a `RootCapability` or nothing (`lib/Entrypoint.ml`), so
+      the four words `--ring-page` appends are reachable only from a synthesized
+      CPS module. The page now travels as a runtime symbol instead:
+      `ModuleHost::hand_ring_page` records the page against the arena it
+      allocated it in (`cps::set_ring_page`), and `au_ring_page` answers the
+      *active* arena's page, so two hosted modules cannot read each other's. The
+      `@embed` arm problem is gone with it: a module names the symbol, and
+      `cranelift_init` registers it beside `au_alloc`. A module with no page
+      reads `0`, never a stale base. Measured: `tests/ring_page.rs`
+      (`au_ring_page_answers_the_page_recorded_for_the_active_arena`, 2 tests in
+      the binary) compiles a CPS module that calls the symbol and shows `0`
+      before a handoff, the recorded base after one, and `0` again once a second
+      arena without a page is active; `tests/ipc.rs`
+      (`the_host_hands_a_granted_module_its_ring_page`) reads the record back
+      against the arena the real host allocated, so the handoff is measured on
+      the host's own path and not only through the helper.
+    - *The frame writer is C-only.* `Ring.pushDescribe` writes byte-precise
+      frames with `store` on a `Pointer[Nat8]`, and the CPS path's store is
+      opcode 0x30, **one 8-byte word per call** (`Memory.load` is likewise "one
+      word per call"). The width half is now a runtime symbol rather than a new
+      opcode: `au_store8(base, at, value)` writes the low byte of `value`, and it
+      is bounded exactly as the word store is — the address must lie inside an
+      installed arena, so it grants nothing the word store did not already. An
+      opcode would have to be carried by the encdec table, the CLIF model and
+      the ISA census (`scripts/isa-encdec`, `mm0/isa.mm0`, `scripts/isa-census`);
+      that is the larger change and is not needed to close this gap. Measured:
+      `tests/ring_page.rs` shows one byte written and its two neighbours
+      untouched, a negative offset refused, and an address in no arena refused
+      (`-1`, nothing written).
+    - *The writer's casts and `rem` had no CPS arm* (closed 2026-12-14). A
+      probe module compiled, then failed to link (`can't resolve symbol
+      __embed$1`), which `034-lfi-ring/003-push-a-tree` never sees: that suite
+      compiles with `--target-type=c`, where the same code is byte-exact. The
+      lowering now takes the shapes the writer is written with:
+      `(size_t)($1)`/`(uint64_t)($1)`/`(int64_t)($1)` are the word itself,
+      `(uint8_t)($1)` is a mask (`And`), `$1.size`/`$1.data` were already slot
+      loads and `(int64_t)($1.size)` is the same load, `((uint64_t)256)` is the
+      literal, and `au_ring_page()` is the symbol above. `rem` has **no** opcode
+      (the table is closed and `scripts/isa-census` pins it), and `div` (0x0B) is
+      the *signed* `sdiv`, which is not what a `Nat64` division means: `Nat*`,
+      `Index` and `ByteSize` take the bridge's `au_udiv`/`au_urem` instead, the
+      `Int*` types keep `Div`/`au_rem`, and all three symbols answer `0` for a
+      zero divisor (every instance checks it first). Measured:
+      `tests/ring_page.rs`'s
+      `the_unsigned_division_and_remainder_symbols_handle_the_high_bit` —
+      `2^63 + 1` is `9` modulo 10 unsigned and `-7` signed, `2^63 / 2` is `2^62`
+      unsigned, and a zero divisor is `0`; 3 tests in that binary.
+    - **Measured end to end (2026-12-14).** `examples/lfi-ring/RingFrameDemo.aum`
+      now pushes into the page a host handed it: `pushIntoHostPage` reads the
+      four layout words back from the control header the host wrote
+      (`ipc::RING_SLOTS` 24, `RING_SLOT_BYTES` 32, `RING_GENERATION` 40), so the
+      module is told the layout rather than assuming the demo's own (2 x 256),
+      and pushes the same description and patch. `examples/lfi-ring/run_frame_jit.sh`
+      compiles the example to one CPS artifact (`--emit-cps-bundle`: a
+      per-module artifact leaves `Ring`/`Austral.Memory` calls unresolved) and
+      runs `modhost host … --allow-ring --ring-page --ui-style fg=7 --ui-theme
+      fg --json`, which reports `ui_mount nodes=2` and `ui_patch id=1` — the
+      host's own `ui::drain_from_ring` mounted the described tree and applied the
+      patch to the node **it** issued (ids number from 0, so the child is 1;
+      the demo's own page keeps node 11, its byte-level self-check). 27 s on
+      this host. `scripts/verify-invariants`' L10 check pins the lowering arms,
+      the symbols and their registrations, the C prelude's `au_ring_page`
+      (a C-built cell has no host page and answers `0`, so the same source still
+      links and runs at `--target-type=c`), the demo's push, and runs the script
+      in the same check when `./austral` and `modhost` are both built (a tree
+      with neither prints that the run is not measured here instead of
+      claiming a pass). `034-lfi-ring` stays green (4 tests).
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -1187,18 +1279,99 @@ Done (elevated, 2026-12-05):
   barrier/immediate words and the branch targets are read the same way by an
   independent decoder; it does not prove the mask exhaustive over every
   system-register encoding.
+- **L4 (a spill is followed too, 2026-12-14):** the copy pass tracked
+  registers only, so the classic spill laundered a copy past it:
+  `mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #16]; br x9` was admitted. The
+  dataflow state is now `State { regs, stack }` (`verify.rs`): `effect` decodes
+  `str`/`ldr` of a 64-bit register through `sp` (unsigned offset,
+  `imm12 * 8`) and the unscaled `stur`/`ldur` (`simm9`); a store records what
+  the stored register held in the slot at that offset, and a load from the
+  *same* offset reads that fact back — so the branch through the reload is
+  refused with `copied from x21`, exactly like the `mov` chain. A store of a
+  register with no provenance overwrites the slot's fact instead of leaving an
+  older one there, any store or load the pass does not decode still clears the
+  whole state, slots included (a base other than `sp` could name the same bytes
+  by an address the pass cannot follow), and so does a write to `sp` itself —
+  the slots are offsets from the value the store was made through. The 64-slot
+  table is hashed and answers only a load that names the slot's offset exactly,
+  so two offsets that collide can only drop a fact, never attribute one slot's
+  value to another. Measured:
+  `verify.rs::a_spilled_copy_of_the_arena_base_is_refused` (both addressing
+  forms), `a_reload_from_another_slot_is_not_attributed`,
+  `a_moved_stack_pointer_ends_the_tracked_slots` and
+  `a_store_through_another_base_ends_the_tracked_slots`; `lfi-verify
+  --selftest` holds **30 cases (10 admitted, 20 refused)** with the fixtures
+  `branch-through-a-spilled-arena-base` (refused),
+  `branch-through-a-spilled-other-register` (admitted),
+  `store-arena-base-to-memory` (refused) and
+  `store-ordinary-value-to-memory` (admitted); and
+  `scripts/lfi-aarch64-crosscheck`'s own disassembler follows the same spill —
+  **compared=27 clean=11 forbidden=14 leaves=2** — with the tree's four
+  aarch64 real cells still clean. The crosscheck half is the measurement: an
+  independent decoder that did not follow the spill would call the refused
+  fixture clean, and the comparison fails on that disagreement.
+- **L4 (the base never reaches memory untracked, 2026-12-14):** following the
+  `sp` slot closed one half of the memory case; the other was the store that
+  does not go through it — `mov x5, x21; str x5, [x0]`, and the same through a
+  pair or a write-back form, which put the address where a later load could
+  read it back into a register no branch check can attribute. The store itself
+  is now refused: `verify.rs::store_sources` decodes every 64-bit `str`/`stur`
+  addressing form (unsigned offset, unscaled, pre- and post-index, register
+  offset) and the store pair's three forms, and the scan refuses a store whose
+  source *is* x18/x21 or holds a copy of one, unless it is exactly the tracked
+  `sp`-relative slot. The refusal names the register, the origin and the copy
+  offset, so it reads like the branch refusal beside it. Tests:
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused` (six forms: four
+  single-register addressing modes, the pair to `[x0]` and to `[sp]`, and
+  `str x21` itself rather than a copy) and
+  `a_store_of_an_ordinary_value_is_admitted`; the crosscheck's own decoder
+  flags the same store, so the two fixtures agree on both sides. The tree's
+  four aarch64 real cells are still clean, so the pass does not refuse text
+  this tree emits — the rule is a bound on one address, not a ban on stores.
+- **L4 (every store size and ordering, 2026-12-14):** the store rule read the
+  64-bit `str`/`stur` and the pair only, so `mov x5, x21; strb w5, [x0]` — and
+  the same through the 32-bit view, the unprivileged `sttr`, or an
+  exclusive/ordered store — was admitted, and a later load could rebuild the
+  address from the bytes written. `store_sources` now drops the size field
+  (bits 31:30) from its masks, so the byte, half-word, 32-bit and 64-bit
+  stores of the same register are all read; it decodes `sttr`/`sttrb`/`sttrh`
+  (the unscaled form with bit 11), and `stxr`/`stlxr`/`stlr`/`stllr`, keeping
+  the load/store bit (22) so their load twins (`ldxr`/`ldaxr`, `ldar`/`ldlar`)
+  are not read as stores — a load's bits 4:0 are a destination, not a value.
+  Measured:
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused` now holds
+  **twenty forms** (six addressing forms, `str x21` itself, four narrowed
+  stores, three 32-bit forms, a narrowed store through `sp`, and the six
+  exclusive/ordered/unprivileged stores), and
+  `an_exclusive_load_is_not_read_as_a_store` holds the four load twins in the
+  other direction; `lfi-verify --selftest` holds **32 cases (10 admitted, 22
+  refused)**, with the new fixtures `store-narrowed-arena-base-to-memory` and
+  `store-ordered-arena-base-to-memory` refused and
+  `store-ordinary-value-to-memory` still admitted; and the crosscheck's own
+  decoder reads the same mnemonics and the same 32-bit register numbers, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=29 clean=11 forbidden=16
+  leaves=2** over the fixtures (18 of which the blinded checker must catch),
+  with the four aarch64 real cells still clean.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
   is now a must-analysis over the control-flow graph — a `mov` chain survives
   a branch target when every path agrees and is dropped where two arms do not
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
-  copy that crosses a branch are both refused. But a cell that spills the value
-  (`str`/`ldr`), passes it through an instruction the pass does not decode
-  (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`), or loads the base from its own
-  data, branches through a register the decode cannot attribute and is
-  admitted. The pass refuses only what the graph proves about *registers*; it
-  is not a memory model, so a store and a later load are not connected. What
+  copy that crosses a branch are both refused, and a spill through `sp` is
+  followed, and a store of either register through anything but that slot is
+  refused (the bullets above), so the value cannot reach memory untracked by a
+  store the decode names: the plain store in every size and addressing form,
+  the store pair, the unprivileged `sttr`, and the exclusive/ordered stores
+  (  `stxr`/`stlxr`/`stlr`/`stllr`) are all read, and the load twin of each is
+  excluded by its load bit, so a load into a register that held a copy is not
+  read as a store of that copy. What stays outside the pass: a value passed through
+  an instruction the pass does not decode (which clears the state, pinned by
+  `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
+  own data, where a branch through a register whose origin the decode cannot
+  name is admitted. The pass refuses only what the
+  graph proves about *registers and the slots it models*; it is not a memory
+  model, so a value it cannot attribute at all is not connected to a later
+  load. What
   bounds those is the rest of the tier: the text carries no
   supervisor call (property 4, every byte of it), every entry is a `bti c`
   landing pad (property 1), a cell has no capability that computes another
@@ -1212,17 +1385,23 @@ Done (elevated, 2026-12-05):
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
 Blocked:
-- Register-indirect branches (`br`/`blr`) are not tracked *through memory*, per
-  “Not claimed” above: the two registers whose contents this tree defines are
-  refused by name, the value's provenance is followed through `mov` copies
-  across branch targets (a must-analysis that intersects at joins), and a word
-  the pass does not decode clears the state rather than guess. Closing the rest
-  needs a memory model the pass does not have — a `str`/`ldr` pair with its
-  addressing arithmetic, plus enough aliasing to say the spill is the same
-  value — or a feature the cell format does not carry (a per-word target-free
-  guarantee, e.g. hardware BTI on every byte or a sandbox that faults a branch
-  outside `PROT_BTI`-mapped text). The control-flow half of the old gap is
-  closed; the memory half is not.
+- Register-indirect branches (`br`/`blr`) are not tracked through memory *in
+  general*, per “Not claimed” above: the two registers whose contents this tree
+  defines are refused by name, the value's provenance is followed through `mov`
+  copies across branch targets (a must-analysis that intersects at joins), and
+  since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
+  register allocator emits — and a store of either register through anything
+  else is refused outright, in every size and ordering the decode names, so
+  the two named registers cannot reach memory by a store it can name. What is
+  left is the general case: a value the pass never attributed (loaded from the
+  cell's own data), a store form the decode does not name (the memory-tag
+  `stg`/`stzgm` and `stset` write a tag or a flag, not the register's value,
+  and the SIMD stores read vector registers), and a value assembled from
+  bytes the pass cannot attribute at all. Closing *that* needs a memory model
+  the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
+  to say two addresses name the same bytes — or a feature the cell format does
+  not carry (a per-word target-free guarantee, e.g. hardware BTI on every byte
+  or a sandbox that faults a branch outside `PROT_BTI`-mapped text).
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
@@ -1466,7 +1645,11 @@ kernel will not) and pins the worker to the lowest allowed CPU. `WxImage` is
 written `PROT_READ|PROT_WRITE` and transitioned to `PROT_READ|PROT_EXEC`, never
 both. Every `exec` arms a watchdog thread (`budget_ms`, default 30 s) that
 writes `LFI-7001` to the daemon and SIGKILLs the process on overrun; an `exec`
-whose watchdog cannot be armed is refused instead of run unbounded.
+whose watchdog cannot be armed is refused instead of run unbounded. The line
+that *reaches* the caller is written by the daemon instead, because a frame
+queued by the process being killed does not survive that kill (measured below);
+the worker's SIGKILL fires at `budget + 500 ms` and is the backstop for a worker
+the daemon's connection close cannot stop.
 `tests/sandbox.rs` covers the seals, the guards (`/proc/self/maps` plus a
 SIGSEGV child on each side), the W^X flags, the hardening report and the SIGKILL
 child; `tests/worker.rs` drives `sandbox.enter` over the real socket with an
@@ -1558,10 +1741,163 @@ The run also found four things the host-only suite cannot see, all fixed in
   isolated UID now.
 - `TermuxInstaller` called `Os.mkdir(path)`, which has no such overload.
 
-Still a device gap: the isolated process was killed ("isolated not needed")
-about 8 s after the arena was entered, so `sandbox exec` did not run and the
-watchdog's SIGKILL is still measured on the host only. That and the sealed-arena
-half of `../termux-app` are what the acceptance run keeps stating as gaps.
+The run after that one got further, and found three more device-only defects,
+all fixed in `../termux-app` (uncommitted there) and re-measured on the device:
+
+- **One exec ended the worker.** The worker sends `worker.exit` after *each*
+  command, and the daemon read that frame as the worker's death: it dropped the
+  worker channel, marked the session stopped and emitted `sandbox.stopped`, so
+  the host unbound the isolated service and Android killed it (`isolated not
+  needed`). That is the whole of the "killed about 8 s after the arena" symptom
+  seen on 2026-12-14 — it followed the *first exec*, not a timer. `worker.exit`
+  now only carries the command's exit status; the session ends when the worker
+  connection closes or `sandbox stop` runs, and the connection close emits
+  `sandbox.stopped`.
+- **A re-bound service was handed a closed descriptor.** When the isolated
+  process died, Android recreated the still-held binding and called
+  `onServiceConnected` again, this time with the `ParcelFileDescriptor` the
+  first call had already closed (`RuntimeException: Bad file descriptor` at
+  `Parcel.writeFileDescriptor`), and that failure path then reported the
+  *session* as stopped. One handoff per session now, and a re-bind releases the
+  binding instead.
+- **No budget reached the worker.** `exec` documented `budget_ms`, the worker
+  honoured it, and neither the daemon nor the CLI sent it, so every command ran
+  under the 30 s default. The request's `budget_ms` is forwarded now, and the
+  CLI takes `sandbox exec … --budget-ms N -- argv`.
+
+Measured on the device (Android 13 in Waydroid, `arm64-v8a`, one app instance
+per run, session taken from the `create` reply):
+
+```
+create: {"name":"demo3","session":"sess-14540519b863beaffcdcf29294b9d522","state":"spawning"}
+ready after 1s; selinux="android_app//&lxc-waydroid (complain)"
+exec echo hello -> {"stream":"stdout","data":"hello\n"} {"stream":"exit","code":0}
+exec pwd        -> {"stream":"stdout","data":"/\n"}   {"stream":"exit","code":0}
+list            -> state "ready"   (the worker survived both commands)
+stop            -> {"state":"stopped"}
+```
+
+and the watchdog, with a 2000 ms budget against a peer that accepts the
+connection and never answers (`budget 2000 ms`, `fetch`):
+
+```
+OpenShellWorker: worker received cmd=exec
+OpenShellDaemonService: Worker for session … was re-bound after it exited; releasing the binding
+OpenShellDaemon: connection ended: attached=Some("sess-835ee1…")
+exec fetch -> {"stream":"exit","data":"worker disconnected","code":1}
+list       -> state "stopped"
+```
+
+So the SIGKILL is no longer host-only: the process hosting the worker died at
+its budget. And `selinux` reads `android_app//lxc-waydroid
+(complain)` rather than `u:r:isolated_app:s0`: Waydroid runs SELinux in
+complain mode, so the domain boundary here is the ephemeral UID and the kernel's
+isolated-process limits, not the `isolated_app` policy AOSP would apply. The
+arena, the seal count and the SIGKILL are unaffected by that.
+
+Two live sandboxes in one app instance were not possible on the build that
+produced the `Bad file descriptor` note above. The current build came further,
+but that half is not settled either:
+
+```
+create two-a -> state "spawning"   create two-b -> state "spawning"
+both ready after 1s
+list         -> two-a "ready", two-b "ready", different sessions
+```
+
+No second handoff failed, so the earlier "one sandbox per app instance" reading
+was a property of that build, not of the design. The exec half of the probe was
+mis-scripted — its name→session parse sent both commands to one session — and
+the run after it lost the device to another session's install (versionCode
+13200) at 11:42, so *two live workers each answering its own command* is not
+measured yet. The probe is `/data/local/tmp/l7-two.sh` on the device; it takes
+each session from `list` and re-runs as it stands.
+
+Two defects were left by that run and are now fixed, both in `../termux-app`
+(uncommitted there). They were found by instrumenting the path instead of
+reading it.
+
+- **The overrun report cannot come from the process being killed.** The frame
+was lost for two reasons, measured one after the other. First the daemon served
+`net.request` on the worker's own connection thread, so that thread sat inside
+the 10 s proxy read (5 s connect, 10 s read) while the watchdog's frame arrived
+behind it. Moving the proxy answer to a helper thread fixed that half — and the
+next device run showed the frame still lost, now with the connection thread
+free. Second: the watchdog's `write(2)` of 166 bytes returned 166 (the
+instrumentation now in `sandbox::fire` logs `wrote=166 of 166`) and the daemon
+then read `Connection reset by peer (os error 104)` instead of a frame. A frame
+queued by a process that is SIGKILLed in the same millisecond is not a report
+anyone can rely on; `the_watchdog_frame_reaches_the_other_end_before_the_kill`
+proves it is the kill and not the write, by driving the same sequence against a
+single-threaded host child, which delivers the frame.
+- **The daemon, which survives, now says what happened.** `exec` carries the
+budget explicitly (so both sides cannot disagree), the daemon holds the command
+to it, and on overrun it writes `LFI-7001: wall-clock budget exceeded (N ms);
+killing worker` into the exec stream, follows it with an `exit` frame
+(`data: "budget exceeded"`, `code: 1`), marks the session stopped and shuts the
+worker connection down, so the worker sees EOF instead of running on with
+nobody listening. The worker's own watchdog still writes the same line and
+still SIGKILLs, but at `budget + 500 ms` (`Watchdog::arm_after`), after the
+surviving party has had its turn.
+
+Host evidence for that half is `a_budget_overrun_is_reported_by_the_daemon`
+(the two frames, the stopped session, the closed worker connection) and
+`worker_frames_survive_a_blocking_net_request` (a worker frame relayed while a
+`net.request` is still blocked; with the synchronous arm restored the test
+fails on its 10 s read timeout, so the relay half has a negative control). All
+55 cases of `cargo test` in `../termux-app/openshell-android` pass.
+
+Measured on the device after the fixes (Android 13 in Waydroid, `arm64-v8a`,
+`--budget-ms 2000` against the listener that accepts and never answers):
+
+```
+OpenShellWorker: worker starting: session=sess-c5069a… fd=67 (from 68)
+OpenShellWorker: worker received cmd=exec
+exec fetch -> {"stream":"stderr","data":"LFI-7001: wall-clock budget exceeded (2000 ms); killing worker\n"}
+            {"stream":"exit","data":"budget exceeded","code":1}
+OpenShellDaemon: exec overran its budget: session=sess-c5069a…
+OpenShellWorker: worker loop ended: session=… error=Broken pipe (os error 32)
+ActivityManager: Killing …OpenShellSandboxService… (adj 0): isolated not needed
+list       -> state "stopped"
+```
+
+The line reaches the client because the daemon writes it; the worker sees EPIPE
+in the same millisecond and the isolated process is reaped at the budget, so the
+worker's own SIGKILL never fires on this path (no `OpenShellWatchdog` line).
+The ordinary path is unchanged in the same session: `exec echo hello` →
+`hello`, `exec pwd` → `/`, both exit 0, the listing still reads `ready` between
+them, and `stop` answers `stopped`.
+
+The same run found one more device-only defect, now fixed: the worker wrapped
+the descriptor Java owns (`ParcelFileDescriptor.getFd()`) in a `UnixStream`, so
+both sides closed it — `fdsan: attempted to close file descriptor 68, expected
+to be unowned, actually owned by ParcelFileDescriptor …` — and a close of an fd
+the worker does not own can hit a number Java has since reused. `worker::run`
+now works on `fcntl(F_DUPFD_CLOEXEC)` and logs `fd=67 (from 68)`; the fdsan line
+is gone from the run after it.
+
+The same session records what the kernel *provides* for the sealed arena and the
+speculation controls, which the host-only suite cannot answer (`speculation` and
+`cpu` joined the daemon's `Entered session` line: the worker already reported
+them in its `sandbox.enter` reply and nothing read them):
+
+```
+OpenShellDaemonService: Entered session sess-943b0c…: arena bytes=8388608
+  base=… guards=[…] seals=7
+  speculation={"indirect-branch":"unsupported","store-bypass":"disabled-noexec"}
+  cpu=0
+```
+
+So `store-bypass` took `PR_SPEC_DISABLE_NOEXEC` on this Waydroid kernel — the
+Spectre v1 class is off for the worker and stays off across a later `exec` —
+while `indirect-branch` is `unsupported`: that kernel has no BHB mitigation, and
+the answer is recorded rather than assumed. `seals=7` is unchanged, the arena is
+8 MiB (`policy.arena_bytes`) with both guards, and the workload cases still
+answer `hello` / `/` with exit 0.
+
+Still open from this stage: the W^X transition and the guarded-mapping edge
+cases stay measured by `../termux-app`'s own suite on the host, since the
+device exercises them only through the workload.
 
 ### L8 — End-to-end acceptance
 A module that (a) computes a real workload, (b) attempts a forbidden symbol
@@ -1607,11 +1943,13 @@ direction stays with `cps.rs::sandbox_audit_tests`, which builds the
 names another import — no Austral source can express an unclamped checked
 access, which is why (f) can only pin the accepting side.
 
-Still open, and stated by the script on every run: L7's *sealed*-arena half
-(`memfd` seals, `PR_SET_SPECULATION_CTRL`, W^X transition, watchdog) lives in
-`../termux-app` and needs a device; this host exercises the exec'd worker, not
-the seal. `verify-invariants` runs the script and reports a missing compiler,
-`modhost`, bridge `.so` or `cps_worker` as an explained `[gap]`.
+L7's *sealed*-arena half lives in `../termux-app`: the `memfd` seals, the
+speculation verdicts and the watchdog are measured on the device (L7's
+transcripts above), and the W^X transition plus the guarded-mapping edge cases
+are measured by that tree's own suite on the host. This script exercises the
+exec'd worker, not the seal, and says so on every run. `verify-invariants` runs
+it and reports a missing compiler, `modhost`, bridge `.so` or `cps_worker` as an
+explained `[gap]`.
 
 ---
 
@@ -1758,11 +2096,11 @@ unchanged with the host's generation, and a page read with another run's
 generation is refused (`LFI-7106`).
 
 Done (deployment half, 2026-12-09): the CLI that hands the page over is `modhost
-host --ring-page`. It calls `hand_ring_page` with the layout the example binding
-carries (`RING_PAGE_SLOTS` 8 x `RING_PAGE_SLOT_BYTES` 64, generation
-`RING_PAGE_GENERATION`), appends the four words `attachRing(base, slots,
-slotBytes, generation)` takes to the call's arguments **in that order**, and
-prints the page (`modhost: the module's ring page is at 0x… (8x64 bytes,
+host --ring-page`. It calls `hand_ring_page` with `RING_PAGE_SLOTS` 8 x
+`RING_PAGE_SLOT_BYTES`, generation `RING_PAGE_GENERATION`, appends the four
+words `attachRing(base, slots, slotBytes, generation)` takes to the call's
+arguments **in that order**, and prints the page (`modhost: the module's ring
+page is at 0x… (8x512 bytes,
 generation 1)`; under `--json` a `ring_page` event with `base`, `slots`,
 `slot_bytes`, `generation`). Both directions of the tier decision still decide
 it: a ring manifest on a host without `--allow-ring` is refused at load
@@ -1776,6 +2114,11 @@ rewritten to `if false` in place (restored, digest re-checked) the test fails
 (`0 passed; 1 failed`), so the pass is the arguments arriving rather than the
 call returning at all. `verify-invariants` pins the flag, the `hand_ring_page`
 call, the test's name and the four pushes' order, inside the L9 tier check.
+The slot width moved from 64 to 512 on 2026-12-14 (L10's pump is why): a
+message that is one UI description does not fit 64 bytes — the demo tree's
+frame is 112 — and the module is told the layout, so the deployment can hand
+out a page its frames fit. The CLI test reads the new width (`8x512 bytes`, and
+`slot_bytes: 512` in the `--json` event).
 
 Acceptance gates for L9 (each is a test in the tree, and both halves are pinned
 by `scripts/verify-invariants` as `LFI: the L9 transport is pointer-free and
@@ -1969,6 +2312,51 @@ The acceptance evidence for tiers is memory and idle CPU on a device, which no
 host in this tree can measure — so it is a stated gap until a device run exists,
 not a claim.
 
+Done (contract half, 2026-12-14): tier 2's frame contract is
+`safestos/cranelift/src/tick.rs` — `TickDriver` at a named rate (60 or 120 Hz;
+any other rate is `LFI-7204`, and so is a frame budget that does not fit inside
+one step), `begin(now)`/`end(tick, commands, now)` with the caller's clock, and
+a step of whole nanoseconds (60 Hz is 16 666 666 ns, so it loses 40 ns a second
+to the truncation; quoted, not hidden). A tick returns `Vec<ipc::Message>` — the
+same pointer-free TLV either mode carries, never a closure. An overrun
+(`LFI-7202`) discards that tick's commands and retires the instance, after which
+`begin` is `LFI-7203`; an out-of-order end is `LFI-7201`. Six unit tests cover
+the rate refusal, the fixed step (120 ticks advance the due time by exactly 120
+steps), the overrun retirement, the order refusals, a late begin being counted
+while its due time does not drift, and a command surviving `Message::encode` /
+`decode`.
+
+Done (owner, 2026-12-14): the loop that owns a driver is `modhost host --ticks N
+--tick-hz N [--tick-budget-us N]`. It builds the driver, waits until each tick's
+due instant (`TickDriver::due`), begins it, runs the module's entrypoint, and
+ends it after the host has drained whatever the frame submitted — so the budget
+charges the module's work and the host's handling of it. `--json` reports one
+`tick` event per frame and one `tick_summary`, and the human transcript ends
+with `modhost: N ticks at H Hz (late, overruns)`, which is the line a device
+measurement reads instead of counting wakeups by hand. Both loops are refused
+in one command line (`--ticks` with `--repeat` is a usage error), and a rate or
+budget named without `--ticks` is a usage error rather than a flag that changes
+nothing. `tests/modhost_cli.rs::the_tier_two_loop_drives_the_entry_at_a_named_rate`
+drives three 120 Hz frames and requires ids 1..3, the 8 333 333 ns step
+and zero late ticks; it also pins the two `LFI-7204` refusals (59 Hz, and a
+20 000 µs budget that does not fit a 60 Hz step) and the two usage errors.
+
+That owner exposed a flaw in the contract's late rule, which is fixed in
+tick.rs: the counter compared `now > next_due`, so *every* real wakeup was
+"late", because a loop that sleeps until its due instant wakes a few µs after
+it on any OS. A tick is now late only when it begins after the step it was due
+in has already elapsed (`now >= next_due + step`) — a whole frame missed, which
+is the number a device run reads. The six unit tests already describe that
+threshold (one begins exactly at its due instant and must not count; one begins
+a whole step late and must), so no assertion changed.
+
+The module's tick commands are not applied by `modhost`: it has no renderer, so
+a ring-tier module's commands stay in its page (the same page `--ring-page`
+hands it) and the tick's own command list is empty. Applying them is L10 stage
+C, which this plan does not claim. The device measurement the table above names
+— memory and idle CPU per tier — still has no run behind it, so it stays a
+stated gap, not a claim.
+
 ### L12 — GPU access from a sandboxed module (planned; a command batch, never a device)
 
 A fourth sketch (2026-12-05, SpectrumOS-style GPU sharing) proposes giving
@@ -2057,11 +2445,16 @@ Where the sketch is wrong for these trees, and what replaces it:
 
 Gaps this section states instead of promising: GPU timing (`VK_QUERY_TYPE_TIMESTAMP`,
 frame-completion fences) is **never** exposed to a module — present notifications
-are quantized by the host clock. The design of that rule is §L12 C.4 (no
-clock in the module, no duration in the worker's result frame, no query symbol
-in the granted `rs_gpu_*` set), still unbuilt as a split; only the "no clock
-symbol" half is checkable in this tree today, through `lfi-verify`'s
-supervisor-call refusal. A per-sandbox *running* VRAM quota is not implemented
+are quantized by the host clock. The rule is §L12 C.4 (no clock in the module,
+no duration in the worker's result frame, no query symbol in the granted
+`rs_gpu_*` set), and all three halves are measured instead of promised: the
+module has no clock (`lfi-verify`'s supervisor-call refusal), the result frame's
+header is version, status and length (`replayer::RESPONSE_HEADER_BYTES`), and
+the gate pins the granted set as an absence — no `query`/`timestamp`/`clock`/
+`time` symbol among `service.rs`'s `rs_gpu_*` exports. In a stale sentence this
+paragraph used to call the split unbuilt; the split is C.1's worker, and this
+section says what is still open (a vendor-triggered loss, preemption) rather
+than anything about the clock. A per-sandbox *running* VRAM quota is not implemented
 (the stage B budget bounds one batch, and the coordinator's budget bounds one
 device); mobile preemption behaviour, device-reset recovery and the credit for
 "a hung dispatch does not take the UI down" are device measurements (L11's
@@ -2134,7 +2527,8 @@ refuses — and neither plan claims the other's evidence.
   granted host reaches the ring and refuses an empty one. The loop that pumps
   the sink is `gpu_batch::drain_inbox`, and `modhost host` calls it after every
   call once it has installed the sink the manifest's `[limits] gpu`/`ipc`
-  select; the L10 `mount_ui` sink still has no such pump.
+  select. The L10 sink now has its own pump (2026-12-14, below), so both
+  boundaries are drained after a call rather than only handed a function.
   The gate pins the grant (`LFI: the GPU batch tier is granted by the host, not
   claimed by the manifest (L12)`) and the three caps, the transport, the
   module's `au_gpu_submit` and the host loop, and the
