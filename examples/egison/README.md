@@ -249,6 +249,18 @@ overall target stays met and the milestone stays open on the per-case bound.
 The run's Austral samples carry the cold first call recorded below, which is
 part of why `set_stream_prefix_50` and `fock_normal_order` read high.
 
+A rerun after the cursor-advance and single-reduction changes below
+(`docs/data/egison/2026-12-15-reference-2.tsv`, tree 9d6f4d42d, 20 pairs)
+measured overall **0.41x, 95% [0.37, 0.44]** — fair_search 0.16x, fock 0.47x,
+list_scan 0.59x and non_free 0.63x — with **23 of 25 cases under 2.0x**:
+`first_hit_end` and `no_hit` 1.67x, `set_pairs_100` 1.45x, `set_pairs_200`
+0.98x, `perm2_200` 1.30x and `comb2_1600`/`comb2_3200` 0.66x. The two still
+over are `set_stream_prefix_50` 4.34x [1.82, 6.95] and `fock_normal_order`
+3.66x [1.94, 4.85]; both are small cases whose single-call sample is the JIT
+`call` round trip plus per-process host state (own work 1.2 µs and 6.7 µs
+against Sweet's 5 µs and 21 µs), so the milestone stays open on the per-case
+bound.
+
 Every case this round targeted is now under the bound: `set_pairs_100` 1.82x
 [1.64, 2.00], `set_pairs_200` 1.46x, `comb2_1600` and `comb2_3200` 1.11x,
 `fock_wick` 0.26x.
@@ -300,14 +312,16 @@ differently:
 - `set_stream_prefix_50` (11.1 µs) = 9.9 µs round trip + **1.2 µs of own
   work**. Its 2.05x is the fixed cost, not the matcher: the comparator answers
   the same 50-row prefix in 5 µs with no process boundary in the measurement.
+  The 2026-12-15 rerun read 4.34x [1.82, 6.95] with the own work unchanged.
 - `fock_normal_order` (33.3 µs when the reference job measured it) = 7.9 µs
   round trip + **25.4 µs of own work**. Its 3.02x was a real gap in the
   16-term normal ordering (Sweet's whole case is 20 µs), not transport, which
   is why the changes below target the ordering rather than the transport. The
-  ordering's own work is now 6.7 µs. The 2026-12-15 reference run measured
-  its median paired ratio at 2.38x [1.75, 4.65], down from 3.02x and still
-  over the 2.0 per-case bound; the run's samples (37-105 µs) include the
-  cold-call cost recorded below, not only the ordering.
+  ordering's own work is now 6.7 µs. The 2026-12-15 rerun measured its median
+  paired ratio at 3.66x [1.94, 4.85] while its paired samples alternate
+  between 18-63 µs and ~105 µs for the same 6.7 µs call: the spread is the
+  host's `call` round trip per process (measured 15-43 µs warm), not the
+  ordering.
 
 ### Where the normal ordering's 25 µs goes
 
@@ -356,10 +370,27 @@ first entry asked for pays the most), which is page-in and symbol binding, not
 the rule; the reference job's per-pair samples include some of it. Neither
 decomposition changes a threshold: the recommit is `--enforce-bound`'s. Its
 blocker was `fock_normal_order`'s own work, and the eleven changes below took
-that from 25.4 µs to 6.7 µs. The 2026-12-15 reference run reads 2.38x
-[1.75, 4.65] for `fock_normal_order` (still over the bound, with the cold
-first call in its samples), 20 of 25 cases within bound and overall 0.52x
-[0.49, 0.57] inside the 1.25 target.
+that from 25.4 µs to 6.7 µs. The 2026-12-15 rerun reads 3.66x [1.94, 4.85]
+for `fock_normal_order` (still over the bound, its samples carrying the host
+`call` round trip), 23 of 25 cases within bound and overall 0.41x [0.37, 0.44]
+inside the 1.25 target.
+
+### The 2026-12-15 cursor and checksum changes
+
+Two hand changes in `scripts/egison-gen` closed the remaining code gaps. The
+list-pairs cursor stores its `breadth` flag in `startWith`/`rewind` and emits a
+straight-line DFS `advanceRow` instead of calling `isBreadthFirst` on the
+strategy union and running a one-step `searching` loop per row; a 5.1M-row
+`first_hit_end`/`no_hit` scan fell from 48.2 to 40.7 ms (warm 21-sample bench,
+48.2 to 48.3 ms before). The row checksum of `foldRows` (every generated rule)
+now reduces once per row — `total*131 + row`, then one division — because
+`total` is already under the modulus when a row starts and the result is the
+manifest's own formula; the earlier two-step form paid a second division per
+row. Measured on the same warm bench with all 34 frozen checksums and the
+conformance suite unchanged: `comb2_3200` 49.8 -> 29.5 ms, `comb2_1600` 12.6
+-> 7.7 ms, `set_pairs_100` 0.122 -> 0.080 ms, `set_pairs_200` 0.500 -> 0.298
+ms, `set_repeat_400` 0.563 -> 0.363 ms, `unordered_raw_400` 0.78 -> 0.505 ms
+and `perm2_400` 1.87 -> 1.65 ms.
 
 ### The scan stopped copying the string
 
