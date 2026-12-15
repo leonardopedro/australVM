@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and three gates for one fragment (`§12.1b`, twenty-four-row
+  shipped the loop and three gates for one fragment (`§12.1b`, twenty-six-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3378,7 +3378,7 @@ same-architecture Linux kernel instead of a device.
 
 **Status (2026-12-14): the loop and its three gates are shipped for one
 fragment; the Rust→net lowering is not.** `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a twenty-four-row
+`examples/rust-translate/` implement §12.3's loop and pass a twenty-six-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3471,7 +3471,7 @@ The three gates, in order:
   (G12.9), skips the closed-value gate as `not-covered`, and does not need the
   net oracle at all.
 
-`scripts/llm-translate selftest` — twenty-four rows, all `[pass]` on this host:
+`scripts/llm-translate selftest` — twenty-six rows, all `[pass]` on this host:
 
 | row | what it pins |
 |---|---|
@@ -3499,6 +3499,8 @@ The three gates, in order:
 | 22 | G12.9 control: a candidate whose compared body matches and whose `main` differs is refused, so the check covers the whole lowering and not one function |
 | 23 | G12.9 wired into `run`: an `if` reference is verified at the CPS lowering, with an absent oracle named, and the record says `body_gate` is the CPS gate and the closed-value gate is `not-covered` |
 | 24 | G12.9 wiring control: `IfOther.aum` through `run` is refused (`body_gate` CPS, open-body `different`), so the wired gate compares the module and not one body |
+| 25 | G12.7 tuple return: `TuplePair.rs` reads as `tuple` with the `(i64, i64)` return named — M2's `&mut T` as a returned pair |
+| 26 | G12.7 control: `TupleWrong.rs` returns `(i64, bool)` and is refused with its type shown, though its body is in the fragment |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3555,7 +3557,12 @@ a value that is not a `bool` is refused as `match`. The header carries the same
 kind of hole and now closes it: counting the `: i64` in it dropped every other
 parameter, so `examples/rust-translate/BoolParam.rs` (`x: bool`) passed as `0
 i64 parameter(s)`; every parameter must be `i64` or the body is refused as
-`parameter`. This is a measured piece of
+`parameter`. The header's return type has the same rule widened once: it must
+be `i64` or M2's returned pair `(i64, i64)` (`&mut T` becomes a returned
+`(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
+another shape is refused with its type shown — `examples/rust-translate/TupleWrong.rs`
+(`(i64, bool)`) is that control, with a body that is otherwise in the fragment
+(selftest rows 25 and 26). This is a measured piece of
 M2 and only that: the ops are *named* in the CPS vocabulary, they are not
 lowered to CoreIR or CPS, and no net is compared. A stable `rustc` prints MIR
 only with `RUSTC_BOOTSTRAP=1`, so the row says which compiler it used; no `rustc`

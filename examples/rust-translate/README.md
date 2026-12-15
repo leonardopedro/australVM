@@ -20,6 +20,8 @@ only when three gates agree.
 | `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
 | `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
+| `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
+| `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
 | `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
@@ -139,7 +141,8 @@ measured (no `rustc`, the file does not compile, or the function is not in it).
 This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
 or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `if`, the loop and the parameter rule; row 18 pins the read running first in
-`run` itself.
+`run` itself; rows 25 and 26 pin M2's tuple return — `(i64, i64)` read as one
+`tuple`, and `(i64, bool)` refused with its type named.
 
 ## The CPS pair (G12.9)
 
@@ -206,7 +209,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twenty-four rows over the fixtures, no model involved
+# the whole selftest: twenty-six rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
