@@ -405,7 +405,13 @@ device), and reconciled with
       links and runs at `--target-type=c`), the demo's push, and runs the script
       in the same check when `./austral` and `modhost` are both built (a tree
       with neither prints that the run is not measured here instead of
-      claiming a pass). `034-lfi-ring` stays green (4 tests).
+      claiming a pass). `034-lfi-ring` stays green (4 tests). The script also
+      measures the refusal leg on the same module bytes: with no style rule for
+      `fg` (`--ui-style`/`--ui-theme` both absent) the mount is refused with
+      `LFI-7140` and no `ui_mount` event is printed — `fg` being *themed* is a
+      rule that resolves, which is why the refused run drops both flags, not
+      only the pin — so the acceptance is the host's decision on what the
+      module pushed.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -2281,6 +2287,20 @@ would make it true, so the gap is specific rather than "UI work"):
   `git checkout`, digest re-checked) makes the test fail. `verify-invariants`
   names it in the L10 pin. The case where a *deployment* hands the page to a
   module entry is `modhost host --ring-page` (§L9).
+
+  Done (module pushes a tree, 2026-12-14): the deployment case is measured too.
+  `examples/lfi-ring/RingFrameDemo.aum` pushes the same two frames into the page
+  `au_ring_page` answers (`hand_ring_page`'s record for the active arena), and
+  `examples/lfi-ring/run_frame_jit.sh` compiles the example to one CPS bundle
+  (`--emit-cps-bundle`) and runs `modhost host … --allow-ring --ring-page
+  --call main --ui-style fg=7 --ui-theme fg --json`, which answers
+  `ui_mount nodes=2` and `ui_patch id=1` — the host's `drain_ui_frames` mounted
+  the module's description and applied its patch to the node the mount issued.
+  The same script runs the refusal leg on the same bytes with no style rule for
+  `fg` (both flags absent, not only the pin — a themed token is a rule that
+  resolves): the mount is refused `LFI-7140` and no `ui_mount` is printed. The
+  lowering arms this needed (the span/cast embeds, `au_ring_page()`, and the
+  `rem`/unsigned-division symbols) are pinned in the same L10 gate check.
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a
