@@ -1067,6 +1067,29 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // The 64-byte block forms (LS64): `ld64b` writes the eight registers
+    // starting at Rt (bits 4:0) and no base, and `st64b`/`st64bv`/`st64bv0`
+    // store to memory and write the status register Ws (bits 20:16; `st64b`
+    // has the zero register there). This class shares its bits with `swp`,
+    // so the opcode field is checked too (9..=11 for the stores, 0xD for the
+    // load).
+    if word & 0xFFE0_CC00 == 0xF820_8000 && matches!((word >> 12) & 0xF, 9..=11) {
+        let ws = (word >> 16) & 0x1F;
+        return Some(Effect::Registers {
+            mask: if ws == 31 { 0 } else { 1 << ws },
+            store: true,
+        });
+    }
+    if word & 0xFFE0_CC00 == 0xF820_C000 && (word >> 12) & 0xF == 0xD {
+        let mut mask = 0u32;
+        for step in 0..8 {
+            mask |= 1 << ((rt + step) & 0x1F);
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: false,
+        });
+    }
     // Load/store exclusive and ordered forms: `ldxr`/`ldaxr` and
     // `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write Rt and Rt2, `stxr`/
     // `stlxr`/`stxp`/`stlxp` write the status register Ws (bits 20:16), and
@@ -2259,6 +2282,10 @@ mod tests {
             0x9900_8020,    // stlur w0, [x1, #8]
             0x1900_1020,    // stlurb w0, [x1, #1]
             0x5900_2020,    // stlurh w0, [x1, #2]
+            0xF83F_9028,    // st64b x8, [x1]
+            0xF826_B028,    // st64bv x6, x8, [x1]: status writes x6
+            0xF826_A028,    // st64bv0 x6, x8, [x1]: status writes x6
+            0xF83F_D006,    // ld64b x6, [x0]
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]
@@ -2318,6 +2345,9 @@ mod tests {
             0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
             0xD940_8005,    // ldapur x5, [x0, #8]: writes the copy's register
             0x9980_4005,    // ldapursw x5, [x0, #4]: writes the copy's register
+            0xF825_B028,    // st64bv x5, x8, [x1]: status writes the copy's register
+            0xF825_A028,    // st64bv0 x5, x8, [x1]: status writes the copy's register
+            0xF83F_D005,    // ld64b x5, [x0]: writes the copy's register
             0xC805_7C20,    // stxr w5, x0, [x1]: status register writes x5
             0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
             0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register

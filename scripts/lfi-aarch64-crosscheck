@@ -478,6 +478,26 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # The 64-byte block forms keep the copy map: `ld64b` writes the
+            # eight registers starting at its first operand, and
+            # `st64b`/`st64bv`/`st64bv0` drop the tracked spills (the
+            # `st64bv`/`st64bv0` status operand is written, not stored).
+            if (m == "ld64b") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) {
+                    start = substr(dest, 2) + 0
+                    for (j = 0; j < 8; j++) delete copy["x" ((start + j) % 32)]
+                }
+                tracked = 1
+            }
+            if (m == "st64b" || m == "st64bv" || m == "st64bv0") {
+                for (s in spill) delete spill[s]
+                if (m != "st64b") {
+                    status = $(k + 1); sub(/,/, "", status)
+                    if (status ~ /^[xw][0-9]+$/) delete copy[regof(status)]
+                }
+                tracked = 1
+            }
             # A prefetch (`prfm`/`prfum`) reads an address and writes no
             # general register, so the scan decodes it as inert and keeps the
             # copy map across it.

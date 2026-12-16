@@ -491,6 +491,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the atomic read-modify-write and compare-and-swap forms (`swp`, `ldadd`/`stadd`, `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, `cas`/`casp`) | done in this revision (§L4) |
 | host | L4: decode the memory-tag loads (`ldg`/`ldgm`) as writing Rt only | done in this revision (§L4) |
 | host | L4: decode the unprivileged acquire/release forms (`ldapur`/`ldapurb`/`ldapurh`/`ldapursb`/`ldapursh`/`ldapursw`, `stlur`/`stlurb`/`stlurh`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the 64-byte block forms (`ld64b`, `st64b`/`st64bv`/`st64bv0`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1819,6 +1820,25 @@ Done (elevated, 2026-12-05):
   **compared=81 clean=17 forbidden=62 leaves=2 skipped=3 mismatched=0**
   (64 fixtures blinded) with the four aarch64 real cells still clean. The same
   L4 shape check pins the new class match and the three fixture names.
+- **L4 (a 64-byte block form keeps a copy alive, 2026-12-16):** the LS64
+  block forms were undecoded in the copy pass, so `mov x5, x21; st64b x8,
+  [x1]; br x5` cleared the state and laundered the copy. `effect` now decodes
+  `ld64b` as writing the eight registers starting at Rt (bits 4:0) and no
+  base, and `st64b`/`st64bv`/`st64bv0` as storing to memory and writing the
+  status register Ws (bits 20:16; the zero register when 31); the opcode field
+  is checked because the class shares bits with `swp`. The fixtures
+  `branch-through-a-copy-after-a-64-byte-store` and
+  `branch-through-a-copy-after-a-64-byte-load` are refused, and
+  `branch-through-a-copy-after-a-64-byte-store-write` (`st64bv x5, x8, [x1]`)
+  and `branch-through-a-copy-after-a-64-byte-load-write` (`ld64b x5, [x0]`)
+  are admitted; `a_copy_survives_an_unrelated_load_or_store` adds the block
+  loads and stores to its surviving encodings (with a block that does not name
+  x5, which property 4 refuses as a store) and the status and block writes to
+  the writes that end the copy. `lfi-verify --selftest` holds **88 cases (18
+  admitted, 70 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
+  **compared=85 clean=19 forbidden=64 leaves=2 skipped=3 mismatched=0**
+  (66 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the load class and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1837,9 +1857,8 @@ Blocked:
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
-  and `stlur`/`st64b` are read too; the unprivileged-release forms are decoded
-  in the copy pass, and the 64-byte block forms stay undecoded there), and a
-  value assembled
+  and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block
+  forms are decoded in the copy pass), and a value assembled
   from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
