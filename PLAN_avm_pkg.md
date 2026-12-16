@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, ninety-six-row
+  shipped the loop and its gates for one fragment (`§12.1b`, ninety-nine-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3381,7 +3381,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a ninety-six-row
+`examples/rust-translate/` implement §12.3's loop and pass a ninety-nine-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3488,10 +3488,10 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — ninety-six rows, all `[pass]` on this host
-(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67, 68, 75–79, 88–89, 91–92 and 94–95 need the `../unfer` `logos`
-binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austral`; rows 82–86, 88–89, 91–92 and 94–95 need `logos` and `austral`; rows 47–49, 54–56, 63,
-65, 68, 69, 73, 74, 80, 81, 87, 90, 93 and 96 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
+`scripts/llm-translate selftest` — ninety-nine rows, all `[pass]` on this host
+(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67, 68, 75–79, 88–89, 91–92, 94–95 and 97–98 need the `../unfer` `logos`
+binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austral`; rows 82–86, 88–89, 91–92, 94–95 and 97–98 need `logos` and `austral`; rows 47–49, 54–56, 63,
+65, 68, 69, 73, 74, 80, 81, 87, 90, 93, 96 and 99 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
 needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose); with
 the 2026-12-16 `../unfer` main, rows 75–79, 82–86 and 94–95 report `[gap]` because
@@ -3596,6 +3596,9 @@ the 2026-12-16 `../unfer` main, rows 75–79, 82–86 and 94–95 report `[gap]`
 | 94 | M3 `rust-cps`: an `if` inside the inner loop of a nested counted `for` (`NestedLoopIf.rs`/`NestedLoopIf.aum`) lowers to the compiler's body |
 | 95 | M3 `rust-cps` control: a changed condition (`n > 1`) inside the inner loop is reported different, with both bodies shown |
 | 96 | M3 behavioural gate: an `if` inside the inner loop of a nested counted loop (`NestedLoopIf.rs`/`NestedLoopIf.aum`) agrees on `0;4` (`0, 24`) |
+| 97 | M3 `rust-cps`: a counted `for` inside an `if` arm (`LoopInIf.rs`/`LoopInIf.aum`) lowers to the compiler's body |
+| 98 | M3 `rust-cps` control: a changed bound (`to 3`) inside the `if` arm is reported different, with both bodies shown |
+| 99 | M3 behavioural gate: a counted loop inside an `if` arm (`LoopInIf.rs`/`LoopInIf.aum`) agrees on `0;4` (`0, 12`) |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3698,12 +3701,13 @@ row 75), an `if` inside a counted loop body is the same `let` + `if` statement
 with `else { skip }` when there is no `else` (rows 76–79), a nested counted
 loop is the compiler's nested `while` (rows 88–89), two loops in sequence are two
 `while` loops (rows 91–92), an `if` inside the inner loop of a nested loop
-lowers to the compiler's body (rows 94–95), Bool `&&`/`||`/`!`
+lowers to the compiler's body (rows 94–95), a counted loop inside an `if` arm
+lowers to the compiler's body (rows 97–98), Bool `&&`/`||`/`!`
 are `(a && b)`/`(a || b)`/`!a` (rows 82–86), the returned pair is
 `__union_new(24, 0, a, b)`, and linearity's
 `Clone`/`Drop` are erased in CPS. The compiler-valid references are
 `IfExpr.aum`, `LetSum.aum`, `TuplePairCps.aum`, `BumpMutCps.aum`,
-`BoolPick.aum`, `LoopIf.aum`, `LoopIfElse.aum`, `NestedLoop.aum`, `SequentialLoop.aum` and `NestedLoopIf.aum`; row 46 changes an operator
+`BoolPick.aum`, `LoopIf.aum`, `LoopIfElse.aum`, `NestedLoop.aum`, `SequentialLoop.aum`, `NestedLoopIf.aum` and `LoopInIf.aum`; row 46 changes an operator
 and requires both bodies shown. The
 loop's own body gate still compares a human-written candidate module, not this
 lowering.
