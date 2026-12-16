@@ -488,6 +488,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
 | host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
 | host | L4: decode the exclusive and ordered loads/stores (`ldxr`/`ldaxr`/`ldar`/`ldlar`, `ldxp`/`ldaxp`, `stxr`/`stlxr`, `stlr`/`stllr`, `stxp`/`stlxp`) | done in this revision (§L4) |
+| host | L4: decode the atomic read-modify-write and compare-and-swap forms (`swp`, `ldadd`/`stadd`, `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, `cas`/`casp`) | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1744,6 +1745,42 @@ Done (elevated, 2026-12-05):
   single-form check, the load-class match and the four fixture names. The
   atomic read-modify-write, 64-byte block and unprivileged-release forms stay
   undecoded, and the general memory gap below is unchanged.
+- **L4 (an atomic read-modify-write or compare-and-swap keeps a copy alive, 2026-12-16):**
+  the LSE atomic read-modify-write forms (`swp` and `ldadd`/`stadd`,
+  `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`,
+  `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, with or without
+  acquire/release) and the compare-and-swap forms (`cas`/`casp`, every size
+  and ordering) were undecoded, so `mov x5, x21; ldadd x0, x6, [x1]; br x5`
+  cleared the state and laundered the copy. `effect` now decodes the LSE class
+  (`word & 0x3F20_0C00 == 0x3820_0000`, opcode bits 15:12 in `0..=8`) as
+  writing Rt (bits 4:0; the store-only `st*` spellings have Rt = 31, the zero
+  register) and storing; `cas` (`word & 0x3FE0_7C00` matches `0x08A0_7C00` or
+  `0x08E0_7C00`) writes Ws (bits 20:16), the register the old value lands in on
+  failure, and `casp` (full mask `0xFFE0_7C00`, matched before the exclusive
+  block because `stxp`/`ldxp` share its class bits) writes the Ws pair (Rs and
+  Rs+1). Measured on the aarch64 host with `aarch64-linux-gnu-as`/`objdump` and
+  a native probe: `cas x1, x2, [mem]` with a mismatch left the old memory value
+  in Ws and `casp` did the same for the Ws pair; `swp`/`ldadd` returned the old
+  value in Rt and left Rs unchanged; `stadd` wrote no GPR. `block_store_sources`
+  gained the opcode check (`matches!((word >> 12) & 0xF, 9..=11)`) its own
+  comment already assumed — the class mask alone also matched the `swp` opcode
+  (0x8), which read a swap's Rt and the following seven registers as a 64-byte
+  block store and made `swp x0, x5, [x1]` refuse as a store of x5.
+  `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify --selftest` holds
+  **78 cases (14 admitted, 64 refused)** with six new fixtures
+  (`branch-through-a-copy-after-an-atomic-load`,
+  `branch-through-a-copy-after-an-atomic-swap`,
+  `branch-through-a-copy-after-a-compare-swap`,
+  `branch-through-a-copy-after-a-compare-swap-pair`,
+  `branch-through-a-copy-after-an-atomic-destination-write`,
+  `branch-through-a-copy-after-a-compare-swap-write`), and the
+  crosscheck's own decoder follows the same writes, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=75 clean=15 forbidden=58
+  leaves=2 skipped=3 mismatched=0** (60 fixtures blinded) with the four aarch64
+  real cells still clean. The same L4 shape check pins the pair `ws` mask, the
+  `block_store_sources` opcode check and the six fixture names. The 64-byte
+  block and unprivileged-release forms stay undecoded in the copy pass, and the
+  general memory gap below is unchanged.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1763,8 +1800,8 @@ Blocked:
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; those store checks do not by themselves
-  decode the atomic read-modify-write, 64-byte block or unprivileged-release
-  forms in the copy pass, which stay undecoded there), and a value assembled
+  decode the 64-byte block or unprivileged-release forms in the copy pass,
+  which stay undecoded there), and a value assembled
   from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing

@@ -446,6 +446,38 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # Atomic read-modify-write (`swp` and the LSE arithmetic forms,
+            # with or without acquire/release and the b/h size suffix): the
+            # returning `ld*`/`swp` spellings write their second operand (Rt),
+            # the store-only `st*` spellings have no destination register, and
+            # all of them write memory, so the tracked spills are dropped.
+            if (m ~ /^(swp|ldadd|stadd|ldclr|stclr|ldeor|steor|ldset|stset|ldsmax|stsmax|ldsmin|stsmin|ldumax|stumax|ldumin|stumin)(a|l|al)?[bh]?$/) {
+                for (s in spill) delete spill[s]
+                if (m ~ /^(swp|ld)/) {
+                    dest = $(k + 2); sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
+            # Compare-and-swap (`cas` and `casp`, with or without acquire/
+            # release and the b/h size suffix): the old value is written to
+            # Ws (the first operand for `cas`, the first two for `casp`) and
+            # the new value (the later operands) is only read. Both store to
+            # memory, so the tracked spills are dropped.
+            if (m ~ /^cas(a|l|al)?[bh]?$/) {
+                for (s in spill) delete spill[s]
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            if (m ~ /^casp(a|l|al)?$/) {
+                for (s in spill) delete spill[s]
+                for (j = k + 1; j <= k + 2; j++) {
+                    dest = $j; sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
             # A prefetch (`prfm`/`prfum`) reads an address and writes no
             # general register, so the scan decodes it as inert and keeps the
             # copy map across it.

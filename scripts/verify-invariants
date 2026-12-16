@@ -5196,6 +5196,14 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-load-acquire"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-exclusive-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-exclusive-status-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'let ws = ((word >> 16) & 0x1F) as u32;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'if ws | 1 != 31 {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-swap"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap-pair"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-destination-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0xFFC0_0000 == 0xF980_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFC0_0000 == 0xF880_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFE0_0C00 == 0xF8A0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
@@ -5212,7 +5220,7 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3FE0_0C00 == 0x1900_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'word & 0xFFE0_CC00 == 0xF820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_CC00 == 0xF820_8000 && matches!((word >> 12) & 0xF, 9..=11)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

@@ -655,6 +655,60 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-an-atomic-load",
+            "aarch64",
+            // mov x5, x21; ldadd x0, x6, [x1]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-atomic-swap",
+            "aarch64",
+            // mov x5, x21; swp x0, x6, [x1]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xF820_8026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap",
+            "aarch64",
+            // mov x5, x21; cas x0, x6, [x1]; br x5 (Ws writes x0)
+            &[BTI_C, 0xAA15_03E5, 0xC8A0_7C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap-pair",
+            "aarch64",
+            // mov x5, x21; casp x0, x1, x6, x7, [x2]; br x5 (Ws pair writes x0, x1)
+            &[BTI_C, 0xAA15_03E5, 0x4820_7C46, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-atomic-destination-write",
+            "aarch64",
+            // mov x5, x21; ldadd x0, x5, [x1]; br x5 (Rt writes x5)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap-write",
+            "aarch64",
+            // mov x5, x21; cas x5, x6, [x1]; br x5 (Ws writes x5)
+            &[BTI_C, 0xAA15_03E5, 0xC8A5_7C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-copied-other-register",
             "aarch64",
             &[BTI_C, 0xAA00_03E5, 0xD61F_00A0], // mov x5, x0; br x5

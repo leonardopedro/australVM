@@ -1013,6 +1013,49 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Compare-and-swap (`casp` before `cas`, because `stxp`/`ldxp` share
+    // the class bits): the pair form writes the Ws pair (Rs and Rs+1, bits
+    // 20:16 and the next register) — the old value of memory on failure —
+    // and the single form writes Ws (bits 20:16). The new value in the Rt
+    // field is only read. Both store to memory, so the tracked slots drop.
+    if matches!(
+        word & 0xFFE0_7C00,
+        0x0820_7C00 | 0x0860_7C00 | 0x4820_7C00 | 0x4860_7C00
+    ) {
+        let ws = ((word >> 16) & 0x1F) as u32;
+        let mut mask = 0u32;
+        if ws != 31 {
+            mask |= 1 << ws;
+        }
+        if ws | 1 != 31 {
+            mask |= 1 << (ws | 1);
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: true,
+        });
+    }
+    if matches!(word & 0x3FE0_7C00, 0x08A0_7C00 | 0x08E0_7C00) {
+        let ws = (word >> 16) & 0x1F;
+        return Some(Effect::Registers {
+            mask: if ws == 31 { 0 } else { 1 << ws },
+            store: true,
+        });
+    }
+    // Atomic read-modify-write (`swp` and the LSE arithmetic forms
+    // `ldadd`/`stadd`, `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`,
+    // `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`,
+    // `ldumin`/`stumin`): the returning `ld*` and `swp` spellings write Rt
+    // (bits 4:0), the store-only `st*` spellings have Rt = 31 (the zero
+    // register), and all of them write memory. The opcode field (bits
+    // 15:12) is 0..=8; the 64-byte block forms share the class with
+    // another opcode and stay undecoded.
+    if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
+        return Some(Effect::Registers {
+            mask: if rt == 31 { 0 } else { 1 << rt },
+            store: true,
+        });
+    }
     // Load/store exclusive and ordered forms: `ldxr`/`ldaxr` and
     // `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write Rt and Rt2, `stxr`/
     // `stlxr`/`stxp`/`stlxp` write the status register Ws (bits 20:16), and
@@ -1232,11 +1275,13 @@ fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
 
 /// The registers a 64-byte store writes to memory: `st64b`, `st64bv` and
 /// `st64bv0` store the eight registers starting at Rt (bits 4:0). Their load
-/// twin `ld64b` has opcode 0xD in bits 15:12 where the stores have 0x9/0xB/0xA,
-/// so the mask excludes it. `st64bv`/`st64bv0` name their status result in
-/// Rs (bits 20:16), which is written rather than stored and is not a source.
+/// twin `ld64b` has opcode 0xD in bits 15:12 where the stores have 0x9/0xA/0xB,
+/// and `swp` has opcode 0x8, so the opcode field is checked too — the class
+/// mask alone would read a `swp` as an eight-register block store.
+/// `st64bv`/`st64bv0` name their status result in Rs (bits 20:16), which is
+/// written rather than stored and is not a source.
 fn block_store_sources(word: u32) -> Option<(usize, usize)> {
-    if word & 0xFFE0_CC00 == 0xF820_8000 {
+    if word & 0xFFE0_CC00 == 0xF820_8000 && matches!((word >> 12) & 0xF, 9..=11) {
         return Some(((word & 0x1F) as usize, 8));
     }
     None
@@ -2138,11 +2183,12 @@ mod tests {
     /// An ordinary load or store that writes another register no longer ends
     /// a copy: the pass decodes the plain load/store forms far enough to name
     /// the general registers they write, so an unrelated load, a store, a
-    /// write-back form, a pair load, a prefetch, a memory-tag store or an
-    /// exclusive/ordered load or store between `mov x5, x21` and `br x5` does
-    /// not launder the copy. A load that writes the copy itself, or a
-    /// write-back or exclusive status that overwrites the copy's register,
-    /// still ends it.
+    /// write-back form, a pair load, a prefetch, a memory-tag store, an
+    /// exclusive/ordered load or store, an atomic read-modify-write or a
+    /// compare-and-swap between `mov x5, x21` and `br x5` does not launder the
+    /// copy. A load that writes the copy itself, or a write-back, exclusive
+    /// status or atomic destination that overwrites the copy's register, still
+    /// ends it.
     #[test]
     fn a_copy_survives_an_unrelated_load_or_store() {
         for word in [
@@ -2182,6 +2228,17 @@ mod tests {
             0xC826_9C20,    // stlxp w6, x0, x7, [x1]
             0xC89F_FC20,    // stlr x0, [x1]
             0xC89F_7C20,    // stllr x0, [x1]
+            0xF820_0026,    // ldadd x0, x6, [x1]
+            0xF820_8026,    // swp x0, x6, [x1]
+            0xF826_003F,    // stadd x6, [x1]
+            0xF820_3026,    // ldset x0, x6, [x1]
+            0xF820_5026,    // ldsmin x0, x6, [x1]
+            0xF820_6026,    // ldumax x0, x6, [x1]
+            0xC8A0_7C26,    // cas x0, x6, [x1]
+            0xC8E0_FC26,    // casal x0, x6, [x1]
+            0x08A0_7C26,    // casb w0, w6, [x1]
+            0x48A0_7C26,    // cash w0, w6, [x1]
+            0x4820_7C46,    // casp x0, x1, x6, x7, [x2]
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -2216,6 +2273,10 @@ mod tests {
             0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
             0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register
             0xC87F_1C05,    // ldxp x5, x7, [x0]: writes the copy's register
+            0xF8E0_0025,    // ldaddal x0, x5, [x1]: Rt writes x5
+            0xF820_8025,    // swp x0, x5, [x1]: Rt writes x5
+            0xC8A5_7C26,    // cas x5, x6, [x1]: Ws writes x5
+            0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(
