@@ -2025,7 +2025,7 @@ cmd_selftest() {
         out=$("$SELF" mir --rust "$bool_pick_rust" --function pick 2>&1)
         rc=$?
         if [ "$rc" -eq 0 ] \
-            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick is in the fragment: cmp_lt, cmp_gt, if (1 i64 parameter(s), 1 bool parameter(s), bool return)'; then
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick is in the fragment: cmp_lt, cmp_gt, if (2 i64 parameter(s), 1 bool parameter(s), bool return)'; then
             st_ok "mir: a Bool parameter and return read as the named ops"
         else
             st_no "mir: expected exit 0 naming cmp_lt, cmp_gt, if and the Bool types (rc=$rc)"
@@ -2046,7 +2046,7 @@ cmd_selftest() {
 
         # 73. G12.7 wired into `run`: the Bool reference reads in the fragment,
         #     the CPS gate verifies the candidate, and the logos reference gate
-        #     says not covered because its lowering is still i64-only.
+        #     is equivalent (rust_front lowers `bool` parameters and return).
         out=$("$SELF" run --rust "$bool_pick_rust" --reference "$bool_pick_ref" \
             --function pick --candidate "$tmp/boolpick-run.aum" \
             --generator "$stub boolpick" --oracle "$tmp/absent-oracle" \
@@ -2055,10 +2055,10 @@ cmd_selftest() {
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/boolpick-run.json" \
             && grep -q '"mir_gate": "in_fragment (cmp_lt, cmp_gt, if)"' "$tmp/boolpick-run.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/boolpick-run.json" \
-            && grep -q '"reference_gate": "not covered' "$tmp/boolpick-run.json"; then
-            st_ok "run: a Bool reference reads in the MIR gate and verifies at the CPS lowering"
+            && grep -q '"reference_gate": "equivalent (rust_front vs Austral parser)"' "$tmp/boolpick-run.json"; then
+            st_ok "run: a Bool reference reads in the MIR gate and the logos reference gate is equivalent"
         else
-            st_no "run: expected verified + in_fragment MIR gate + not-covered logos gate (rc=$rc)"
+            st_no "run: expected verified + in_fragment MIR gate + equivalent logos gate (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
@@ -2172,7 +2172,8 @@ cmd_selftest() {
         #     record names which body gate decided and which gate is not covered.
         #     The oracle is named as absent on purpose: this fragment needs no net
         #     comparison, so a wiring that still asked the net layer would come
-        #     back a gap here instead of a verdict.
+        #     back a gap here instead of a verdict. The logos parser now reads
+        #     the statement `if`, so the reference gate is equivalent too.
         out=$("$SELF" run --rust "$if_rust" --function choose \
             --reference "$if_same" --candidate "$tmp/if.aum" \
             --generator "$stub ifbody" --oracle "$tmp/absent-oracle" \
@@ -2181,7 +2182,7 @@ cmd_selftest() {
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/if.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/if.json" \
             && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json" \
-            && grep -q '"reference_gate": "not covered' "$tmp/if.json"; then
+            && grep -q '"reference_gate": "equivalent (rust_front vs Austral parser)"' "$tmp/if.json"; then
             st_ok "run: an if body is verified at the CPS lowering with no net oracle, and the record says what was not covered"
         else
             st_no "run: expected an if body to be compared, not refused (rc=$rc)"
@@ -2595,10 +2596,10 @@ BEH_EOF
         #     return: the inputs use `true`/`false` tokens and the outputs
         #     print as `true`/`false` on both sides.
         out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
-            --inputs "true 3;false -2;true -2;false 3" 2>&1)
+            --inputs "true 3 0;false 0 -2;true -2 0;false 0 3" 2>&1)
         rc=$?
         if [ "$rc" -eq 0 ] \
-            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick agrees on 4 input(s): true 3 => true; false -2 => true; true -2 => false; false 3 => false;'; then
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick agrees on 4 input(s): true 3 0 => true; false 0 -2 => true; true -2 0 => false; false 0 3 => false;'; then
             st_ok "behaviour: a Bool parameter and Bool return agree on the input set"
         else
             st_no "behaviour: expected exit 0 naming the four Bool outputs (rc=$rc)"
@@ -2608,10 +2609,10 @@ BEH_EOF
         # 70. The `Bool` parameter control: a token other than `true`/`false`
         #     is refused before either side is built, naming the parameter.
         out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
-            --inputs "yes 3" 2>&1)
+            --inputs "yes 3 0" 2>&1)
         rc=$?
         if [ "$rc" -eq 2 ] \
-            && printf '%s' "$out" | grep -q "not a boolean (true or false) in input 'yes 3' for Bool parameter flag: yes"; then
+            && printf '%s' "$out" | grep -q "not a boolean (true or false) in input 'yes 3 0' for Bool parameter flag: yes"; then
             st_ok "behaviour control: a non-boolean input token is refused by name"
         else
             st_no "behaviour control: expected exit 2 naming the Bool parameter rule (rc=$rc)"

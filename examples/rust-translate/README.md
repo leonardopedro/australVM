@@ -93,8 +93,8 @@ selftest row 4 pins it.
 ## What the compared fragment is
 
 The net translator (`../unfer/logos`) accepts `let` / `return` / `clone` /
-`destroy` bodies with `Int64` / `Float64` / `Bool` values — no `if`, no loop, no
-`for`, and no recursive call. `scripts/llm-translate` therefore enforces a
+`destroy` bodies with `Int64` / `Float64` / `Bool` values — no loop, no `for`,
+and no recursive call; an `if` is compared at the CPS lowering (below). `scripts/llm-translate` therefore enforces a
 narrower shape of its own: the function body is `let NAME: TYPE := <expr>;`
 lines and then exactly one `return <expr>;`, one statement per line. It is
 returned as one statement list, which is what the body gate hashes, and
@@ -164,10 +164,10 @@ as one `add`; `sub` and `mul` are the same shape. A comparison followed by
 one comparison name and one `if`. A `while` body has the same comparison and the
 same switch, so only a back edge (`goto -> bb1` from a later block) separates a
 loop from an `if`; the reader refuses that as `loop`, and a `switchInt` on a
-value that is not a `bool` as `match`. Every parameter must be `i64`; a header
-with any other parameter type is refused as `parameter`, because counting the
-`: i64` in the header dropped the other parameters and still reported the body
-as inside the fragment. Everything else is a finding: the reader
+value that is not a `bool` as `match`. Every parameter must be `i64` or `bool`;
+a header with any other parameter type is refused as `parameter`, because
+counting only `: i64` in the header dropped the other parameters and still
+reported the body as inside the fragment. Everything else is a finding: the reader
 is a whitelist, so a construct it does not know is refused with its line, never
 admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
 measured (no `rustc`, the file does not compile, or the function is not in it).
@@ -272,9 +272,9 @@ tokens and outputs, with a non-boolean token refused by parameter name. The
 MIR reader now counts `bool` parameters and a `bool` return too (row 16, a
 counted bool parameter; row 71, `BoolPick.rs` reading as `cmp_lt, cmp_gt, if`),
 and a `u8` parameter is the refusal control (row 72). Row 73 runs `BoolPick`
-through `run`: the MIR gate reads it in the fragment, the CPS gate verifies
-it, and the logos reference gate reports not covered because its lowering is
-still i64-only.
+through `run`: the MIR gate reads it in the fragment, the CPS gate verifies it,
+and the logos reference gate is `equivalent` (`rust_front` now lowers `bool`
+parameters and return, and the Austral parser reads the statement `if`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
