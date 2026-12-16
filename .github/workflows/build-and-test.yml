@@ -346,7 +346,7 @@ jobs:
       # hand-run only, so the gates that decide whether a generated candidate is
       # accepted could regress green. It needs exactly what this job already built — the
       # `austral` from `make bridge`, the pinned `dnx-verify`, and the sibling
-      # `logos` binary from the build step above (rows 27-31, 34-35, 38-46, 51-53, 57, 58-62, 64, 67 and 68 compare the Rust
+      # `logos` binary from the build step above (rows 27-31, 34-35, 38-46, 51-53, 57, 58-62, 64, 67, 68 and 75 compare the Rust
       # lowering through it; without it they report `[gap]`) — and its
       # fixture generator is a stub, so no model and no credential is involved.
       # A host missing either binary reports rows 2-6 as `[gap]` and still exits
