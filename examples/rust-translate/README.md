@@ -40,6 +40,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopIfElse.rs` / `LoopIfElse.aum` | the M3 loop-`if`/`else` pair: both arms inside a counted `for` lower to the compiler's `if`/`else` statement |
 | `NestedLoop.rs` / `NestedLoop.aum` | the M3 nested-loop pair: a counted `for` inside another counted `for` lowers to the compiler's nested `while` |
 | `SequentialLoop.rs` / `SequentialLoop.aum` | the M3 sequential-loop pair: two counted `for` loops one after the other lower to the compiler's two `while` loops |
+| `NestedLoopIf.rs` / `NestedLoopIf.aum` | the M3 nested-loop-if pair: an `if` inside the inner loop of a nested counted `for` |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `BoolAnd.rs` / `BoolOr.rs` / `BoolNot.rs` / `BoolMixed.rs` | the Bool-operator fixtures: `&&`, `||`, `!` and a nested expression for the `rust-cps` differential against `BoolOps.aum` (and the behavioural gate for `mixed`) |
@@ -314,7 +315,10 @@ loop through the behavioural gate on `0;4` (`0, 120`). Rows 91–92 add two
 counted `for` loops in sequence: the lowering agrees with the compiler's two
 `while` loops (row 91), and a changed bound in the second loop is reported
 different with both bodies shown (row 92). Row 93 runs the sequence through
-the behavioural gate on `0;4` (`5, 17`).
+the behavioural gate on `0;4` (`5, 17`). Rows 94–95 add an `if` inside the inner
+loop of a nested counted `for`: the lowering agrees (row 94), and a changed
+condition (`n > 1`) is reported different with both bodies shown (row 95). Row
+96 runs it through the behavioural gate on `0;4` (`0, 24`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -396,7 +400,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: ninety-three rows over the fixtures, no model involved
+# the whole selftest: ninety-six rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
