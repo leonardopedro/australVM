@@ -790,6 +790,78 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-sve-scalar-count",
+            "aarch64",
+            // mov x5, x21; cntb x6; br x5 (an SVE scalar count writes x6 only)
+            &[BTI_C, 0xAA15_03E5, 0x0420_E3E6, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-predicate-count",
+            "aarch64",
+            // mov x5, x21; cntp x6, p0, p1.b; br x5
+            &[BTI_C, 0xAA15_03E5, 0x2520_8026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-last-element",
+            "aarch64",
+            // mov x5, x21; lasta x6, p0, z1.d; br x5
+            &[BTI_C, 0xAA15_03E5, 0x05E0_A026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-address-add",
+            "aarch64",
+            // mov x5, x21; addvl x6, x7, #1; br x5
+            &[BTI_C, 0xAA15_03E5, 0x0427_5026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-zero-address-add",
+            "aarch64",
+            // mov x5, x21; addvl x6, x5, #0; br x6 (zero immediate is a copy)
+            &[BTI_C, 0xAA15_03E5, 0x0425_5006, 0xD61F_00C0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-conditional-terminate",
+            "aarch64",
+            // mov x5, x21; ctermeq x6, x7; br x5 (flags only, no GPR write)
+            &[BTI_C, 0xAA15_03E5, 0x25E7_20C0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-scalar-write",
+            "aarch64",
+            // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)
+            &[BTI_C, 0xAA15_03E5, 0x0420_E3E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-address-add-write",
+            "aarch64",
+            // mov x5, x21; addvl x5, x7, #1; br x5 (writes a new address)
+            &[BTI_C, 0xAA15_03E5, 0x0427_5025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-vector-load-write",
             "aarch64",
             // mov x5, x21; ldr q0, [x5], #16; br x5 (write-back overwrites x5)

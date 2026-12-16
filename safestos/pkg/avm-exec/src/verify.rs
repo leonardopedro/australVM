@@ -1013,6 +1013,71 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // SVE non-memory scalar forms that write a general-purpose register: the
+    // vector-length count, scalar increment/decrement and saturating families,
+    // the predicate count and first/last-element forms, and the vector-length
+    // address arithmetic. They write the destination in bits 4:0. In the count,
+    // last-element and predicate forms register 31 is the zero register (no
+    // write); in `addvl`/`addpl`/`addsvl`/`addspl` it is `sp`. The vector and
+    // predicate arithmetic in the same SVE space writes no general register and
+    // stays undecoded on purpose.
+    if word & 0xFF30_FC00 == 0x0420_E000
+        || word & 0xFF30_FC00 == 0x0430_E000
+        || word & 0xFF30_FC00 == 0x0430_E400
+        || word & 0xFF20_FC00 == 0x0420_F000
+        || word & 0xFF20_FC00 == 0x0420_F400
+        || word & 0xFF20_FC00 == 0x0420_F800
+        || word & 0xFF20_FC00 == 0x0420_FC00
+        || word & 0xFF3F_FE00 == 0x252C_8800
+        || word & 0xFF3F_FE00 == 0x252D_8800
+        || word & 0xFF3F_FA00 == 0x2528_8800
+        || word & 0xFF3F_FA00 == 0x2529_8800
+        || word & 0xFF3F_FA00 == 0x252A_8800
+        || word & 0xFF3F_FA00 == 0x252B_8800
+        || word & 0xFF3F_C200 == 0x2521_8000
+        || word & 0xFF3F_C200 == 0x2522_8000
+        || word & 0xFF3F_E000 == 0x0520_A000
+        || word & 0xFF3F_E000 == 0x0521_A000
+        || word & 0xFF3F_E000 == 0x0530_A000
+        || word & 0xFF3F_E000 == 0x0531_A000
+        || word & 0xFFFF_F800 == 0x04BF_5000
+        || word & 0xFFFF_F800 == 0x04BF_5800
+        || (word & 0xFF3F_C000 == 0x2520_8000
+            && (word & 0x200 == 0 || word & 0x3800 == 0))
+    {
+        let dst = (word & 0x1F) as usize;
+        return Some(Effect::Registers {
+            mask: if dst == 31 { 0 } else { 1 << dst },
+            store: false,
+        });
+    }
+    // SVE address arithmetic (`addvl`, `addpl`, `addsvl`, `addspl`): with a
+    // zero immediate the word copies Rn (bits 20:16) whatever the VL, so it is
+    // a copy and not merely a write; with any other immediate it writes the
+    // destination. Register 31 is `sp` in these forms, so writing it drops the
+    // `sp`-relative slots.
+    if word & 0xFFE0_F800 == 0x0420_5000
+        || word & 0xFFE0_F800 == 0x0420_5800
+        || word & 0xFFE0_F800 == 0x0460_5000
+        || word & 0xFFE0_F800 == 0x0460_5800
+    {
+        let dst = (word & 0x1F) as usize;
+        if (word >> 5) & 0x3F == 0 {
+            return Some(Effect::Copy {
+                dst,
+                src: ((word >> 16) & 0x1F) as usize,
+            });
+        }
+        return Some(Effect::Registers {
+            mask: 1 << dst,
+            store: false,
+        });
+    }
+    // SVE compare-and-terminate (`ctermeq`/`ctermne`): reads two general
+    // registers and writes the condition flags only, so a copy stays live.
+    if word & 0xFFA0_FC0F == 0x25A0_2000 {
+        return Some(Effect::Inert);
+    }
     // SVE loads and stores: the SVE group has bits 28..25 = 0010, and its
     // memory space is bits 31..29 = 100..111 (mask 0x9E00_0000 ==
     // 0x8400_0000; a sample of 400,000 words in that mask disassembles only
@@ -2268,12 +2333,12 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `cntb x0` (a non-memory SVE word, still undecoded);
-        // `br x5`: the word is not decoded, so the whole state is dropped and
-        // the branch is admitted. The scalar, SIMD and SVE load/store forms
-        // the pass decodes are covered by
+        // `mov x5, x21`; `add z0.b, z0.b, z1.b` (a non-memory SVE vector
+        // word, still undecoded); `br x5`: the word is not decoded, so the
+        // whole state is dropped and the branch is admitted. The scalar, SIMD
+        // and SVE load/store forms the pass decodes are covered by
         // `a_copy_survives_an_unrelated_load_or_store`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0x0420_E3E0, 0xD61F_00A0];
+        let words = vec![BTI_C, 0xAA15_03E5, 0x0421_0000, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -2364,6 +2429,37 @@ mod tests {
             0xA400_E000,    // ldnt1b {z0.b}, p0/z, [x0]
             0xE410_E020,    // stnt1b {z0.b}, p0, [x1]
             0x85C0_0000,    // prfb pldl1keep, p0, [x0]
+            0x0420_E3E6,    // cntb x6
+            0x0460_E3E6,    // cnth x6
+            0x04A2_E086,    // cntw x6, vl4, mul #3
+            0x04E4_E046,    // cntd x6, vl2, mul #5
+            0x0430_E3E6,    // incb x6
+            0x0430_E7E6,    // decb x6
+            0x04F0_E3E6,    // incd x6
+            0x0421_F906,    // sqdecb x6, w6, vl8, mul #2
+            0x043C_F44E,    // uqincb x14, vl2, mul #13
+            0x04A4_FEE0,    // uqdecw w0, #23, mul #5
+            0x252C_8806,    // incp x6, p0.b
+            0x252D_8806,    // decp x6, p0.b
+            0x2528_8C06,    // sqincp x6, p0.b
+            0x252A_8C06,    // sqdecp x6, p0.b
+            0x2529_8C06,    // uqincp x6, p0.b
+            0x252B_8C06,    // uqdecp x6, p0.b
+            0x2520_8026,    // cntp x6, p0, p1.b
+            0x2521_8026,    // firstp x6, p0, p1.b
+            0x2522_8026,    // lastp x6, p0, p1.b
+            0x05E0_A026,    // lasta x6, p0, z1.d
+            0x05E1_A026,    // lastb x6, p0, z1.d
+            0x05F0_A026,    // clasta x6, p0, x6, z1.d
+            0x05F1_A026,    // clastb x6, p0, x6, z1.d
+            0x0427_5026,    // addvl x6, x7, #1
+            0x0431_5C4E,    // addsvl x14, x17, #-30
+            0x0467_5046,    // addpl x6, x7, #2
+            0x0460_5D32,    // addspl x18, x0, #-23
+            0x04BF_5086,    // rdvl x6, #4
+            0x04BF_58C0,    // rdsvl x0, #6
+            0x25E7_20C0,    // ctermeq x6, x7
+            0x25E7_20D0,    // ctermne x6, x7
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]
@@ -2438,6 +2534,26 @@ mod tests {
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
             0xACC1_04A0,    // ldp q0, q1, [x5], #32: base counted as written
             0xAD81_04A0,    // stp q0, q1, [x5, #32]!: base counted as written
+            0x0420_E3E5,    // cntb x5: writes the copy's register
+            0x0430_E3E5,    // incb x5
+            0x0430_E7E5,    // decb x5
+            0x0421_F105,    // sqincb x5, w5, vl8, mul #2
+            0x0421_F905,    // sqdecb x5, w5, vl8, mul #2
+            0x0420_F405,    // uqincb w5, pow2
+            0x0420_FC05,    // uqdecb w5, pow2
+            0x252C_8805,    // incp x5, p0.b
+            0x252D_8805,    // decp x5, p0.b
+            0x2520_8025,    // cntp x5, p0, p1.b
+            0x2521_8025,    // firstp x5, p0, p1.b
+            0x2522_8025,    // lastp x5, p0, p1.b
+            0x05E0_A025,    // lasta x5, p0, z1.d
+            0x05E1_A025,    // lastb x5, p0, z1.d
+            0x05F0_A025,    // clasta x5, p0, x5, z1.d
+            0x05F1_A025,    // clastb x5, p0, x5, z1.d
+            0x0427_5025,    // addvl x5, x7, #1
+            0x0467_5025,    // addpl x5, x7, #1
+            0x04BF_5085,    // rdvl x5, #4
+            0x04BF_58C5,    // rdsvl x5, #6
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(
@@ -2452,6 +2568,64 @@ mod tests {
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .expect("a word that overwrites the copied register ends the copy");
         }
+    }
+
+    /// The SVE address arithmetic with a zero immediate is an identity copy of
+    /// its source register, so it cannot launder a copy; a nonzero immediate
+    /// writes a new value and ends the copy.
+    #[test]
+    fn an_sve_address_add_with_zero_immediate_copies() {
+        for (word, branch, through) in [
+            (0x0425_5006u32, 0xD61F_00C0u32, "`br x6`"), // addvl x6, x5, #0; br x6
+            (0x0465_5006, 0xD61F_00C0, "`br x6`"),       // addpl x6, x5, #0; br x6
+            (0x0435_5005, 0xD61F_00A0, "`br x5`"),       // addvl x5, x21, #0; br x5
+        ] {
+            // A copy of x21 may be carried through the zero-add identifier
+            // into another register, and the branch through it is refused.
+            let words = vec![BTI_C, 0xAA15_03E5, word, branch];
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a zero-immediate SVE address add is a copy");
+            assert!(
+                refused.contains(through) && refused.contains("copied from x21"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        // A nonzero immediate changes the value, so the copy ends.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x0427_5025, 0xD61F_00A0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a nonzero immediate writes a new address and ends the copy");
+        // `rdvl` writes a constant, so a branch through its destination is
+        // admitted even though the copy in x5 is still live.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x04BF_5086, 0xD61F_00C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("rdvl writes a constant and does not copy its source");
     }
 
     /// The pass follows a copy across a branch target, because provenance is a

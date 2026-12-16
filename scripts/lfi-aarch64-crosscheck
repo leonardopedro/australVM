@@ -263,11 +263,17 @@ disassemble() {
                 # `extr xd, xn, xm, #0` extracts the low register, which is the
                 # second source (the third operand), whatever the first is.
                 copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
+            } else if (m ~ /^(addvl|addpl|addsvl|addspl)$/ &&
+                       $(k + 3) == "#0") {
+                # SVE address arithmetic with a zero immediate copies its
+                # source register, as the scan decodes it.
+                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
             }
             if (copy_dst != "") {
                 if (copy_src == "x21" || copy_src == "x18") copy[copy_dst] = copy_src
                 else if (copy_src in copy) copy[copy_dst] = copy[copy_src]
                 else delete copy[copy_dst]
+                if (copy_dst == "sp") { for (s in spill) delete spill[s] }
                 tracked = 1
             }
             # A move into a SIMD/FP register is refused by the scan when its
@@ -503,6 +509,23 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # SVE non-memory scalar forms that write a general-purpose
+            # register: the scan decodes them as writing only their
+            # destination (register 31 is the zero register in the count and
+            # last-element forms, and sp in addvl/addpl/addsvl/addspl, where
+            # the zero-immediate copy is handled above). They keep the copy map
+            # and clear only the destination; an FP-destination form such as
+            # `lasta d1` stays undecoded and clears the map.
+            if (m ~ /^(cntb|cnth|cntw|cntd|incb|inch|incw|incd|decb|dech|decw|decd|sqinc[bhwd]|sqdec[bhwd]|uqinc[bhwd]|uqdec[bhwd]|incp|decp|sqincp|sqdecp|uqincp|uqdecp|cntp|firstp|lastp|lasta|lastb|clasta|clastb|rdvl|rdsvl)$/ ||
+                (m ~ /^(addvl|addpl|addsvl|addspl)$/ && $(k + 3) != "#0")) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                if (dest ~ /^([xw][0-9]+|xzr|wzr|sp)$/) tracked = 1
+            }
+            # SVE compare-and-terminate reads two general registers and
+            # writes only the flags, so a copy stays live across it.
+            if (m == "ctermeq" || m == "ctermne") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.
