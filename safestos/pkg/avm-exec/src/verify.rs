@@ -1116,6 +1116,27 @@ fn effect(word: u32) -> Option<Effect> {
             _ => {}
         }
     }
+    // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
+    // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
+    // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
+    // register and store to memory. The unprivileged bit (bit 24) keeps their
+    // class distinct from the unscaled load/store forms above.
+    if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000) {
+        return Some(if rt == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << rt,
+                store: false,
+            }
+        });
+    }
+    if word & 0x3FE0_0C00 == 0x1900_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: true,
+        });
+    }
     // Loads (literal, PC-relative): no base register, so they write only the
     // destination. PRFM (bits 31:30 = 11) writes no register and is decoded
     // above; the reserved size stays undecoded.
@@ -2227,6 +2248,17 @@ mod tests {
             0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
             0xD960_0006,    // ldg x6, [x0]
             0xD9E0_0006,    // ldgm x6, [x0]
+            0xD940_8006,    // ldapur x6, [x0, #8]
+            0x9940_8006,    // ldapur w6, [x0, #8]
+            0x1940_1006,    // ldapurb w6, [x0, #1]
+            0x5940_2006,    // ldapurh w6, [x0, #2]
+            0x1980_1006,    // ldapursb x6, [x0, #1]
+            0x5980_2006,    // ldapursh x6, [x0, #2]
+            0x9980_4006,    // ldapursw x6, [x0, #4]
+            0xD900_8020,    // stlur x0, [x1, #8]
+            0x9900_8020,    // stlur w0, [x1, #8]
+            0x1900_1020,    // stlurb w0, [x1, #1]
+            0x5900_2020,    // stlurh w0, [x1, #2]
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]
@@ -2284,6 +2316,8 @@ mod tests {
             0xD9E0_2CA0,    // stz2g x0, [x5, #32]! (pre-index overwrites x5)
             0xD960_0005,    // ldg x5, [x0]: writes the copy's register
             0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
+            0xD940_8005,    // ldapur x5, [x0, #8]: writes the copy's register
+            0x9980_4005,    // ldapursw x5, [x0, #4]: writes the copy's register
             0xC805_7C20,    // stxr w5, x0, [x1]: status register writes x5
             0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
             0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register

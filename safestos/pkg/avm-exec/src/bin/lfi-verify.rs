@@ -646,6 +646,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-an-unprivileged-acquire-load",
+            "aarch64",
+            // mov x5, x21; ldapur x6, [x0, #8]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD940_8006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-release-store",
+            "aarch64",
+            // mov x5, x21; stlur x0, [x1, #8]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD900_8020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-acquire-load-write",
+            "aarch64",
+            // mov x5, x21; ldapur x5, [x0, #8]; br x5 (Rt overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD940_8005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-exclusive-load",
             "aarch64",
             // mov x5, x21; ldxr x6, [x0]; br x5
