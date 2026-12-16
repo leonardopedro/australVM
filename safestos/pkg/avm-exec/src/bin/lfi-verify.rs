@@ -592,6 +592,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD920_0820, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-post-index-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x1], #16; br x5 (writes x1, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xD920_1420, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-writeback-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD920_14A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-copied-other-register",
             "aarch64",
             &[BTI_C, 0xAA00_03E5, 0xD61F_00A0], // mov x5, x0; br x5

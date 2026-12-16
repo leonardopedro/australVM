@@ -5183,6 +5183,12 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-unscaled-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF20_0000 == 0xD920_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let tag_class = (word >> 22) & 3;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let tag_mode = (word >> 10) & 3;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-writeback-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0xFFC0_0000 == 0xF980_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFC0_0000 == 0xF880_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFE0_0C00 == 0xF8A0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

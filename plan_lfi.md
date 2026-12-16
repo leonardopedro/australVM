@@ -486,6 +486,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
 | host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
 | host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
+| host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1697,6 +1698,27 @@ Done (elevated, 2026-12-05):
   aarch64 real cells still clean. The same L4 shape check pins the four
   prefetch class masks and the two fixture names. The vector-load spellings
   stay undecoded, and the general memory gap below is unchanged.
+- **L4 (a memory-tag store writes a tag, not a register, 2026-12-16):** the
+  tag-only stores (`stzgm`/`stgm` and the `stg`/`stzg`/`st2g`/`stz2g` offset,
+  post-index and pre-index forms) were undecoded, so a tag store cleared the
+  whole state and laundered a copy: `mov x5, x21; stg x0, [x1]; br x5` was
+  admitted. `effect` now decodes all six store forms as `Registers` with an
+  empty mask (or the write-back base for post/pre-index), because they write
+  tag memory, not the register's value; `ldg`/`ldgm` share the class and stay
+  undecoded. Measured with `aarch64-linux-gnu-as`/`objdump`: the six encodings
+  and the post/pre-index write-back forms are added to
+  `a_copy_survives_an_unrelated_load_or_store`, and a write-back through x5 is
+  admitted; `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify
+  --selftest` holds **68 cases (11 admitted, 57 refused)** with three new
+  fixtures (`branch-through-a-copy-after-a-memory-tag-store`,
+  `branch-through-a-copy-after-a-post-index-memory-tag-store`,
+  `branch-through-a-copy-after-a-writeback-memory-tag-store`), and the
+  crosscheck's own decoder reads the six forms like a store (dropping spills and
+  a write-back base), so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=65 clean=12 forbidden=51 leaves=2 skipped=3 mismatched=0**
+  (53 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the class mask, the tag-class and tag-mode lines and the
+  three fixture names. The general memory gap below is unchanged.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1709,12 +1731,13 @@ Blocked:
   above), so the two named registers cannot reach memory by a store it can
   name or by a GPR-to-vector move it names. What is
   left is the general case: a value the pass never attributed (loaded from
-  the cell's own data), a store form the decode does not name (the memory-tag
-  `stg`/`stzgm`/`st2g`/`stz2g` write a tag, not the register's value; the
-  SIMD/SVE stores read vector registers, which the move rule above does not
-  cover when the value arrived by a load from memory; `stset` is now read as
-  the LSE bit-set store, whose Rs operand is a source, and `stlur`/`st64b` are
-  read too), and a value assembled from
+  the cell's own data), a store form the decode does not name (the SIMD/SVE
+  stores read vector registers, which the move rule above does not cover when
+  the value arrived by a load from memory; the memory-tag loads `ldg`/`ldgm`
+  stay undecoded, while the tag-only stores
+  `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value;
+  `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
+  and `stlur`/`st64b` are read too), and a value assembled from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does

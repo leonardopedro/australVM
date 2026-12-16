@@ -935,6 +935,25 @@ fn effect(word: u32) -> Option<Effect> {
     let rn = (word >> 5) & 0x1F;
     let rt = (word & 0x1F) as usize;
     let rt2 = ((word >> 10) & 0x1F) as usize;
+    // Memory-tag stores (`stzgm`, `stgm`, `stg`, `stzg`, `st2g`, `stz2g`):
+    // they write a tag, not the register's value, so a copy stays live across
+    // them. A post- or pre-index form writes its base back, so that base is
+    // cleared. The tag loads (`ldg`/`ldgm`) share the class and stay undecoded.
+    if word & 0xFF20_0000 == 0xD920_0000 {
+        let tag_class = (word >> 22) & 3;
+        let tag_mode = (word >> 10) & 3;
+        let tag_store = match (tag_class, tag_mode) {
+            (0, 0) | (2, 0) => (word >> 12) & 0x1FF == 0, // stzgm / stgm
+            (1, 0) | (3, 0) => false,                     // ldg / ldgm
+            _ => true,
+        };
+        if tag_store {
+            return Some(Effect::Registers {
+                mask: if word & 0x0400 != 0 { 1 << rn } else { 0 },
+                store: true,
+            });
+        }
+    }
     // Prefetch (`prfm` in the unsigned-offset and register-offset forms,
     // `prfum` in the unscaled form, and the PC-relative literal form). It
     // reads an address and writes no general-purpose register, so a copy
@@ -2070,9 +2089,10 @@ mod tests {
     /// An ordinary load or store that writes another register no longer ends
     /// a copy: the pass decodes the plain load/store forms far enough to name
     /// the general registers they write, so an unrelated load, a store, a
-    /// write-back form, a pair load or a prefetch between `mov x5, x21` and
-    /// `br x5` does not launder the copy. A load that writes the copy itself,
-    /// or a write-back that overwrites the copy's register, still ends it.
+    /// write-back form, a pair load, a prefetch or a memory-tag store between
+    /// `mov x5, x21` and `br x5` does not launder the copy. A load that writes
+    /// the copy itself, or a write-back that overwrites the copy's register,
+    /// still ends it.
     #[test]
     fn a_copy_survives_an_unrelated_load_or_store() {
         for word in [
@@ -2089,6 +2109,15 @@ mod tests {
             0xF880_8000,    // prfum pldl1keep, [x0, #8]
             0xF8A1_6800,    // prfm pldl1keep, [x0, x1]
             0xD800_0000,    // prfm pldl1keep, <literal>
+            0xD920_0020,    // stzgm x0, [x1]
+            0xD9A0_0020,    // stgm x0, [x1]
+            0xD920_0820,    // stg x0, [x1]
+            0xD960_0820,    // stzg x0, [x1]
+            0xD9A0_0820,    // st2g x0, [x1]
+            0xD9E0_0820,    // stz2g x0, [x1]
+            0xD920_1420,    // stg x0, [x1], #16 (post-index writes x1)
+            0xD9E0_2C20,    // stz2g x0, [x1, #32]! (pre-index writes x1)
+            0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -2117,6 +2146,8 @@ mod tests {
             0xF940_0005u32, // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
+            0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5
+            0xD9E0_2CA0,    // stz2g x0, [x5, #32]! (pre-index overwrites x5)
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(
