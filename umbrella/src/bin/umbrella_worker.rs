@@ -27,7 +27,7 @@ use std::io::Write;
 use austral_cranelift_bridge::{
     cranelift_clear_error, cranelift_last_error, execute_function, compile_entry_i64, JIT_PANIC,
 };
-use umbrella::worker::{serve, ENTERED_MARKER};
+use umbrella::worker::{cps_fingerprint, generation_identity, serve, ENTERED_MARKER};
 
 struct Options {
     instance: u64,
@@ -145,8 +145,9 @@ fn load_manifest(path: &str) -> Result<austral_cranelift_bridge::auth::ManifestA
 /// held for the process's life: the loaded generation calls into them.
 fn load_adapters(
     adapters: &[(String, Vec<String>)],
-) -> Result<Vec<std::ptr::NonNull<c_void>>, String> {
+) -> Result<(Vec<std::ptr::NonNull<c_void>>, Vec<String>), String> {
     let mut handles = Vec::with_capacity(adapters.len());
+    let mut digests = Vec::with_capacity(adapters.len());
     for (path, exports) in adapters {
         let handle = umbrella::policy::dlopen(std::path::Path::new(path))
             .map_err(|e| format!("mapping adapter {path}: {e}"))?;
@@ -155,9 +156,14 @@ fn load_adapters(
         if !exports.is_empty() {
             umbrella::adapters::register_exports(handle.as_ptr(), path, exports)?;
         }
+        // The digest is part of the generation identity, so a swapped adapter
+        // is a different identity and an `invoke-if` for the old one refuses.
+        let digest = umbrella::trust::sha256_file(std::path::Path::new(path))
+            .map_err(|e| format!("hashing adapter {path}: {e}"))?;
+        digests.push(digest);
         handles.push(handle);
     }
-    Ok(handles)
+    Ok((handles, digests))
 }
 
 /// Compile the generation once. `null` means the load failed and its reason is
@@ -174,23 +180,7 @@ fn load_generation(cps_path: &str, entry: &str) -> Result<(*const c_void, String
             .into_owned();
         return Err(format!("loading {cps_path}: {reason}"));
     }
-    Ok((ptr, fingerprint(&bytes)))
-}
-
-/// The bridge's digest of the exact bytes handed to the JIT.
-fn fingerprint(bytes: &[u8]) -> String {
-    let ptr = unsafe {
-        austral_cranelift_bridge::fingerprint::austral_cps_fingerprint(
-            bytes.as_ptr(),
-            bytes.len(),
-        )
-    };
-    if ptr.is_null() {
-        return String::new();
-    }
-    let hex = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-    austral_cranelift_bridge::cranelift_free_string(ptr);
-    hex
+    Ok((ptr, cps_fingerprint(&bytes)))
 }
 
 /// UR17's rule, in the worker: a panic sentinel carrying an error message is a
@@ -287,6 +277,7 @@ fn main() {
     // the document's grants declare. A document that grants no provider call
     // maps the library without binding a name, so a trusted pin list never
     // becomes the binding source.
+    let mut provider_sha = None;
     let _provider = match (&options.provider, &project_doc) {
         (Some(path), Some(doc)) => {
             let library = std::path::PathBuf::from(path);
@@ -309,6 +300,7 @@ fn main() {
                     std::process::exit(1);
                 }
             };
+            provider_sha = Some(image.sha256().to_string());
             let loaded = if declared.is_empty() {
                 umbrella::provider::ProviderSet::map_only_pinned(vec![image])
             } else {
@@ -341,8 +333,8 @@ fn main() {
     };
     // Adapters next: an initializer that blocks must hang before a generation
     // exists, so the parent reads the failure as "no effect yet".
-    let _adapters = match load_adapters(&options.adapters) {
-        Ok(handles) => handles,
+    let (_adapters, adapter_shas) = match load_adapters(&options.adapters) {
+        Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("umbrella_worker: {e}");
             std::process::exit(1);
@@ -358,28 +350,63 @@ fn main() {
         },
         _ => None,
     };
+    // The full identity of what this worker runs: entry, CPS digest, provider
+    // digest and every adapter's digest. `generation` reports it and `invoke-if`
+    // compares it, so a caller decides whether to run from what was loaded.
+    let identity: Option<String> = match (&generation, &options.entry) {
+        (Some((_, digest)), Some(entry)) => Some(generation_identity(
+            entry,
+            digest,
+            provider_sha.as_deref(),
+            &adapter_shas,
+        )),
+        _ => None,
+    };
 
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let handler = |payload: &[u8]| -> Result<Vec<u8>, String> {
         match payload {
             b"status" => Ok(b"ok".to_vec()),
-            b"invoke" => match generation {
-                Some((pointer, _)) => Ok(execute(pointer)?.to_string().into_bytes()),
+            b"invoke" => match &generation {
+                Some((pointer, _)) => Ok(execute(*pointer)?.to_string().into_bytes()),
                 None => Err("no generation loaded (start with --cps and --entry)".to_string()),
             },
-            // The identity of what this worker runs: a caller compares the
-            // digest against the artifact it asked for, which is how a swap is
+            // The identity of what this worker runs: a caller compares it
+            // against the artifact it asked for, which is how a swap is
             // observed (a different process, a different digest).
-            b"generation" => Ok(match (&generation, &options.entry) {
-                (Some((_, digest)), Some(entry)) => {
-                    format!("entry={entry} cps={digest}").into_bytes()
+            b"generation" => Ok(identity
+                .as_deref()
+                .map(str::as_bytes)
+                .unwrap_or(b"none")
+                .to_vec()),
+            // Run only when the caller's admitted identity is exactly what this
+            // worker loaded. A mismatch refuses before `execute`, so the
+            // entered-generation marker stays absent.
+            rest if rest.starts_with(b"invoke-if ") => {
+                let requested = &rest[b"invoke-if ".len()..];
+                match (&generation, &identity) {
+                    (Some((pointer, _)), Some(loaded)) => {
+                        if requested == loaded.as_bytes() {
+                            Ok(execute(*pointer)?.to_string().into_bytes())
+                        } else {
+                            Err(format!(
+                                "generation identity mismatch: requested `{}`, loaded `{}`",
+                                String::from_utf8_lossy(requested),
+                                loaded
+                            ))
+                        }
+                    }
+                    _ => Err("no generation loaded (start with --cps and --entry)".to_string()),
                 }
-                _ => b"none".to_vec(),
-            }),
+            }
             rest => match rest.strip_prefix(b"echo:") {
                 Some(rest) => Ok(rest.to_vec()),
-                None => Err("worker serves `status`, `invoke` and `echo:<bytes>`".to_string()),
+                None => Err(
+                    "worker serves `status`, `invoke`, `generation`, `invoke-if <identity>` \
+                     and `echo:<bytes>`"
+                        .to_string(),
+                ),
             },
         }
     };

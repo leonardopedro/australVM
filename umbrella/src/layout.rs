@@ -45,6 +45,41 @@ pub fn front_end(
     manifest_dir.join("../austral")
 }
 
+/// The provider crate directory (`--cratedir`) when no flag is given.
+///
+/// Precedence: the project document's `rscrate` sibling, then the installed
+/// prefix's `<prefix>/share/umbrella/rscrate`, then the checkout's
+/// `<manifest dir>/modules/rscrate`. A prefix or a project tree therefore does
+/// not need the build machine's checkout path for the default provider.
+pub fn crate_dir(
+    explicit: Option<&Path>,
+    project_dir: Option<&Path>,
+    exe: &Path,
+    manifest_dir: &Path,
+    exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(path) = explicit {
+        return path.to_path_buf();
+    }
+    if let Some(dir) = project_dir {
+        let candidate = dir.join("rscrate");
+        if exists(&candidate) {
+            return candidate;
+        }
+    }
+    if let Some(bin) = exe.parent() {
+        if bin.file_name().and_then(|name| name.to_str()) == Some("bin") {
+            if let Some(prefix) = bin.parent() {
+                let candidate = prefix.join("share/umbrella/rscrate");
+                if exists(&candidate) {
+                    return candidate;
+                }
+            }
+        }
+    }
+    manifest_dir.join("modules/rscrate")
+}
+
 /// The directories a bridge shared library can live in, relative to the
 /// front-end, nearest first: the prefix's `lib/`, the checkout's cargo
 /// release directory, then beside the front-end itself.
@@ -251,6 +286,54 @@ mod tests {
             chosen,
             PathBuf::from("/work/australVM/umbrella/../austral")
         );
+    }
+
+    #[test]
+    fn an_explicit_crate_dir_wins_over_every_default() {
+        let chosen = crate_dir(
+            Some(Path::new("/work/provider")),
+            Some(Path::new("/work/project")),
+            Path::new("/prefix/bin/umbrella"),
+            Path::new("/work/umbrella"),
+            |_| true,
+        );
+        assert_eq!(chosen, PathBuf::from("/work/provider"));
+    }
+
+    #[test]
+    fn a_project_sibling_rscrate_is_the_default_provider() {
+        let chosen = crate_dir(
+            None,
+            Some(Path::new("/work/project")),
+            Path::new("/prefix/bin/umbrella"),
+            Path::new("/work/umbrella"),
+            |path| path == Path::new("/work/project/rscrate"),
+        );
+        assert_eq!(chosen, PathBuf::from("/work/project/rscrate"));
+    }
+
+    #[test]
+    fn an_installed_prefix_finds_rscrate_in_share() {
+        let chosen = crate_dir(
+            None,
+            None,
+            Path::new("/opt/avm/bin/umbrella"),
+            Path::new("/work/umbrella"),
+            |path| path == Path::new("/opt/avm/share/umbrella/rscrate"),
+        );
+        assert_eq!(chosen, PathBuf::from("/opt/avm/share/umbrella/rscrate"));
+    }
+
+    #[test]
+    fn a_checkout_crate_dir_falls_back_to_the_manifest_directory() {
+        let chosen = crate_dir(
+            None,
+            None,
+            Path::new("/work/australVM/umbrella/target/release/umbrella"),
+            Path::new("/work/australVM/umbrella"),
+            exists_none,
+        );
+        assert_eq!(chosen, PathBuf::from("/work/australVM/umbrella/modules/rscrate"));
     }
 
     #[test]

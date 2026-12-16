@@ -342,10 +342,12 @@ jobs:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
         run: nix develop -c bash ./examples/nix-pkg/run.sh
 
-      # §12's translation loop had no CI job: its twenty-six-row selftest was
+      # §12's translation loop had no CI job: its seventy-four-row selftest was
       # hand-run only, so the gates that decide whether a generated candidate is
       # accepted could regress green. It needs exactly what this job already built — the
-      # `austral` from `make bridge` and the pinned `dnx-verify` — and its
+      # `austral` from `make bridge`, the pinned `dnx-verify`, and the sibling
+      # `logos` binary from the build step above (rows 27-31, 34-35, 38-46, 51-53, 57, 58-62, 64, 67 and 68 compare the Rust
+      # lowering through it; without it they report `[gap]`) — and its
       # fixture generator is a stub, so no model and no credential is involved.
       # A host missing either binary reports rows 2-6 as `[gap]` and still exits
       # 0, so a green step here also means the oracle was found; the last line
@@ -354,11 +356,18 @@ jobs:
       # (`mir` rows and the trap pair build Rust too), and those rows report
       # themselves as `[gap]` when it is absent, so the step stays green without
       # a Rust toolchain but never claims a pass. The devshell that runs it
-      # carries rustc, so on this runner they run.
+      # carries rustc, so on this runner they run. Rows 64-65 and 68 also need
+      # the Rust and Austral loop lowerings, row 66 needs neither binary (it is
+      # the input validation control for an `Index` parameter), and row 67
+      # needs the compiler and logos only (its prompt comes from the
+      # reference, its candidate from the stub); row 69 also needs `rustc` and
+      # `austral` (the Bool behavioural pair), rows 71-73 need `rustc` (73 also
+      # `austral`, not logos), and row 70 needs neither.
       # Failure is annotated, since the log answers 403.
       - name: §12 translation loop selftest (stub generator)
         env:
           DNX_VERIFY: ${{ runner.temp }}/pin/dnx/target/release/dnx-verify
+          UNFER_LOGOS_BIN: ${{ github.workspace }}/../unfer/target/release/logos
         run: |
           set +e
           out=$(nix develop -c bash -c '

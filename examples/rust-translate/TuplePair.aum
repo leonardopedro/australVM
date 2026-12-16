@@ -1,0 +1,9 @@
+module body TuplePair is
+    function swap_pair(x: Int64, y: Int64): (Int64, Int64) is
+        return Tag200(y, x);
+    end;
+
+    function main(): Int64 is
+        return 0;
+    end;
+end module body.

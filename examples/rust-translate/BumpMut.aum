@@ -1,0 +1,13 @@
+module body BumpMut is
+    function bump(x: Int64, y: Int64): (Int64, Int64) is
+        let nx: Int64 := (x + y);
+        clone nx -> a, t;
+        clone t -> b, d;
+        destroy d;
+        return Tag200(a, b);
+    end;
+
+    function main(): Int64 is
+        return 0;
+    end;
+end module body.

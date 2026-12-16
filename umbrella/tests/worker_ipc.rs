@@ -443,7 +443,7 @@ fn the_worker_reports_the_generation_identity_it_loaded() {
     assert_eq!(expected.len(), 64, "the bridge digest is sha256 hex");
     assert_eq!(
         text,
-        format!("entry=compute cps={expected}"),
+        format!("entry=compute cps={expected} provider=none adapters=none"),
         "the worker must name the generation the bridge compiled"
     );
     // A second module has a different digest, so the identity is about the
@@ -461,6 +461,85 @@ fn the_worker_reports_the_generation_identity_it_loaded() {
     assert_eq!(next(&rx, "generation without cps").payload, b"none");
     drop(child.stdin.take());
     assert!(child.wait().expect("wait").success());
+}
+
+#[test]
+fn the_generation_identity_names_adapter_digests_and_invoke_if_refuses_a_mismatch() {
+    let adapter = adapter_fixture(
+        "identity",
+        "#[no_mangle]\n\
+         pub extern \"C\" fn rs_adapter_probe() -> i64 { 7 }\n",
+    );
+    let adapter_sha = umbrella::trust::sha256_file(&adapter).expect("hash adapter");
+    let bytes = cps_module("compute", &call_body("rs_adapter_probe"));
+    let cps = staged(&bytes, "identity-adapter");
+    let manifest = grant_manifest(&cps, &["rs_adapter_probe"]);
+    let mut child = spawn_with(
+        INSTANCE,
+        &[
+            std::ffi::OsStr::new("--cps"),
+            cps.as_os_str(),
+            std::ffi::OsStr::new("--entry"),
+            std::ffi::OsStr::new("compute"),
+            std::ffi::OsStr::new("--manifest"),
+            manifest.as_os_str(),
+            std::ffi::OsStr::new("--adapter"),
+            adapter.as_os_str(),
+            std::ffi::OsStr::new("--adapter-exports"),
+            std::ffi::OsStr::new("rs_adapter_probe"),
+        ],
+    );
+    let stdout = child.stdout.take().expect("stdout");
+    let rx = frame_stream(stdout, INSTANCE);
+    send(&mut child, Kind::Request, INSTANCE, b"generation");
+    let identity = String::from_utf8(next(&rx, "generation").payload).expect("utf8");
+    let expected = format!(
+        "entry=compute cps={} provider=none adapters={adapter_sha}",
+        bridge_fingerprint(&bytes)
+    );
+    assert_eq!(
+        identity, expected,
+        "the identity must name the mapped adapter's digest"
+    );
+
+    // A request for a different identity is refused before native code runs.
+    let wrong = format!(
+        "invoke-if entry=compute cps={} provider=none adapters={adapter_sha}",
+        "0".repeat(64)
+    );
+    send(&mut child, Kind::Request, INSTANCE, wrong.as_bytes());
+    let refused = next(&rx, "mismatched invoke-if");
+    assert!(
+        refused.payload.starts_with(b"refused: ")
+            && String::from_utf8_lossy(&refused.payload)
+                .contains("generation identity mismatch"),
+        "{:?}",
+        refused.payload
+    );
+
+    // The admitted identity runs, and only it entered the generation.
+    let right = umbrella::worker::invoke_if_request(&identity);
+    send(&mut child, Kind::Request, INSTANCE, &right);
+    assert_eq!(next(&rx, "matching invoke-if").payload, b"7");
+
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait");
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .expect("stderr")
+        .read_to_string(&mut stderr)
+        .expect("read stderr");
+    assert!(status.success(), "clean EOF should exit 0: {stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| *line == umbrella::worker::ENTERED_MARKER)
+            .count(),
+        1,
+        "only the matching request may enter the generation: {stderr}"
+    );
 }
 
 fn bridge_fingerprint(bytes: &[u8]) -> String {

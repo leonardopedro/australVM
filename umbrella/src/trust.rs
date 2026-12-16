@@ -22,7 +22,7 @@
 //! tier.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -478,6 +478,71 @@ pub fn bundle_bytes(facts: &BundleFacts<'_>) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("cannot render the bundle manifest: {e}"))
 }
 
+/// U25/PKG03: the canonical path a bundle manifest records for one source.
+///
+/// The claim identity must not depend on where the project tree happens to
+/// live: two fresh locked builds of the same project in two roots must emit the
+/// same bundle bytes. A source inside the project document's directory is
+/// therefore recorded relative to that directory with `/` separators, after
+/// resolving `.`/`..` (and symlinks when both paths exist). A source that is
+/// outside the project tree is outside that reproducibility scope and keeps
+/// the caller's (lexically normalized) path.
+pub fn source_identity(project: &Path, module: &Path) -> String {
+    fn lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(component.as_os_str());
+                    }
+                }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    fn slash(path: &Path) -> String {
+        let joined = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                Component::ParentDir => Some("..".to_string()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if path.is_absolute() {
+            format!("/{joined}")
+        } else {
+            joined
+        }
+    }
+    let project_dir = project
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let base = std::fs::canonicalize(project_dir)
+        .unwrap_or_else(|_| lexical(&std::env::current_dir().unwrap_or_default().join(project_dir)));
+    let target = std::fs::canonicalize(module).unwrap_or_else(|_| {
+        if module.is_absolute() {
+            lexical(module)
+        } else {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join(lexical(module))
+        }
+    });
+    if let Ok(relative) = target.strip_prefix(&base) {
+        return slash(relative);
+    }
+    if module.is_relative() {
+        return slash(&lexical(module));
+    }
+    slash(&target)
+}
+
 /// Both U10 artifact pins, before descriptor-driven native work.
 pub fn verify_artifact(
     project: &Project,
@@ -525,6 +590,94 @@ mod tests {
             descriptor_sha256: descriptors,
             exports,
         }
+    }
+
+    /// U25/D24: the canonical payload is what the ML-DSA-65 claim envelope
+    /// signs, and `verify_claim` returns those exact bytes.
+    #[test]
+    fn the_emitted_bundle_payload_signs_and_verifies_as_a_d24_claim() {
+        let grants = vec!["rs_demo".to_string()];
+        let features: Vec<String> = Vec::new();
+        let needed = vec!["libc.so.6".to_string()];
+        let sources = vec![("Demo.aum".to_string(), "a".repeat(64))];
+        let exports = vec![Export {
+            name: "demo".to_string(),
+            params: Vec::new(),
+            returns: "Int64".to_string(),
+        }];
+        let cps = "b".repeat(64);
+        let provider = "c".repeat(64);
+        let descriptors = "d".repeat(64);
+        let payload = bundle_bytes(&bundle_facts(
+            &grants,
+            &features,
+            &needed,
+            &sources,
+            &exports,
+            &cps,
+            &provider,
+            &descriptors,
+        ))
+        .expect("canonical bytes");
+        let seed = [0x42u8; 32];
+        let key = avm_manifest::claim::signing_key_from_seed(&seed).unwrap();
+        let frame = avm_manifest::claim::sign_claim(&payload, 7, 1000, &key);
+        let trusted = vec![avm_manifest::claim::verifying_key_bytes(&key)];
+        let verified = avm_manifest::claim::verify_claim(
+            &frame,
+            &avm_manifest::claim::ClaimRequirements {
+                trusted_keys: &trusted,
+                required_epoch: Some(7),
+                max_age_secs: Some(100),
+                now_unix: 1050,
+                clock_skew_secs: 0,
+            },
+        )
+        .expect("the emitted payload's D24 claim verifies");
+        assert_eq!(verified.payload, payload.as_slice());
+        assert_eq!(verified.epoch, 7);
+        assert_eq!(verified.issued_unix, 1000);
+    }
+
+    /// U25/PKG03: the same source inside two project roots has one identity,
+    /// whether it is named relatively or absolutely; a source outside the
+    /// project keeps its path (that tree is outside the scope the manifest
+    /// claims).
+    #[test]
+    fn the_source_identity_is_relative_to_the_project_root() {
+        let root = tempdir("identity");
+        let a = root.join("one");
+        let b = root.join("elsewhere/deeper/two");
+        for dir in [&a, &b] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("src/Demo.aum"), "module body Demo;\n").unwrap();
+        }
+        let project_a = a.join("project.json");
+        let project_b = b.join("project.json");
+        assert_eq!(
+            source_identity(&project_a, &Path::new("src/../src/Demo.aum")),
+            "src/Demo.aum"
+        );
+        assert_eq!(
+            source_identity(&project_a, &a.join("src/Demo.aum")),
+            "src/Demo.aum"
+        );
+        assert_eq!(
+            source_identity(&project_b, &b.join("src/Demo.aum")),
+            "src/Demo.aum"
+        );
+        let outside = root.join("shared/Sibling.aum");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, "module body Sibling;\n").unwrap();
+        assert_eq!(
+            source_identity(&project_a, &outside),
+            slash_of(&outside)
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn slash_of(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "/")
     }
 
     #[test]

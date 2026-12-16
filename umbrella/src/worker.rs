@@ -27,6 +27,52 @@
 /// them is not a worker frame, so the reader can fail fast instead of probing.
 pub const MAGIC: [u8; 4] = *b"AWKR";
 
+/// The bridge's own sha256 of a CPS buffer. Shared by the worker, which reports
+/// it as part of the generation identity, and the driver, which asks the worker
+/// to run only the identity it admitted.
+pub fn cps_fingerprint(bytes: &[u8]) -> String {
+    use std::ffi::CStr;
+    let ptr = unsafe {
+        austral_cranelift_bridge::fingerprint::austral_cps_fingerprint(
+            bytes.as_ptr(),
+            bytes.len(),
+        )
+    };
+    if ptr.is_null() {
+        return String::new();
+    }
+    let hex = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    austral_cranelift_bridge::cranelift_free_string(ptr);
+    hex
+}
+
+/// The identity of one loaded generation: the entry name, the bridge's digest
+/// of the CPS bytes, the provider's sha256 (or `none`) and every mapped
+/// adapter's sha256 in mapping order (or `none`). One formatter is shared by
+/// the worker that reports it and the driver that enforces it, so the two
+/// cannot disagree about what an identity string means.
+pub fn generation_identity(
+    entry: &str,
+    cps_sha256: &str,
+    provider_sha256: Option<&str>,
+    adapter_sha256: &[String],
+) -> String {
+    let provider = provider_sha256.unwrap_or("none");
+    let adapters = if adapter_sha256.is_empty() {
+        "none".to_string()
+    } else {
+        adapter_sha256.join(",")
+    };
+    format!("entry={entry} cps={cps_sha256} provider={provider} adapters={adapters}")
+}
+
+/// The request payload the driver sends so the worker executes only the
+/// generation identity the driver admitted. A worker that loaded different
+/// bytes refuses before entering the generation.
+pub fn invoke_if_request(identity: &str) -> Vec<u8> {
+    format!("invoke-if {identity}").into_bytes()
+}
+
 /// The only frame version this build understands.
 pub const VERSION: u16 = 1;
 
@@ -627,6 +673,22 @@ mod tests {
     use super::*;
 
     const INSTANCE: u64 = 0x0123_4567_89ab_cdef;
+
+    #[test]
+    fn a_generation_identity_names_every_part_and_uses_none_when_absent() {
+        assert_eq!(
+            generation_identity("compute", "aa", None, &[]),
+            "entry=compute cps=aa provider=none adapters=none"
+        );
+        assert_eq!(
+            generation_identity("main", "bb", Some("cc"), &["dd".to_string(), "ee".to_string()]),
+            "entry=main cps=bb provider=cc adapters=dd,ee"
+        );
+        assert_eq!(
+            invoke_if_request("entry=main cps=bb provider=none adapters=none"),
+            b"invoke-if entry=main cps=bb provider=none adapters=none".to_vec()
+        );
+    }
 
     #[test]
     fn a_frame_round_trips_and_consumes_exactly_its_extent() {

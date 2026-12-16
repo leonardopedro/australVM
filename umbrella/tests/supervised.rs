@@ -963,6 +963,11 @@ fn a_supervised_run_maps_the_adapter_in_the_worker_and_honours_the_manifest() {
         !stderr.contains("built and loaded"),
         "the driver must not map the adapter in-process: {stderr:?}"
     );
+    assert!(
+        stderr.contains("worker generation identity entry=compute cps=")
+            && !stderr.contains("adapters=none"),
+        "the admitted identity must name the built adapter's digest: {stderr:?}"
+    );
 }
 
 /// The same run with a manifest that grants a different symbol. The wrapper is
@@ -1060,6 +1065,12 @@ fn a_supervised_project_run_installs_capabilities_and_maps_the_provider() {
     assert!(
         dir.join("state").is_dir(),
         "the worker must install the document's capability set, creating its state dir"
+    );
+    let provider_sha = umbrella::trust::sha256_file(&provider).expect("hash provider");
+    assert!(
+        stderr.contains(&format!("worker generation identity entry=compute cps="))
+            && stderr.contains(&format!("provider={provider_sha} adapters=none")),
+        "the admitted identity must name the provider digest: {stderr:?}"
     );
 }
 

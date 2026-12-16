@@ -2017,8 +2017,8 @@ awareness for the two standalone workspaces, item 1's fold-based hardening key
 in `frontend.rs`/`cache.rs` (`--lfi-sandbox`/`--pkg-totality` plus the LFI audit
 policy, with `AVM_FUEL_BUDGET` deliberately not used — the `fold` extension is
 the termination discipline), and item 2's canonical `D24` claim-identity
-payload; `avm-manifest` signing of that payload and the `.avm` cell packaging
-remain).
+payload, its `avm-manifest` signing (verified across tools by `avm-pkg claim
+verify` in the package check); the `.avm` cell packaging remains).
 **Depends:** U05/U06b/U07/U08/U10/U10b/U18.
 **Findings:** UR13/UR15/UR22. **Cases:** PKG01–PKG03/PKG07, AUT05.
 **Files:** **new** `umbrella doctor` command, bundle/install layout,
@@ -2155,8 +2155,10 @@ it, and runs the moved driver's `doctor` with `AUSTRAL_BIN` and
 and no mention of the old location; the installer's missing-piece and
 no-prefix refusals are separate cases (3 passed). The suite is wired as
 `SUITE_UMBRELLA_INSTALL_PREFIX` (required, 3 tests) in `scripts/test-umbrella`.
-**Limit:** the prefix carries no LFI `cps_worker`/`cps2cell`, `avm-manifest`
-signing, or `../austral`-free `--cratedir` default; those stay in U25/U26.
+**Limit:** the prefix carries no `avm-manifest` signing; the `--cratedir`
+default now prefers a project-local or prefix-local `rscrate` (2026-12-15, see
+below). (2026-12-15: the optional `cps_worker`/`cps2cell` helpers are now staged
+when present, see below.)
 
 **Landed (2026-12-05, item 3's `LD_PRELOAD` tampering test):** item 3 names
 `RUSTFLAGS`/`LD_PRELOAD` tampering, and only the first had a test. The child
@@ -2378,6 +2380,158 @@ project instead of a checkout path. `scripts/umbrella-release-gate --package`
 installs, moves and runs the Demo module from outside the checkout with the
 measured result (see U30's 2026-12-08 entry). **Limit:** the prefix still carries
 no `avm-manifest` signature or `.avm` cell.
+
+**Landed (2026-12-15, relocatable cell helpers):** `scripts/install-umbrella`
+now stages the optional `bin/cps_worker` and `bin/cps2cell` beside the
+front-end when they are available (found in the bridge release directory, the
+bridge debug directory, or the checkout root, or named explicitly with
+`--cps-worker`/`--cps2cell`; an explicitly named missing path is exit 3, while
+an absent auto-discovered helper is skipped because both are optional).
+`doctor`'s `cps2cell` lookup now also checks the front-end's own directory,
+which is `bin/` in a prefix, matching the existing `cps_worker` lookup. The
+moved-prefix test stages both helpers and requires `doctor`'s `cps-worker` and
+`cps2cell` details to name `bin/cps_worker` and `bin/cps2cell` under the new
+location. Measured: `cargo test --locked --offline --manifest-path
+umbrella/Cargo.toml --test install_prefix` → 3 passed; `--lib doctor::` → 12
+passed. **Limit:** the prefix still carries no `avm-manifest` signature or
+`.avm` cell.
+
+**Landed 2026-12-15 (`cap-std` default alignment).** `umbrella/Cargo.toml`'s
+`full-bridge` feature now also enables `austral_cranelift_bridge/capstd`, so the
+default umbrella binary and its project capability path compile the real
+cap-std-backed module instead of the stub; `--no-default-features` still leaves
+it out for the standalone fuzz targets. `umbrella/Cargo.lock` gained the
+bridge's cap-std dependency graph (96 lines, resolved `--offline`). Measured:
+`cargo check --locked --offline --manifest-path umbrella/Cargo.toml` → exit 0
+(9m44s, host aarch64); `bash scripts/check-lockfiles` → 4/4 `[pass]`;
+`cargo test --locked --offline --manifest-path umbrella/Cargo.toml --test
+install_prefix` → 3 passed (4m18s, rebuilt with the new default);
+`python3 scripts/umbrella-release-gate --package` → `[pass]`. **Limit:** the full default umbrella suite was not re-run; the bridge's own `SUITE_CAPSTD`
+still runs with its explicit `--features test-stubs,capstd`.
+
+**Landed 2026-12-15 (relocatable `--cratedir` default).**
+`layout::crate_dir` resolves the provider crate without a flag from the project
+document's sibling `rscrate`, then from `<prefix>/share/umbrella/rscrate`, and
+only then from the checkout's `modules/rscrate`; `with_defaults` passes the
+project directory. `scripts/umbrella-release-gate --package` no longer passes
+`--cratedir rscrate` for the moved-prefix Demo or missing-entry runs, so the
+package check exercises the project-local default. Measured: `cargo test
+--locked --offline --manifest-path umbrella/Cargo.toml --lib layout::` → **10
+passed** (four new resolver cases); `python3
+scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** at this landing no release prefix shipped
+a `share/umbrella/rscrate` (closed by the next entry); the prefix still carries
+no `avm-manifest` signature or `.avm` cell.
+
+**Landed 2026-12-15 (provider crate staged in the prefix).**
+`scripts/install-umbrella` now stages `umbrella/modules/rscrate` (or
+`--rscrate DIR`, excluding `target/`) under `<prefix>/share/umbrella/rscrate`,
+so the fallback `layout::crate_dir` already resolves exists in a moved prefix;
+an explicitly named crate without `Cargo.toml` exits 3, an absent
+auto-discovered one is skipped. The release-gate package check no longer copies
+`rscrate` beside the project: it requires the moved prefix's
+`share/umbrella/rscrate/Cargo.toml` and runs Demo with only the prefix copy,
+and the selftest gained the missing-crate refusal and now reports **19/19**.
+Measured: `bash -n scripts/install-umbrella`; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --test install_prefix` → **3 passed** (the
+moved-prefix test asserts the staged provider crate and that `target/` is not
+copied); `python3 scripts/umbrella-release-gate --selftest` → 19/19;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** at this landing the prefix carried no
+signed `.avm` cell (closed by the next entry); the bundle manifest itself is
+still unsigned.
+
+**Landed 2026-12-15 (staged `.avm` cells in the prefix).**
+`scripts/install-umbrella --cell FILE` (repeatable) checks the `AVMC` magic and
+stages each cell at `<prefix>/share/umbrella/cells/<basename>`; a missing or
+non-`AVMC` cell exits 3. `doctor` now reports a `cells` check by reading only
+each staged cell's `AVMC` header (magic and version 2/3) — never mapping or
+executing it — and a bad cell decides the status. The release-gate package
+check builds a real signed cell with the checkout's `avm-pkg`/`austral`/
+`cps2cell` when `avm-pkg` is built, stages it, and requires the moved prefix's
+`doctor` to report it; the selftest gained the positive and missing-cell cases
+and now reports **21/21**. Measured: `bash -n scripts/install-umbrella`;
+`cargo test --locked --offline --manifest-path umbrella/Cargo.toml --test
+install_prefix` → **4 passed** (staged-cell report and bad-magic refusal
+included); `--lib -- doctor::` → **13 passed**; `python3
+scripts/umbrella-release-gate --selftest` → 21/21; `python3
+scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** `doctor` checks cell shape, not the
+ML-DSA-65 signature; the signed bundle manifest itself is still not produced
+by umbrella.
+
+**Landed 2026-12-15 (PKG02's on-disk ABI refusal in the package check).**
+`scripts/umbrella-release-gate --package` now builds a second prefix whose
+adapter runtime rlib is a same-length byte rewrite of the real one with
+`au_scalar_abi_v1` → `au_scalar_abi_v9`, and requires `doctor` to exit non-zero
+with `ok: false` and the `abi-on-disk` check naming `exports scalar ABI 9`.
+The selftest gained the exit-0 and unnamed-mismatch refusals and now reports
+**23/23**. Measured: `python3 scripts/umbrella-release-gate --selftest` →
+23/23; `python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo
+result `-1781872834555808882`, wrong-ABI prefix refused). **Limit:** the
+control covers the adapter runtime's on-disk marker; the signed bundle
+manifest itself is still not produced by umbrella.
+
+**Landed 2026-12-15 (signed bundle claim envelope via `avm-manifest`).**
+umbrella now depends on the in-tree `avm-manifest` crate (the one ML-DSA-65
+signing layer) and `--emit-bundle-manifest <json>` accepts
+`--claim-out <file> --claim-seed <hex32> --claim-epoch <n>
+[--claim-issued-unix <n>]`. After writing the canonical `umbrella-bundle/2`
+bytes, umbrella signs those exact bytes with `avm_manifest::claim::sign_claim`
+into a D24 ML-DSA-65 envelope and prints the verifying key; missing or partial
+claim flags, or claim flags without `--emit-bundle-manifest`, are usage errors
+(exit 2). `umbrella/Cargo.lock` and `fuzz/Cargo.lock` gained the offline
+ML-DSA-65/blake3 graph.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--lib -- cli:: trust::` → 36 passed (cargo-build/trust-claim and parser cases
+included); `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--test entry -- the_emitted_bundle_manifest_signs_into_a_d24_claim` → 1
+passed (a full CLI run signs the emitted payload and verifies it against the
+seed's key); `--test cli` → 13 passed; `bash scripts/check-lockfiles` → 4/4
+`[pass]`; `python3 scripts/umbrella-release-gate --selftest` → 23/23.
+**Limit:** the envelope is verified in the Rust test with `verify_claim`, not
+by invoking the `avm-pkg claim verify` CLI; the `.avm` cell is still staged as
+a separate tool-built artifact, not built by umbrella.
+
+**Landed (2026-12-15, cross-tool claim verification in the package check).**
+`scripts/umbrella-release-gate --package` now runs the moved prefix a second
+time from a generated project document (the provider the Demo run left pinned
+in a cache directory, pinned by sha256 and its traced exports) and requires it
+to emit the bundle manifest and sign it into a D24 claim. When the checkout's
+`avm-pkg` is built, the gate signs the same payload with `avm-pkg claim sign`
+for the seed's verifying key, runs `avm-pkg claim verify --claim … --trust …
+--now … --epoch … --max-age 60 --payload-out …`, and requires exit 0, a
+`verified` report, and the extracted payload bytes to equal the emitted
+manifest; an absent `avm-pkg` leaves that half unmeasured, like the cell build.
+The selftest gained the failing-claim, missing-envelope, refused-claim,
+unverified-report and payload-mismatch cases and now reports **28/28**.
+Measured: `python3 scripts/umbrella-release-gate --selftest` → **28/28**;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`, umbrella claim accepted by `avm-pkg claim verify`); a
+wrapper `AVM_PKG_BIN` that exits 3 on `claim verify` made the package check
+exit 1 naming the refusal and the unverified report. **Limit:** the `.avm` cell
+is still staged as a separate tool-built artifact, not built by umbrella.
+
+**Landed (2026-12-16, PKG03 normalized bundle identity).** The bundle manifest
+recorded each source with its caller-supplied path, so naming the same project
+by an absolute path in another root gave a different claim identity.
+`trust::source_identity` now records a source inside the project document's
+directory relative to that directory with `/` separators (resolving `.`/`..`
+and symlinks when the paths exist); a source outside the project keeps its
+lexically normalized path. The release-gate package check copies the claim
+project into a second root, names the project and source absolutely from
+another working directory, and requires the emitted bundle bytes to equal the
+first run's; the selftest gained the failed second run and differing identity
+cases and now reports **30/30**. Measured: `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --lib -- trust::` → **13 passed**;
+`--test entry -- the_bundle_identity_is_normalized_across_project_roots` → **1
+passed**; `python3 scripts/umbrella-release-gate --selftest` → **30/30**;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** the identity normalization covers sources
+inside the project tree; a source outside it is outside the scope the manifest
+claims and keeps its absolute path. The `.avm` cell is still staged as a
+separate tool-built artifact, not built by umbrella.
 
 **Accept:** Installed demo runs outside the source checkout; wrong versions or
 tampered transitive dependencies fail handshake before execution.
@@ -2960,6 +3114,18 @@ adapter rlib, so the saved-transcript replay mode reports it as not covered; the
 fault half is two refusal paths, not the injected-crash fixtures the robustness
 lane already runs.
 
+**Landed 2026-12-15 (cell helpers in the released package).**
+`scripts/umbrella-release-gate --package` now stages the available
+`cps_worker`/`cps2cell` helpers through the installer's `--cps-worker` and
+`--cps2cell` flags and requires the moved prefix's `doctor` JSON to report each
+staged helper at `<moved>/bin/<name>`; a transcript whose doctor omits a staged
+helper fails. The selftest gained the two helper directions (both reported /
+one missing) and now reports **18/18**. Measured: `umbrella-release-gate
+--selftest` → 18/18, `--package` → `[pass]` (moved-prefix Demo result
+`-1781872834555808882`). **Limit:** helpers are still optional, so a build
+without them leaves the check unexercised, as before; the prefix still carries
+no `avm-manifest` signature or `.avm` cell.
+
 ### U31 — Optional asynchronous host integration
 **Status:** `descoped` (owner decision 2026-12-04 — no general umbrella compiler needed). **Depends:** U16/U20/U23.
 **Cases:** API08. **Files:** future/task handle adapter, worker protocol, cancel tests.
@@ -3108,7 +3274,7 @@ stated profile`; `experimental/unsupported`.
 | Shared seams: Distributed (`D08`/`D09`/`D17`/`D18`) & GPU (`G14`) | — | verified within stated scope (`D24` pending) | `umbrella/modules/{distributed_io,DistributedRequest.aum,GpuService.aum}`, `umbrella/tests/distributed_{request,tls}.rs` | `distributed_request` (1); `distributed_tls` (2); `G14` via `gpu.yml`; `D18` via `check-verification-profile` | Per-instance identity, pinned build/load, mTLS linear remote handles, `--liquid-required`, GPU service | `D24` claim/artifact manifest integrates in U25 |
 | U23 supervised workers | RUN01–RUN03/RUN06, API06 | implemented with gaps | `umbrella/src/worker.rs`, `umbrella/src/bin/umbrella_worker.rs`, `umbrella/tests/{worker_ipc,supervised}.rs` | `python3 scripts/test-umbrella --lane build --json` → 30/30 cases (2026-11-29; `SUITE_CAPSTD` re-run alone: 447 s) | One native generation per process; faults, deadlines, group kill, effects and capability verbs measured through the worker | Callback deadlock unreachable (no callback ABI); multi-module bundles refused; `revoke_all` has no module verb |
 | U24 fuzz, sanitize and mutation controls | HAR04, CPS05 | passed within stated profile | `umbrella/tests/fuzz_{frames,project,cli,cargo,descriptors}.rs`, `safestos/cranelift/tests/cps_fuzz.rs`, `safestos/adapter-rt/tests/fuzz_{status,handle_words}.rs`, `scripts/umbrella-mutation-controls`, `scripts/test-umbrella` (`robustness`/`mutation`/`nightly` lanes), `fuzz/fuzz_targets/{cargo_stream,descriptor,frames,project_json,cli,capabilities,net_policy,cache_key,preflight,trust_record}.rs` | `python3 scripts/test-umbrella --lane robustness --json` → 8/8 cases (2026-11-30); `--lane mutation --json` → 10/10 (1 160 624.8 ms); `--lane nightly --json` → 5/5 (181 208.2 ms); `--lane build --json` → 30/30, 0 fail, 0 gap, 3 426 921.4 ms (2026-12-01, identity `8dc6dfa9f18f`; an earlier attempt hit a full disk and a later one the lock entry `ef816085` deleted, both rerun green after restoring `unfer_protocol` in the bridge lock); `cargo +nightly fuzz run {cargo_stream,descriptor,frames} --fuzz-dir fuzz` → 200 986 / 223 068 / 231 396 execs, 0 crashes; 180 s runs (2026-12-01) → `descriptor` 1 169 929, `frames` 1 377 318 and `cli` 824 397 execs clean, `project_json` and `cargo_stream` crashed on real findings (fixed: TOML escaping in `auth_engine`; the cargo target's assertion decoded from the stream), then 120 s reruns of both → 565 946 / 713 897 execs, 0 crashes; minimized seed corpora 4 592 files (the `capabilities` and `net_policy` targets added 180 s / 1 310 651 and 1 320 218 exec runs, exit 0, minimized to a fixed point of 1 015 files; `net_policy`'s two runner failures found two parser defects (empty bracketed host, untrimmed host) and its corpus is now 1 505 files); `cargo +nightly miri test` adapter-rt 39 + `fuzz_frames` 3; ASan adapter-rt 39, umbrella lib 158, `worker_ipc` 19, no report | Fixed-seed corpora over IPC frames, CPS IR, project JSON, CLI, Cargo stream, descriptor text, status words and handle words; 10/10 mutation controls verify their detector and restore the tree; Miri/ASan are pinned lane cases with a runtime-announcement control | The fixed-seed corpora are not coverage-guided (a failure prints seed/shape/input); the coverage-guided `fuzz/` targets are bounded smoke runs with minimized committed corpora and saved crash inputs, and the weekly CI workflow's first runner run (push `46456682893`) passed `nightly-lane` but failed `fuzz` because the committed loop omitted `--fuzz-dir fuzz` (`Error: could not find a cargo project`), a fix that is in the working tree but uncommitted; a dispatch was not possible here (no `gh`/token); `std` uninstrumented, Cranelift/JIT and `supervised` outside Miri/ASan; nightly is not provisioned by the harness (explained gap) |
-| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process,adapters,frontend,trust}.rs` (the last carrying `--emit-bundle-manifest`'s canonical `D24` payload), `safestos/adapter-rt/src/adapters.rs` (`au_scalar_abi_v1`), `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (4 locks: `umbrella`/`fuzz`/`adapter-rt` pass, `safestos/pkg` a `[gap]` for an offline registry without `blake3 1.8.9`, exit 3); `--selftest` (5/5); gate `[pass] U25: …` + the explained `pkg` gap; `cargo test --locked --offline --lib doctor::` (12 passed, the `cps_worker`/`cps2cell` presence test included), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib` (210 passed, the helper presence, fd-held mapping, adapter-name and worker-admission tests included); `cargo test --locked --offline --lib -- trust:: cli::` (33 passed, the canonical-bytes and unbound-field tests included) and `-- doctor::` (12 passed); `cargo test --locked --offline --test doctor` (4 passed, reporting `cps-worker`/`cps2cell` without running them); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (12 passed, the loader-tampering and bundle-without-project cases included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --locked --offline --test scalar_roundtrip` (3 passed, including the live JIT run through generated adapters, which now maps the pinned provider); `cargo test --no-default-features --lib -- --list` (209 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (last measured: 1 pass, `asan: 209 passed`; the pin now reads 210 and awaits a re-run); `cargo test --locked --offline --test supervised a_supervised_project_run_installs` (1 passed, the pre-existing case) and `SUITE_UMBRELLA_SUPERVISED` (pin 25, the new held-descriptor case not executed here) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; an on-disk bridge or rlib naming another scalar ABI, or carrying no marker, fails `doctor` naming the rebuild (a file that is neither ELF nor an archive is `[gap]`, not agreement), and a provable mismatch is refused at the point of use — before `rustc` links the rlib and before the `austral` child is spawned for the bridge; a missing `cps_worker`/`cps2cell` is reported but warns, because `doctor` never spawns either; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns; the front-end hardening posture (`--lfi-sandbox`, `--pkg-totality=true`, `AVM_LFI_ALLOW`/`DENY`) is part of the front-end cache key and `AVM_FUEL_BUDGET` is not, because bounded iteration is the `fold` extension (`frontend::Hardening`, `cache::SCHEMA = "umbrella.frontend-cache/2"`; `--lib -- frontend::` 25 passed, `--lib -- cache::` 7 passed, `--test cache` 7 passed, `cargo check --lib --tests` exit 0) | `avm-manifest` signing of the emitted `D24` payload, `.avm` cell packaging and `D24`'s step-3 deployment gate are still pending; the lock check resolves rather than builds (a yanked or unbuildable crate still resolves, and `safestos/pkg` needs a warm registry to decide); the driver's provider is mapped through the pinned copy's held descriptor and the adapter's path-based `DT_NEEDED` binding is checked against that inode before the build and after the mapping (detection, not prevention: a restorer can defeat it); and an artifact that predates the marker passes the load handshake because silence cannot prove a mismatch (`doctor` is the required check that fails it); the hardening seam is measured by tests only, since no profile requests `--lfi-sandbox`/`--pkg-totality` yet (`U26` owns that profile) |
+| U25 lockfile/provider identity, stale detection & relocatable prefix | PKG01–03/PKG07, AUT05 | implemented with gaps | `umbrella/Cargo.lock`, `fuzz/Cargo.lock` regenerated to cranelift 0.138; `scripts/check-lockfiles`; `umbrella/src/doctor.rs` (`Action::Doctor`, the ABI comparison), `umbrella/src/interface.rs`'s equality test; `umbrella/src/cargo.rs` `deny_build_overrides`, `umbrella/src/{cli,main}.rs`, `umbrella/tests/cli.rs`; `umbrella/src/{elf,layout,doctor,process,adapters,frontend,trust}.rs` (the last carrying `--emit-bundle-manifest`'s canonical `D24` payload), `safestos/adapter-rt/src/adapters.rs` (`au_scalar_abi_v1`), `umbrella/tests/{install_prefix,cli}.rs`, `scripts/install-umbrella` | `bash scripts/check-lockfiles` (4 locks: `umbrella`/`fuzz`/`adapter-rt` pass, `safestos/pkg` a `[gap]` for an offline registry without `blake3 1.8.9`, exit 3); `--selftest` (5/5); gate `[pass] U25: …` + the explained `pkg` gap; `cargo test --locked --offline --lib doctor::` (12 passed, the `cps_worker`/`cps2cell` presence test included), the CLI test (1) and the ABI test (1); `cargo test --locked --offline --lib` (210 passed, the helper presence, fd-held mapping, adapter-name and worker-admission tests included); `cargo test --locked --offline --lib -- trust:: cli::` (33 passed, the canonical-bytes and unbound-field tests included) and `-- doctor::` (12 passed); `cargo test --locked --offline --test doctor` (4 passed, reporting `cps-worker`/`cps2cell` without running them); `cargo test --locked --offline --lib -- cargo:: cli::` (41 passed); `cargo test --locked --offline --test cli` (12 passed, the loader-tampering and bundle-without-project cases included); `cargo test --locked --offline --test install_prefix` (3 passed: the moved prefix finds every piece, and the installer refuses a missing front-end and a missing `--prefix`); `cargo test --locked --offline --test scalar_roundtrip` (3 passed, including the live JIT run through generated adapters, which now maps the pinned provider); `cargo test --no-default-features --lib -- --list` (209 tests); `python3 scripts/test-umbrella --case SUITE_UMBRELLA_INSTALL_PREFIX --strict --json` (1 pass, 3 tests); `python3 scripts/test-umbrella --case ASAN_UMBRELLA_LIB --strict --json` (last measured: 1 pass, `asan: 209 passed`; the pin now reads 210 and awaits a re-run); `cargo test --locked --offline --test supervised a_supervised_project_run_installs` (1 passed, the pre-existing case) and `SUITE_UMBRELLA_SUPERVISED` (pin 25, the new held-descriptor case not executed here) | A lock that no longer satisfies its manifest is refused; a missing front-end/bridge fails `doctor`, a missing adapter runtime warns; a descriptor ABI that disagrees with the linked encoder exits 1; an on-disk bridge or rlib naming another scalar ABI, or carrying no marker, fails `doctor` naming the rebuild (a file that is neither ELF nor an archive is `[gap]`, not agreement), and a provable mismatch is refused at the point of use — before `rustc` links the rlib and before the `austral` child is spawned for the bridge; a missing `cps_worker`/`cps2cell` is reported but warns, because `doctor` never spawns either; `--deny-build-overrides` refuses `RUSTFLAGS`/`RUSTC`/`CARGO_BUILD_TARGET` and `.cargo/config{,.toml}` before cargo spawns; the front-end hardening posture (`--lfi-sandbox`, `--pkg-totality=true`, `AVM_LFI_ALLOW`/`DENY`) is part of the front-end cache key and `AVM_FUEL_BUDGET` is not, because bounded iteration is the `fold` extension (`frontend::Hardening`, `cache::SCHEMA = "umbrella.frontend-cache/2"`; `--lib -- frontend::` 25 passed, `--lib -- cache::` 7 passed, `--test cache` 7 passed, `cargo check --lib --tests` exit 0) | `.avm` cell packaging by umbrella is still pending (the signed `D24` claim is verified by `verify_claim` and by the `avm-pkg claim verify` CLI in the package check, and `D24`'s step-3 deployment gate lives in `avm-pkg deploy`); the lock check resolves rather than builds (a yanked or unbuildable crate still resolves, and `safestos/pkg` needs a warm registry to decide); the driver's provider is mapped through the pinned copy's held descriptor and the adapter's path-based `DT_NEEDED` binding is checked against that inode before the build and after the mapping (detection, not prevention: a restorer can defeat it); and an artifact that predates the marker passes the load handshake because silence cannot prove a mismatch (`doctor` is the required check that fails it); the hardening seam is measured by tests only, since no profile requests `--lfi-sandbox`/`--pkg-totality` yet (`U26` owns that profile) |
 | U26 hardened compile posture (project `compile` block) | RUN02/RUN04 (compile half) | implemented with gaps | `umbrella/src/project.rs` (`Compile`, `Project::hardening`), `umbrella/src/{frontend,cache,main}.rs`, `umbrella/tests/cli.rs`, `PLAN_avm_pkg.md` §9.11 | `cargo test --locked --offline --lib -- project::` → 22 passed; `--test cli -- a_project_compile_block_reaches_the_front_end_as_flags` → 1 passed; `python3 test-programs/runner.py 029-pkg-totality` → 6/6; `TotalityTest.exe` → 22 passed | A project requests `--lfi-sandbox`/`--pkg-totality=true` and its LFI policy through one `frontend::Hardening`, which the cache key also carries; a `while` is refused by `--pkg-totality` and a `for`/structural fold is admitted | The LFI `.avm` cell linking, `cps_worker` IPC and Cedar handoff this card's accept criterion names remain open; `untrusted-native` is still refused |
 | U26 cell executor (`cps_worker --image`) | RUN02/RUN04 (execute half) | implemented with gaps | `safestos/cranelift/src/bin/cps_worker.rs`, `safestos/cranelift/tests/cps_worker_image.rs`, `examples/cps-worker-cell/`, `safestos/pkg/avm-exec/src/{runner,object_avce,cell_builder,linker,verify}.rs`, `safestos/pkg/avm-exec/src/bin/avce-from-object.rs`, `safestos/pkg/avm-cli/src/main.rs` | `cargo test --offline --test cps_worker_image` → 9 passed (a padded entry under `PROT_BTI` reports `bti=on` where the host grants it, an unpadded one is refused `LFI-4002`, a thunk inside the image is refused); `examples/cps-worker-cell/run.sh` → cell 7 487 B and `entry=main x0=42`, deny control refused with `EPERM`, then `capread.avm` (7 692 B) reads `probe.txt` through the host (`x0=11`), an ungranted handle is refused (`x0=-1`), and a `Call:au_cap_read` denial is refused by name; `cargo test --offline -p avm-exec --lib object_avce` → 14 passed (including a referenced `.rodata` string, the ADRP/ADD and PREL32 kinds, a pointer table's own relocations, and `.data.rel.ro`); `examples/cps-worker-cell/run-rust.sh` → a 1 048 B `rustc` object becomes a 7 487 B cell whose entry returns `x0=42`, `RustCapRead.o` (1 232 B) becomes a 7 546 B cell with `imports=1 relocations=1` whose `au_cap_read` import resolves through `--cap-read`/`--cap-root`/`--cap-name` and reads a granted 11-byte file (`x0=11`), a missing name is refused (`x0=-1`), `Call:au_cap_read` denial is refused by name, and `BadReloc.rs` is refused with `ELF relocation type 311 is not one the cell linker applies`, and `RustStr.rs` (1 464 B) translates to `functions=1 data=1 imports=1 relocations=3`, builds a 7 796 B cell, and reads `probe.txt` (`x0=11`) with **no** `--cap-name` because its `.rodata` literal is inside the mapped cell, and `RustPtrTable.rs` (1 856 B) translates to `functions=1 data=3 imports=0 relocations=4`, builds an 8 038 B cell, and reads `'a'` through the table (`x0=97`), and `RustStrX86.rs` (1 480 B, `x86_64-linux-android`) translates to `arch=x86_64 functions=1 data=2 imports=0 relocations=2`, builds a 7 785 B cell linked with `symbols=3` whose two PC32 fields the linker patches (unit test `x86_pcrel32_reaches_a_data_symbol`), and is not executed here because `cps_worker` is host-native (an explained gap on this aarch64 host); the `x86_64 cell execution (U26)` CI job measures it on ubuntu-latest (run `48274379280`, job `148200186237`: `x0=42`, `11`, `-1`, `11`, `97`, `158`, no `[gap]`), with a debug pass and then the same example against a release build of `cps_worker`/`avm-pkg`/`avce-from-object` (the three paths are named explicitly, so the shipped-profile pass cannot fall back to the debug binaries), per-arch translation shapes and the static relocation model for the capability fixtures, and on a host whose `cps_worker` cannot start (measured 2026-12-09: a missing interpreter) every executor step reports `[gap]` while translation, build and the executor-free link checks still measure (exit 0; five executor steps, the bti posture and the x86 half as `[gap]`); `cargo build --release -p avm-cli` and `cargo build --release --bin cps_worker` exit 0 | A real `.avm` cell built by austral/`cps2cell`/`avm-pkg` runs through `cps_worker` end to end; the hermetic child `PATH` now finds `pivot_root`; a failed executor's stderr reaches the error message; `--cap-root` hands the guest root indices and `--cap-read` lets it redeem one only through the host (traversal and unissued handles refused); the real `CapRead` cell binds `au_cap_read`/`au_alloc` and reads a granted root through `load --exec-arg`/`--exec-bind` | A `cap-std`-crate object stays open and was measured instead of guessed (`scripts/capstd-probe` rebuilds it and asserts the refusal): a `cap-std 3.4.6` staticlib linked with `ld -r` is a 24 745 288 B `ET_REL` with 4 633 functions, 18 TLS and 971 writable sections, refused first on `ld -r`-merged aliases and structurally on writable data/TLS/GOT and the supervisor calls std needs; its measured surface — 178 undefined libc symbols (57 fs / 20 net / 39 process / 14 pthread / 12 unwind), 18 TLS symbols with 212 aarch64 TLSDESC relocations, 1 572 aarch64 GOT relocations, 50 088 writable bytes and 2 `.init_array` sections — is what a general libc/std sandbox would have to carry, and the probe prints it in CI (`capstd-probe --selftest --online`) and uploads the transcript as the `capstd-probe` artifact (measured run `48274379280`, 884 B) so the limit is re-derived and readable without admin log access; trampolines outside aarch64/x86_64 remain open; a requested `PROT_BTI` degrades to `bti=off (requested but unavailable: <reason>)` when the host cannot enforce it, and `bti=on` is required where it can; the capability cell is `unproven` by the package totality pass, which forbids foreign functions |
 | U25 remaining + U26–U32 (excl. U32a/U32b) | PKG04–07, API08, ORC01–06 | pending | — | — | — | Remaining production & optional extension work |

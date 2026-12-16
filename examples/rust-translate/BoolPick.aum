@@ -1,0 +1,13 @@
+module body BoolPick is
+    function pick(flag: Bool, x: Int64, y: Int64): Bool is
+        if flag then
+            return x > 0;
+        else
+            return y < 0;
+        end if;
+    end;
+
+    function main(): Bool is
+        return pick(true, 3, 0);
+    end;
+end module body.

@@ -58,6 +58,12 @@ FAILURES.txt
 
 engram.md
 
+# Colab bootstrap: generated notebook state, build staging and upload bundle
+colab/.cell_state.json
+colab/gpu-build/context/
+colab/gpu-build/out/
+colab/pcnl-gpu-colab.tar.gz
+
 # The macro-expanded Metamath dump: 523 MB, GitHub rejects any commit
 # carrying it (GH001, 100 MB limit) — it is a build artifact of set.mm and
 # stays on disk, out of history.

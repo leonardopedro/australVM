@@ -76,6 +76,10 @@ fn identity_of(bytes: &[u8]) -> Result<Identity, String> {
 pub struct PinnedImage {
     path: PathBuf,
     file: std::fs::File,
+    /// The digest of the bytes read through this descriptor. Recorded at open
+    /// so a consumer can name the exact image it holds without re-reading the
+    /// path, which may already point at a different file.
+    sha256: String,
 }
 
 impl PinnedImage {
@@ -107,12 +111,18 @@ impl PinnedImage {
         Ok(Self {
             path: path.to_path_buf(),
             file,
+            sha256: identity.sha256,
         })
     }
 
     /// The name this image was opened from, for `DT_NEEDED` and reports.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The sha256 of the bytes this descriptor holds.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
 
     /// The descriptor the mapping goes through. Only Unix has one; other

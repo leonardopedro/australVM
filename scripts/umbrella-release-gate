@@ -12,8 +12,11 @@ The gate is the conjunction the plan's item 3 names, measured from one
   5. the relocatable package works: a prefix built by `scripts/install-umbrella`
      is moved, its `doctor` finds every piece under the new location, and the
      moved driver runs the Demo module from outside the checkout (a provider
-     copied beside it) with the measured result. The installed driver also
-     refuses a usage error and a missing entry cleanly, and leaves no
+     copied beside it) with the measured result. The moved driver also emits
+     a bundle manifest and signs it into a D24 claim, which the checkout's
+     `avm-pkg claim verify` CLI accepts when `avm-pkg` is built (an absent
+     `avm-pkg` is not measured, like the cell build). The installed driver
+     also refuses a usage error and a missing entry cleanly, and leaves no
      `umbrella-*` scratch entry in its private `TMPDIR`.
 
 A required case's explained gap is a failure here even when `--strict` would
@@ -38,6 +41,7 @@ Exit: 0 all requirements hold, 1 a requirement failed, 2 usage/read error.
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
@@ -191,7 +195,7 @@ def verify_package(t):
     """Return the failures for one measured package transcript.
 
     The transcript is a dict so `--selftest` can perturb each measured fact:
-    install/doctor/demo/usage/entry exit statuses, the two stdout streams, a
+    install/doctor/demo/usage/entry/claim exit statuses, the stdout streams, a
     list of leftover `umbrella-*` scratch entries, and the staged prefix path.
     """
     failures = []
@@ -228,6 +232,89 @@ def verify_package(t):
             "the installed run left scratch entries behind: %s"
             % ", ".join(t["leftovers"])
         )
+    if not t.get("bad_abi_replaced"):
+        failures.append(
+            "the package check could not build its wrong-ABI adapter-runtime control"
+        )
+    else:
+        if t.get("bad_abi_rc") == 0:
+            failures.append(
+                "a prefix whose adapter runtime exports another scalar ABI did not fail doctor"
+            )
+        bad = _last_json(t.get("bad_abi_stdout", ""))
+        if not bad or bad.get("event") != "doctor" or bad.get("ok") is not False:
+            failures.append(
+                "the wrong-ABI prefix's doctor did not report `ok: false`"
+            )
+        abi = next(
+            (
+                c
+                for c in (bad or {}).get("checks", [])
+                if c.get("name") == "abi-on-disk"
+            ),
+            None,
+        )
+        detail = (abi or {}).get("detail", "")
+        if not abi or abi.get("ok") is not False or "exports scalar ABI 9" not in detail:
+            failures.append(
+                "the wrong-ABI prefix's doctor did not name the on-disk scalar ABI mismatch"
+            )
+    if not t.get("staged_rscrate"):
+        failures.append(
+            "the moved prefix has no share/umbrella/rscrate provider crate"
+        )
+    if t.get("claim_rc") != 0:
+        failures.append("the moved prefix's signed claim run exited %s" % t.get("claim_rc"))
+    elif not (t.get("bundle_emitted") and t.get("claim_written")):
+        failures.append(
+            "the moved prefix's project run did not emit both the bundle manifest and its claim envelope"
+        )
+    if t.get("claim_rc") == 0 and t.get("bundle_emitted"):
+        if t.get("second_root_rc") != 0:
+            failures.append(
+                "the moved prefix's second-root claim run exited %s"
+                % t.get("second_root_rc")
+            )
+        elif not t.get("claim_identity_stable"):
+            failures.append(
+                "the same project in a second root emitted a different normalized bundle identity"
+            )
+    if t.get("claim_cli_rc") is not None:
+        if t.get("claim_cli_rc") != 0:
+            failures.append(
+                "the avm-pkg claim verify CLI refused the umbrella claim (exit %s)"
+                % t.get("claim_cli_rc")
+            )
+        verified = _last_json(t.get("claim_cli_stdout", ""))
+        if not verified or not verified.get("verified"):
+            failures.append(
+                "the avm-pkg claim verify CLI did not report the umbrella claim verified"
+            )
+        if not t.get("claim_payload_matches"):
+            failures.append(
+                "the avm-pkg claim verify CLI extracted a payload that differs from the emitted bundle manifest"
+            )
+    doctor_checks = (doctor or {}).get("checks", [])
+    for cell in t.get("staged_cells", []):
+        expected = os.path.join(t.get("moved_prefix", ""), "share", "umbrella", "cells", cell)
+        found = next((c for c in doctor_checks if c.get("name") == "cells"), None)
+        detail = (found or {}).get("detail", "")
+        if not found or expected not in detail:
+            failures.append(
+                "the moved prefix's doctor did not report the staged cell at %s" % expected
+            )
+    for helper, check_name in (("cps_worker", "cps-worker"), ("cps2cell", "cps2cell")):
+        if helper not in t.get("staged_helpers", []):
+            continue
+        expected = os.path.join(t.get("moved_prefix", ""), "bin", helper)
+        found = next(
+            (c for c in doctor_checks if c.get("name") == check_name), None
+        )
+        if not found or found.get("detail") != expected:
+            failures.append(
+                "the moved prefix's doctor did not report %s at %s"
+                % (check_name, expected)
+            )
     return failures
 
 
@@ -236,6 +323,16 @@ def _first_file(candidates):
         if candidate and os.path.isfile(candidate):
             return candidate
     return None
+
+
+def _avm_pkg():
+    return _first_file(
+        [
+            os.environ.get("AVM_PKG_BIN"),
+            os.path.join(ROOT, "safestos", "pkg", "target", "release", "avm-pkg"),
+            os.path.join(ROOT, "safestos", "pkg", "target", "debug", "avm-pkg"),
+        ]
+    )
 
 
 def _adapter_rlib():
@@ -260,6 +357,84 @@ def _adapter_rlib():
     if not found:
         return None
     return max(found, key=os.path.getmtime)
+
+
+def _build_cell(work, avocado_austral, cps2cell):
+    """Build a real signed `.avm` cell with the checkout's own toolchain.
+
+    Returns `(path, error)`: `(None, None)` when `avm-pkg` is not built (the
+    cell is optional, like the helpers), and `(None, message)` when the
+    toolchain is present but the build failed.
+    """
+    avm_pkg = _avm_pkg()
+    if not avm_pkg:
+        return None, None
+    if not cps2cell:
+        return None, "avm-pkg is built but cps2cell is missing (run: make bridge)"
+    source = os.path.join(ROOT, "examples", "cps-worker-cell", "Constant.aum")
+    digest = hashlib.sha256(open(source, "rb").read()).hexdigest()
+    plan = os.path.join(work, "plan.json")
+    with open(plan, "w") as handle:
+        json.dump(
+            {
+                "derivations": [
+                    {
+                        "name": "constant",
+                        "version": "1.0.0",
+                        "builder_symbol": "austral.translate",
+                        "dependencies": [],
+                        "sources": [digest],
+                        "env_vars": [],
+                        "totality": "proven",
+                    }
+                ]
+            },
+            handle,
+        )
+    cell = os.path.join(work, "constant.avm")
+    env = dict(os.environ)
+    release = os.path.join(ROOT, "safestos", "cranelift", "target", "release")
+    env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        [ROOT, release] + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else [])
+    )
+    build = subprocess.run(
+        [
+            avm_pkg,
+            "--store",
+            os.path.join(work, "store"),
+            "--prefix",
+            os.path.join(work, "cell-prefix"),
+            "build",
+            source,
+            "--plan",
+            plan,
+            "--for",
+            "constant",
+            "--name",
+            "constant",
+            "--version",
+            "1.0.0",
+            "--sign",
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "-o",
+            cell,
+            "--austral",
+            avocado_austral,
+            "--cps2cell",
+            cps2cell,
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=300,
+    )
+    if build.returncode != 0 or not os.path.isfile(cell):
+        return None, "avm-pkg build exited %s: %s" % (
+            build.returncode,
+            (build.stderr or build.stdout).strip()[-400:],
+        )
+    return cell, None
 
 
 def package_check():
@@ -291,6 +466,22 @@ def package_check():
         ]
     )
     rlib = _adapter_rlib()
+    cps_worker = _first_file(
+        [
+            os.environ.get("CPS_WORKER_BIN"),
+            os.path.join(ROOT, "safestos", "cranelift", "target", "release", "cps_worker"),
+            os.path.join(ROOT, "safestos", "cranelift", "target", "debug", "cps_worker"),
+            os.path.join(ROOT, "cps_worker"),
+        ]
+    )
+    cps2cell = _first_file(
+        [
+            os.environ.get("CPS2CELL_BIN"),
+            os.path.join(ROOT, "safestos", "cranelift", "target", "release", "cps2cell"),
+            os.path.join(ROOT, "safestos", "cranelift", "target", "debug", "cps2cell"),
+            os.path.join(ROOT, "cps2cell"),
+        ]
+    )
     missing = [
         name
         for name, path in (
@@ -315,25 +506,42 @@ def package_check():
     moved = os.path.join(root, "relocated", "prefix")
     project = os.path.join(root, "project")
     tmp = os.path.join(root, "tmp")
+    cache = os.path.join(root, "cache")
+    work = os.path.join(root, "cell-work")
     try:
         os.makedirs(os.path.dirname(moved))
         os.makedirs(project)
         os.makedirs(tmp)
+        os.makedirs(cache)
+        os.makedirs(work)
+        cell, cell_error = _build_cell(work, austral, cps2cell)
+        if cell_error:
+            return [cell_error], "package: cell build failed"
+        install_args = [
+            "bash",
+            os.path.join(ROOT, "scripts", "install-umbrella"),
+            "--prefix",
+            staged,
+            "--umbrella",
+            umbrella,
+            "--austral",
+            austral,
+            "--bridge",
+            bridge,
+            "--adapter-rt",
+            rlib,
+        ]
+        staged_helpers = []
+        if cps_worker:
+            install_args.extend(["--cps-worker", cps_worker])
+            staged_helpers.append("cps_worker")
+        if cps2cell:
+            install_args.extend(["--cps2cell", cps2cell])
+            staged_helpers.append("cps2cell")
+        if cell:
+            install_args.extend(["--cell", cell])
         install = subprocess.run(
-            [
-                "bash",
-                os.path.join(ROOT, "scripts", "install-umbrella"),
-                "--prefix",
-                staged,
-                "--umbrella",
-                umbrella,
-                "--austral",
-                austral,
-                "--bridge",
-                bridge,
-                "--adapter-rt",
-                rlib,
-            ],
+            install_args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -344,13 +552,49 @@ def package_check():
                 "package: install failed",
             )
         os.rename(staged, moved)
+        # PKG02's on-disk half: a second prefix whose adapter runtime names
+        # scalar ABI 9 (same-length byte rewrite, so the ELF is still valid)
+        # must make doctor exit non-zero and name the mismatch.
+        original = open(rlib, "rb").read()
+        bad_bytes = original.replace(b"au_scalar_abi_v1", b"au_scalar_abi_v9")
+        bad_rt = os.path.join(work, "libavm_adapter_rt_bad_abi.rlib")
+        bad_prefix = os.path.join(root, "stage-bad-abi")
+        bad_abi_replaced = b"au_scalar_abi_v9" in bad_bytes
+        if bad_abi_replaced:
+            with open(bad_rt, "wb") as handle:
+                handle.write(bad_bytes)
+            bad_install = subprocess.run(
+                [
+                    "bash",
+                    os.path.join(ROOT, "scripts", "install-umbrella"),
+                    "--prefix",
+                    bad_prefix,
+                    "--umbrella",
+                    umbrella,
+                    "--austral",
+                    austral,
+                    "--bridge",
+                    bridge,
+                    "--adapter-rt",
+                    bad_rt,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if bad_install.returncode != 0:
+                return (
+                    [
+                        "the wrong-ABI prefix install exited %s: %s"
+                        % (bad_install.returncode, bad_install.stderr.strip())
+                    ],
+                    "package: wrong-ABI install failed",
+                )
         shutil.copy2(os.path.join(ROOT, "umbrella", "modules", "Demo.aum"), project)
         shutil.copy2(os.path.join(ROOT, "umbrella", "module.toml"), project)
-        shutil.copytree(
-            os.path.join(ROOT, "umbrella", "modules", "rscrate"),
-            os.path.join(project, "rscrate"),
-            ignore=shutil.ignore_patterns("target"),
-        )
+        # No `rscrate` beside the project: the driver must resolve the default
+        # provider from the moved prefix's `share/umbrella/rscrate`.
+        staged_rscrate = os.path.join(moved, "share", "umbrella", "rscrate", "Cargo.toml")
 
         env = dict(os.environ)
         for name in (
@@ -375,25 +619,210 @@ def package_check():
             )
 
         doctor = run(["--json", "doctor"], moved)
+        bad_doctor = (
+            subprocess.run(
+                [os.path.join(bad_prefix, "bin", "umbrella"), "--json", "doctor"],
+                cwd=bad_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            if bad_abi_replaced
+            else None
+        )
         demo = run(
             [
                 "--json",
+                "--cache-dir",
+                cache,
                 "--manifest",
                 "module.toml",
-                "--cratedir",
-                "rscrate",
                 "Demo.aum",
             ],
             project,
         )
+        # U25/D24: the Demo run leaves its provider pinned under the cache, so a
+        # second run from a project document can emit and sign the claim over
+        # the real bundle manifest without a second cargo build.
+        demo_provider = None
+        for line in demo.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if event.get("event") == "artifact" and event.get("provider"):
+                demo_provider = event["provider"]
+        bundle = os.path.join(project, "bundle.json")
+        claim_path = os.path.join(project, "bundle.claim")
+        claim_seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        claim_epoch = 3
+        claim_issued = 1765800000
+        claim_project = os.path.join(project, "project.json")
+        project_document = None
+        if demo_provider and os.path.isfile(demo_provider.get("path", "")):
+            lock_path = os.path.join(
+                moved, "share", "umbrella", "rscrate", "Cargo.lock"
+            )
+            lock_sha = (
+                hashlib.sha256(open(lock_path, "rb").read()).hexdigest()
+                if os.path.isfile(lock_path)
+                else "0" * 64
+            )
+            project_document = {
+                "schema": 1,
+                "profile": "dev",
+                "module": {"name": "Demo", "sources": ["Demo.aum"]},
+                "build": {"allowed": False},
+                "load": {"allowed": True, "providers": [demo_provider["path"]]},
+                "grants": [{"symbol": "rs_demo_checksum__adapter"}],
+                "trusted": {
+                    "lock_sha256": lock_sha,
+                    "library_sha256": demo_provider["sha256"],
+                    "exports": ["rs_demo_checksum"],
+                },
+            }
+            with open(claim_project, "w") as handle:
+                json.dump(project_document, handle)
+        claim_run = None
+        if project_document is not None:
+            claim_run = run(
+                [
+                    "--json",
+                    "--cache-dir",
+                    cache,
+                    "--project",
+                    "project.json",
+                    "--entry",
+                    "compute",
+                    "--expect",
+                    str(DEMO_RESULT),
+                    "--emit-bundle-manifest",
+                    "bundle.json",
+                    "--claim-out",
+                    "bundle.claim",
+                    "--claim-seed",
+                    claim_seed,
+                    "--claim-epoch",
+                    str(claim_epoch),
+                    "--claim-issued-unix",
+                    str(claim_issued),
+                    "Demo.aum",
+                ],
+                project,
+            )
+        # PKG03: the same project tree in another root must give the same
+        # normalized bundle identity. The second copy names its project and
+        # source absolutely from a different working directory, so an identity
+        # that embedded the root path would differ here.
+        other_project = os.path.join(root, "other-root", "deeper", "project")
+        os.makedirs(other_project)
+        shutil.copy2(
+            os.path.join(ROOT, "umbrella", "modules", "Demo.aum"), other_project
+        )
+        second_run = None
+        claim_identity_stable = False
+        if project_document is not None:
+            shutil.copy2(claim_project, os.path.join(other_project, "project.json"))
+            second_bundle = os.path.join(work, "bundle-second-root.json")
+            second_run = run(
+                [
+                    "--json",
+                    "--cache-dir",
+                    cache,
+                    "--project",
+                    os.path.join(other_project, "project.json"),
+                    "--entry",
+                    "compute",
+                    "--expect",
+                    str(DEMO_RESULT),
+                    "--emit-bundle-manifest",
+                    second_bundle,
+                    os.path.join(other_project, "Demo.aum"),
+                ],
+                moved,
+            )
+            if (
+                second_run.returncode == 0
+                and os.path.isfile(second_bundle)
+                and os.path.isfile(bundle)
+            ):
+                claim_identity_stable = open(second_bundle, "rb").read() == open(
+                    bundle, "rb"
+                ).read()
+        claim_cli_rc = None
+        claim_cli_stdout = ""
+        claim_payload_matches = False
+        avm_pkg = _avm_pkg()
+        if avm_pkg and os.path.isfile(bundle) and os.path.isfile(claim_path):
+            reference_claim = os.path.join(work, "reference.claim")
+            extracted = os.path.join(work, "extracted.bundle.json")
+            reference = subprocess.run(
+                [
+                    avm_pkg,
+                    "claim",
+                    "sign",
+                    "--bundle",
+                    bundle,
+                    "--sign",
+                    claim_seed,
+                    "--epoch",
+                    str(claim_epoch),
+                    "--issued-unix",
+                    str(claim_issued),
+                    "--claim-out",
+                    reference_claim,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=120,
+            )
+            reference_json = _last_json(reference.stdout) if reference.returncode == 0 else None
+            pubkey = (reference_json or {}).get("pubkey")
+            if reference.returncode != 0 or not pubkey:
+                claim_cli_rc = reference.returncode if reference.returncode != 0 else 1
+                claim_cli_stdout = reference.stdout
+            else:
+                verified = subprocess.run(
+                    [
+                        avm_pkg,
+                        "claim",
+                        "verify",
+                        "--claim",
+                        claim_path,
+                        "--trust",
+                        pubkey,
+                        "--now",
+                        str(claim_issued),
+                        "--epoch",
+                        str(claim_epoch),
+                        "--max-age",
+                        "60",
+                        "--payload-out",
+                        extracted,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=120,
+                )
+                claim_cli_rc = verified.returncode
+                claim_cli_stdout = verified.stdout
+                if verified.returncode == 0 and os.path.isfile(extracted):
+                    claim_payload_matches = open(extracted, "rb").read() == open(
+                        bundle, "rb"
+                    ).read()
         usage = run(["--json", "--no-such-flag"], project)
         entry = run(
             [
                 "--json",
                 "--manifest",
                 "module.toml",
-                "--cratedir",
-                "rscrate",
                 "--entry",
                 "no_such_entry",
                 "Demo.aum",
@@ -414,8 +843,25 @@ def package_check():
             "usage_stdout": usage.stdout,
             "entry_rc": entry.returncode,
             "entry_stdout": entry.stdout,
+            "claim_rc": claim_run.returncode if claim_run is not None else None,
+            "claim_stderr": claim_run.stderr if claim_run is not None else "",
+            "bundle_emitted": os.path.isfile(bundle),
+            "claim_written": os.path.isfile(claim_path),
+            "second_root_rc": second_run.returncode if second_run is not None else None,
+            "second_root_stderr": second_run.stderr if second_run is not None else "",
+            "claim_identity_stable": claim_identity_stable,
+            "claim_cli_rc": claim_cli_rc,
+            "claim_cli_stdout": claim_cli_stdout,
+            "claim_payload_matches": claim_payload_matches,
             "leftovers": leftovers,
             "staged_path": staged,
+            "staged_helpers": staged_helpers,
+            "moved_prefix": moved,
+            "staged_rscrate": os.path.isfile(staged_rscrate),
+            "staged_cells": [os.path.basename(cell)] if cell else [],
+            "bad_abi_replaced": bad_abi_replaced,
+            "bad_abi_rc": bad_doctor.returncode if bad_doctor else None,
+            "bad_abi_stdout": bad_doctor.stdout if bad_doctor else "",
         }
         failures = verify_package(transcript)
         summary = (
@@ -601,8 +1047,34 @@ def selftest():
             "usage_stdout": "",
             "entry_rc": 1,
             "entry_stdout": '{"event":"error","message":"no such entry"}',
+            "claim_rc": 0,
+            "claim_stderr": "",
+            "bundle_emitted": True,
+            "claim_written": True,
+            "second_root_rc": 0,
+            "second_root_stderr": "",
+            "claim_identity_stable": True,
+            "claim_cli_rc": 0,
+            "claim_cli_stdout": '{"verified":"bundle.claim","epoch":3}',
+            "claim_payload_matches": True,
             "leftovers": [],
             "staged_path": "/scratch/stage",
+            "staged_rscrate": True,
+            "bad_abi_replaced": True,
+            "bad_abi_rc": 1,
+            "bad_abi_stdout": json.dumps(
+                {
+                    "event": "doctor",
+                    "ok": False,
+                    "checks": [
+                        {
+                            "name": "abi-on-disk",
+                            "ok": False,
+                            "detail": "adapter runtime /prefix/lib/libavm_adapter_rt.rlib exports scalar ABI 9",
+                        }
+                    ],
+                }
+            ),
         }
 
     def package_mutated(**changes):
@@ -636,6 +1108,134 @@ def selftest():
         (
             "a run that leaves scratch entries is red",
             bool(package_mutated(leftovers=["umbrella-provider-pin-1"])),
+        )
+    )
+    checks.append(
+        (
+            "a moved prefix without its provider crate is red",
+            bool(package_mutated(staged_rscrate=False)),
+        )
+    )
+
+    def good_helpers_package():
+        transcript = good_package()
+        transcript["staged_helpers"] = ["cps_worker", "cps2cell"]
+        transcript["moved_prefix"] = "/moved/prefix"
+        transcript["doctor_stdout"] = json.dumps(
+            {
+                "event": "doctor",
+                "ok": True,
+                "checks": [
+                    {"name": "cps-worker", "detail": "/moved/prefix/bin/cps_worker"},
+                    {"name": "cps2cell", "detail": "/moved/prefix/bin/cps2cell"},
+                ],
+            }
+        )
+        return transcript
+
+    checks.append(
+        ("a package with both cell helpers passes", verify_package(good_helpers_package()) == [])
+    )
+    helpers_missing = good_helpers_package()
+    helpers_missing["doctor_stdout"] = json.dumps(
+        {"event": "doctor", "ok": True, "checks": []}
+    )
+    checks.append(
+        (
+            "a moved prefix whose doctor cannot find a staged helper is red",
+            bool(verify_package(helpers_missing)),
+        )
+    )
+
+    def good_cell_package():
+        transcript = good_package()
+        transcript["staged_cells"] = ["constant.avm"]
+        transcript["moved_prefix"] = "/moved/prefix"
+        transcript["doctor_stdout"] = json.dumps(
+            {
+                "event": "doctor",
+                "ok": True,
+                "checks": [
+                    {
+                        "name": "cells",
+                        "detail": "/moved/prefix/share/umbrella/cells/constant.avm (v3)",
+                    }
+                ],
+            }
+        )
+        return transcript
+
+    checks.append(
+        ("a package with a staged cell passes", verify_package(good_cell_package()) == [])
+    )
+    cell_missing = good_cell_package()
+    cell_missing["doctor_stdout"] = json.dumps(
+        {"event": "doctor", "ok": True, "checks": []}
+    )
+    checks.append(
+        (
+            "a moved prefix whose doctor omits a staged cell is red",
+            bool(verify_package(cell_missing)),
+        )
+    )
+    checks.append(
+        (
+            "a wrong-ABI prefix whose doctor exits 0 is red",
+            bool(package_mutated(bad_abi_rc=0)),
+        )
+    )
+    checks.append(
+        (
+            "a signed claim run that fails is red",
+            bool(package_mutated(claim_rc=1)),
+        )
+    )
+    checks.append(
+        (
+            "a bundle manifest without its claim envelope is red",
+            bool(package_mutated(claim_written=False)),
+        )
+    )
+    checks.append(
+        (
+            "a claim the avm-pkg CLI refuses is red",
+            bool(package_mutated(claim_cli_rc=1)),
+        )
+    )
+    checks.append(
+        (
+            "a claim the avm-pkg CLI does not report verified is red",
+            bool(package_mutated(claim_cli_stdout='{"refused":"bad signature"}')),
+        )
+    )
+    checks.append(
+        (
+            "a verified claim whose payload differs from the bundle is red",
+            bool(package_mutated(claim_payload_matches=False)),
+        )
+    )
+    checks.append(
+        (
+            "a second-root claim run that fails is red",
+            bool(package_mutated(second_root_rc=1)),
+        )
+    )
+    checks.append(
+        (
+            "a second root that emits another bundle identity is red",
+            bool(package_mutated(claim_identity_stable=False)),
+        )
+    )
+    checks.append(
+        (
+            "a wrong-ABI prefix whose doctor does not name the mismatch is red",
+            bool(
+                package_mutated(
+                    bad_abi_stdout=json.dumps(
+                        {"event": "doctor", "ok": False, "checks": []}
+                    )
+                )
+            ),
         )
     )
 
