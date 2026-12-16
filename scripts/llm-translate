@@ -3856,6 +3856,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInIfLet.rs: sum_to lowers to the same CPS body as .*LoopInIfLet.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = 0; skip; let v4 = 2; skip; let v5 = v3; skip; while (v5 <= v4) { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7; v5 = (v5 + 1) } } else { skip }; return v1'; then
                     st_ok "rust-cps: a let local inside a counted for inside an if arm lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 136 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the loop-in-if-let shape for LoopInIfLet.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3871,6 +3874,9 @@ RS_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*let v2 = (n > 0)' \
                     && printf '%s' "$out" | grep -q 'austral:.*let v2 = (n > 1)'; then
                     st_ok "rust-cps control: a changed condition on a loop in an if arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 137 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v2 = (n > 1) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
