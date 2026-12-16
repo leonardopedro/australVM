@@ -3494,7 +3494,7 @@ binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austr
 65, 68, 69, 73, 74, 80, 81, 87, 90, 93, 96, 99 and 102 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
 needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose); with
-the 2026-12-16 `../unfer` main, rows 75–79, 82–86 and 94–95 report `[gap]` because
+the 2026-12-16 `../unfer` main, rows 75–79, 82–86, 94–95 and 97–98 report `[gap]` because
 `logos rust-cps` lowers a statement `if` to `__if_expr` and refuses `if`, `&&`,
 `||` and `!` in the Rust fragment:
 
