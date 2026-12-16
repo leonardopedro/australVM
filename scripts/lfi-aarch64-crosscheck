@@ -531,6 +531,24 @@ disassemble() {
             # `index`, `psel`). Their destination is a vector or predicate
             # register (or the FFR for `setffr`), so the copy map stays live.
             if ($(k + 1) ~ /^[zp][0-9]+/ || m == "setffr") tracked = 1
+            # SIMD/FP non-memory forms: the moves and conversions that write a
+            # general-purpose register (`umov`, `smov`, `fmov` to GPR, the
+            # `fcvt*` to integer forms including the fixed-point ones, and
+            # `fjcvtzs`) clear only their destination register, and the other
+            # SIMD/FP data-processing forms write no general-purpose register
+            # (their destination is a vector or FP register; a GPR operand they
+            # read is handled by the vector-move check above). The `mov`
+            # spelling of `umov` is only a GPR write when its second operand is
+            # a vector register, so an integer `mov` stays with the copy rules.
+            if ($(k + 1) ~ /^([xw][0-9]+|xzr|wzr),?$/ &&
+                (m ~ /^(umov|smov|fcvt(ns|nu|as|au|ps|pu|ms|mu|zs|zu)|fjcvtzs)$/ ||
+                 m == "fmov" ||
+                 (m == "mov" && $(k + 2) ~ /^v[0-9]+/))) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            if ($(k + 1) ~ /^[vqdshb][0-9]+/) tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.

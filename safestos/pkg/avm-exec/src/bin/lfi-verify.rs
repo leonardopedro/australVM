@@ -871,6 +871,78 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-simd-vector-arithmetic",
+            "aarch64",
+            // mov x5, x21; add v0.4s, v0.4s, v1.4s; br x5 (writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x4EA1_8400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-scalar-fp-form",
+            "aarch64",
+            // mov x5, x21; fadd d0, d1, d2; br x5 (writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x1E62_2820, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-to-gpr-move",
+            "aarch64",
+            // mov x5, x21; mov x6, v0.d[0] (umov writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x4E08_3C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-to-gpr-move-write",
+            "aarch64",
+            // mov x5, x21; mov x5, v0.d[0] (the move overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x4E08_3C25, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-fp-to-gpr-conversion",
+            "aarch64",
+            // mov x5, x21; fcvtzs x6, d1 (writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E78_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-fp-to-gpr-conversion-write",
+            "aarch64",
+            // mov x5, x21; fcvtzs x5, d1 (the conversion overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E78_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-fixed-point-conversion",
+            "aarch64",
+            // mov x5, x21; fcvtzs x6, d1, #8 (writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E58_E026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-fixed-point-conversion-write",
+            "aarch64",
+            // mov x5, x21; fcvtzs x5, d1, #8 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E58_E025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

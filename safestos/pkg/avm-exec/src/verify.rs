@@ -1013,6 +1013,45 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // SIMD/FP data processing (bits 28..25 = 0111 or 1111, so bits 27..25 = 111): the forms that
+    // move a vector element or convert an FP value into a general-purpose
+    // register write bits 4:0 and are decoded first. These are the advanced
+    // SIMD copy forms (`umov`, `smov` and the `mov` alias; fixed bits
+    // 0xBFE0_FC00 give 0x0E00_3C00 or 0x0E00_2C00), the scalar FP one-source
+    // class (`0x7F20_FC00 == 0x1E20_0000`) with a general-register destination
+    // opcode (`fcvt*` to integer, `fmov` to GPR and `fjcvtzs`), and the
+    // fixed-point conversion class (`0x7F20_0000 == 0x1E00_0000`) when it
+    // converts toward zero into an integer (`fcvtzs`/`fcvtzu`, opcode 0x18 or
+    // 0x19). Register 31 is the zero register in each of them. Every other
+    // form in the group writes vector, predicate or FP registers or flags, and
+    // no general-purpose register — including the forms that read one (`dup`,
+    // `ins`, `scvtf`, ...), so a copy in a general register stays live across
+    // them.
+    let simd_gpr_write = word & 0xBFE0_FC00 == 0x0E00_3C00
+        || word & 0xBFE0_FC00 == 0x0E00_2C00
+        || (word & 0x7F20_FC00 == 0x1E20_0000
+            && matches!(
+                (word >> 16) & 0x1F,
+                0x00 | 0x01 | 0x04 | 0x05 | 0x06 | 0x08 | 0x09 | 0x0E | 0x10 | 0x11 | 0x18 | 0x19 | 0x1E
+            ))
+        || (word & 0x7F20_0000 == 0x1E00_0000
+            && matches!((word >> 16) & 0x1F, 0x18 | 0x19));
+    if simd_gpr_write {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << dst,
+                store: false,
+            }
+        });
+    }
+    if word & 0x0E00_0000 == 0x0E00_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: false,
+        });
+    }
     // SVE non-memory scalar forms that write a general-purpose register: the
     // vector-length count, scalar increment/decrement and saturating families,
     // the predicate count and first/last-element forms, and the vector-length
@@ -2346,12 +2385,11 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `add v0.4s, v0.4s, v1.4s` (SIMD/FP vector
-        // arithmetic, still undecoded); `br x5`: the word is not decoded, so
-        // the whole state is dropped and the branch is admitted. The scalar,
-        // SIMD/FP load/store and SVE forms the pass decodes are covered by
-        // `a_copy_survives_an_unrelated_load_or_store`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0x4EA1_8400, 0xD61F_00A0];
+        // `mov x5, x21`; the permanently undefined word `0x0000_0000`; `br
+        // x5`: the word is not decoded, so the whole state is dropped and the
+        // branch is admitted. The scalar, SIMD/FP and SVE forms the pass
+        // decodes are covered by `a_copy_survives_an_unrelated_load_or_store`.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x0000_0000, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -2442,6 +2480,14 @@ mod tests {
             0xA400_E000,    // ldnt1b {z0.b}, p0/z, [x0]
             0xE410_E020,    // stnt1b {z0.b}, p0, [x1]
             0x85C0_0000,    // prfb pldl1keep, p0, [x0]
+            0x4EA1_8400,    // add v0.4s, v0.4s, v1.4s
+            0x1E62_2820,    // fadd d0, d1, d2
+            0x0E04_3C26,    // mov w6, v1.s[0] (umov writes w6)
+            0x4E08_3C26,    // mov x6, v1.d[0] (umov writes x6)
+            0x0E01_2C26,    // smov w6, v1.b[0]
+            0x1E26_0026,    // fmov w6, s1
+            0x9E78_0026,    // fcvtzs x6, d1
+            0x9E58_E026,    // fcvtzs x6, d1, #8
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2571,6 +2617,12 @@ mod tests {
             0x0467_5025,    // addpl x5, x7, #1
             0x04BF_5085,    // rdvl x5, #4
             0x04BF_58C5,    // rdsvl x5, #6
+            0x0E04_3C25,    // mov w5, v1.s[0]: writes the copy's register
+            0x4E08_3C25,    // mov x5, v1.d[0]: writes the copy's register
+            0x0E01_2C25,    // smov w5, v1.b[0]
+            0x1E26_0025,    // fmov w5, s1
+            0x9E78_0025,    // fcvtzs x5, d1
+            0x9E58_E025,    // fcvtzs x5, d1, #8
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(
