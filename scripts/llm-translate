@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Ninety-nine rows, each a property of the loop rather than of a model: a missing
+# One hundred and two rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1702,8 +1702,10 @@ cmd_behaviour() {
 # counted `for` loops in sequence (the lowering, a changed bound control, and
 # the behavioural gate), and an `if` inside the inner loop of a nested counted
 # `for` (the lowering, a changed condition control, and the behavioural gate),
-# and a counted `for` inside an `if` arm (the lowering, a changed bound control,
-# and the behavioural gate).
+# a counted `for` inside an `if` arm (the lowering, a changed bound control, and
+# the behavioural gate), and a Bool `&&` condition in an `if`/`else` inside a
+# counted loop (the lowering, a changed condition control, and the behavioural
+# gate).
 
 SELFTEST_FAIL=0
 
@@ -1759,6 +1761,8 @@ cmd_selftest() {
     local nested_if_ref="$fixtures/NestedLoopIf.aum"
     local loop_in_if_rust="$fixtures/LoopInIf.rs"
     local loop_in_if_ref="$fixtures/LoopInIf.aum"
+    local loop_bool_if_rust="$fixtures/LoopBoolIf.rs"
+    local loop_bool_if_ref="$fixtures/LoopBoolIf.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1815,6 +1819,8 @@ cmd_selftest() {
     [ -r "$nested_if_ref" ] || die 2 "missing fixture: $nested_if_ref"
     [ -r "$loop_in_if_rust" ] || die 2 "missing fixture: $loop_in_if_rust"
     [ -r "$loop_in_if_ref" ] || die 2 "missing fixture: $loop_in_if_ref"
+    [ -r "$loop_bool_if_rust" ] || die 2 "missing fixture: $loop_bool_if_rust"
+    [ -r "$loop_bool_if_ref" ] || die 2 "missing fixture: $loop_bool_if_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -2745,6 +2751,19 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 102. M3 behavioural gate for a Bool `&&` condition in an `if`/`else`
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_bool_if_rust" --austral "$loop_bool_if_ref" --function sum_to \
+            --inputs "0;4;20" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopBoolIf.rs: sum_to agrees on 3 input(s): 0 => 3; 4 => 12; 20 => 3;'; then
+            st_ok "behaviour: a Bool && condition in an if/else inside a loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the three outputs for LoopBoolIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 81. M3 behavioural gate with both arms of the `if` inside the loop.
         out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
             --inputs "0;4" 2>&1)
@@ -2916,9 +2935,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95 and 97-98 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98 and 100-101 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95 and 97-98 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98 and 100-101 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -3254,6 +3273,32 @@ RS_EOF
                     st_ok "rust-cps control: a changed bound inside the if arm is reported different, with both bodies shown"
                 else
                     st_no "rust-cps control: expected exit 1 naming let v4 = 3 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 100. M3 `rust-cps`: a Bool `&&` condition in an `if`/`else`
+                #      inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_bool_if_rust" --austral "$loop_bool_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopBoolIf.rs: sum_to lowers to the same CPS body as .*LoopBoolIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = ((n > 0) && (n < 10)); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a Bool && condition in an if/else inside a counted loop lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-bool-if shape for LoopBoolIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 101. The loop-bool-if control: a changed condition (`n < 5`) in
+                #      the reference is a different CPS body.
+                sed 's/(n < 10)/(n < 5)/' "$loop_bool_if_ref" > "$tmp/loop-bool-if-5.aum"
+                out=$("$SELF" rust-cps --rust "$loop_bool_if_rust" --austral "$tmp/loop-bool-if-5.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopBoolIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*((n > 0) && (n < 10))' \
+                    && printf '%s' "$out" | grep -q 'austral:.*((n > 0) && (n < 5))'; then
+                    st_ok "rust-cps control: a changed Bool condition inside the loop is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming ((n > 0) && (n < 5)) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
