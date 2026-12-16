@@ -37,6 +37,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run` and the behavioural gate (`true`/`false` input tokens) |
+| `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
 | `BoolParam.rs` | the G12.7 `bool`-parameter check: the reader counts it as a bool parameter instead of dropping it |
 | `U8Param.rs` | the G12.7 control: a `u8` parameter the MIR reader must refuse as `parameter` |
@@ -178,7 +179,9 @@ or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `tuple`, and `(i64, bool)` refused with its type named. Rows 36 and 37 pin
 M2's `&mut i64` parameter: `BumpMut.rs`'s one `&mut i64` parameter reads as the
 returned `(i64, i64)` pair, with `*x` and `*x = EXPR;` accepted, and
-`MutWrong.rs`'s second `&mut` parameter is refused as `parameter`. The Rust→CoreIR
+`MutWrong.rs`'s second `&mut` parameter is refused as `parameter`. A Bool
+literal on a bool place (`_0 = const true` / `const false`) reads as one
+`bool_const`; `BoolLit.rs` pins it (row 74). The Rust→CoreIR
 lowering in `../unfer/logos` implements the same convention: `*x` reads,
 `*x = EXPR;` rebinds at the top level of the body, the returned pair is
 `(new x, Rust result)`, and a write inside an `if` arm is refused.
@@ -275,6 +278,9 @@ and a `u8` parameter is the refusal control (row 72). Row 73 runs `BoolPick`
 through `run`: the MIR gate reads it in the fragment, the CPS gate verifies it,
 and the logos reference gate is `equivalent` (`rust_front` now lowers `bool`
 parameters and return, and the Austral parser reads the statement `if`).
+Row 74 admits a Bool literal on a bool place in the MIR reader
+(`BoolLit.rs` reads as `cmp_gte, if, bool_const`), naming `const true` and
+`const false` instead of refusing them as an unknown operation.
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -356,7 +362,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: seventy-three rows over the fixtures, no model involved
+# the whole selftest: seventy-four rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and

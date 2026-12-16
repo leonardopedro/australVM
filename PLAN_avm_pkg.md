@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, seventy-three-row
+  shipped the loop and its gates for one fragment (`§12.1b`, seventy-four-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3379,7 +3379,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a seventy-three-row
+`examples/rust-translate/` implement §12.3's loop and pass a seventy-four-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3485,10 +3485,10 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — seventy-three rows, all `[pass]` on this host
+`scripts/llm-translate selftest` — seventy-four rows, all `[pass]` on this host
 (rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67 and 68 need the `../unfer` `logos`
 binary; rows 41–46, 51–53, 58–62 and 67 also need `austral`; rows 47–49, 54–56, 63,
-65, 68, 69 and 73 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
+65, 68, 69, 73 and 74 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
 needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose):
 
@@ -3567,6 +3567,7 @@ on a host without them, and rows 32–33 name an absent one on purpose):
 | 71 | G12.7: a `bool` parameter and return with `switchInt(copy)` (`BoolPick.rs`) reads as `cmp_lt, cmp_gt, if (2 i64 parameter(s), 1 bool parameter(s), bool return)` |
 | 72 | G12.7 parameter control: a `u8` parameter (`U8Param.rs`) is refused as `parameter`, with the header shown |
 | 73 | G12.7 wired into `run`: `BoolPick.rs` reads in the MIR gate (`in_fragment (cmp_lt, cmp_gt, if)`), the CPS gate verifies the candidate, and the logos reference gate is `equivalent (rust_front vs Austral parser)` (Bool parameters and return are lowered, statement `if` is parsed) |
+| 74 | G12.7: a Bool literal (`const true` / `const false`) on a bool place reads as `bool_const` (`BoolLit.rs`: `cmp_gte, if, bool_const` with a `bool` return) |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3625,7 +3626,9 @@ parameter, so `examples/rust-translate/BoolParam.rs` (`x: bool`) passed as `0
 i64 parameter(s)`; a parameter may be `i64`, `bool` (counted as a bool
 parameter, row 16) or one `&mut i64`, and any other type is refused as
 `parameter` — `examples/rust-translate/U8Param.rs` (`x: u8`) is that control
-(row 72). The header's return type has the same rule widened once: it must
+(row 72). A Bool literal is admitted only on a bool place: `_0 = const true`
+or `_N = const false` reads as one `bool_const` (`examples/rust-translate/BoolLit.rs`,
+row 74), so a branch returning `true`/`false` is inside the fragment too. The header's return type has the same rule widened once: it must
 be `i64`, `bool` or M2's returned pair `(i64, i64)` (`&mut T` becomes a
 returned `(T, R)` pair), and `_0 = (copy _N, copy _M)` reads as one `tuple`. A tuple of
 another shape is refused with its type shown — `examples/rust-translate/TupleWrong.rs`

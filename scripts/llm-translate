@@ -974,7 +974,9 @@ cmd_trap() {
 # return type must be `i64`, `bool` or M2's returned pair `(i64, i64)`; any
 # other type — `(i64, bool)` included — is refused with the type shown. A
 # parameter may be `i64`, `bool` (switched by `switchInt(copy _N)` too) or one
-# `&mut i64`; a `u8` parameter is refused as `parameter`. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# `&mut i64`; a `u8` parameter is refused as `parameter`. A `const true` or
+# `const false` assignment is a Bool literal and is admitted only when its
+# destination is a bool place (`bool_const`). A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
 # outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
 # compile, or the function is not in it).
@@ -1081,6 +1083,17 @@ cmd_mir() {
             }
             if (s ~ /^_[0-9]+ = (move|copy) /) return 1
             if (s ~ /^_[0-9]+ = const [-]?[0-9]/) return 1
+            # A Bool literal is the other constant place: `_0 = const true` or
+            # `_N = const false`. Only a bool place is admitted; a bool literal
+            # anywhere else falls through to the refusal below.
+            if (s ~ /^_[0-9]+ = const (true|false);$/) {
+                r = s
+                match(r, /_[0-9]+/)
+                n = substr(r, RSTART + 1, RLENGTH - 1)
+                if (!(n in booltemp)) { bad("operation", s); return 1 }
+                op["bool_const"] = 1
+                return 1
+            }
             # A returned pair — `&mut T` as a returned `(T, R)` pair in the M2
             # subset — is the tuple construction into the return place. Only
             # that destination and two `i64` reads/moves are named; any other
@@ -1186,8 +1199,8 @@ cmd_mir() {
             n = 0
             # Fixed order, not `asort`: mawk has no gawk extensions, and the
             # same body must print the same line under either awk.
-            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if tuple", ops)
-            for (i = 1; i <= 12; i++) if (ops[i] in op) names[++n] = ops[i]
+            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if tuple bool_const", ops)
+            for (i = 1; i <= 13; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
             printf "\t%s\t%s\t%s\t%s\n", nparams, nbool, (ret == "" ? "?" : ret), nmut
@@ -1636,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Seventy-three rows, each a property of the loop rather than of a model: a missing
+# Seventy-four rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1681,7 +1694,8 @@ cmd_behaviour() {
 # `run --inputs` also passes the behavioural gate), and a `Bool` parameter and
 # return in the behavioural gate (a non-boolean token refused by name), and the
 # MIR reader counting `bool` parameters and returns (a `u8` parameter refused,
-# and a Bool reference verified through `run` at the CPS lowering).
+# and a Bool reference verified through `run` at the CPS lowering), and the
+# MIR reader admitting a Bool literal on a bool place.
 
 SELFTEST_FAIL=0
 
@@ -1727,6 +1741,7 @@ cmd_selftest() {
     local loop_bound_ref="$fixtures/LoopBound.aum"
     local bool_pick_rust="$fixtures/BoolPick.rs"
     local bool_pick_ref="$fixtures/BoolPick.aum"
+    local bool_lit_rust="$fixtures/BoolLit.rs"
     local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
@@ -1741,6 +1756,7 @@ cmd_selftest() {
     [ -r "$branch_rust" ] || die 2 "missing fixture: $branch_rust"
     [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
     [ -r "$bool_rust" ] || die 2 "missing fixture: $bool_rust"
+    [ -r "$bool_lit_rust" ] || die 2 "missing fixture: $bool_lit_rust"
     [ -r "$if_same" ] || die 2 "missing fixture: $if_same"
     [ -r "$if_renamed" ] || die 2 "missing fixture: $if_renamed"
     [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
@@ -2077,6 +2093,19 @@ cmd_selftest() {
             st_ok "run: a Bool reference reads in the MIR gate and the logos reference gate is $bool_ref_gate"
         else
             st_no "run: expected verified + in_fragment MIR gate + $bool_ref_gate logos gate (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 74. G12.7: a Bool literal (`const true` / `const false`) on a bool
+        #     place is admitted and named; it used to be refused as an
+        #     unknown `operation` though `rust_front` lowers the same literal.
+        out=$("$SELF" mir --rust "$bool_lit_rust" --function nonneg 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolLit.rs: nonneg is in the fragment: cmp_gte, if, bool_const (1 i64 parameter(s), bool return)'; then
+            st_ok "mir: a Bool literal is admitted on a bool place and named"
+        else
+            st_no "mir: expected exit 0 naming cmp_gte, if, bool_const and the Bool return (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
