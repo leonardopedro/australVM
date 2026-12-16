@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# One hundred and fourteen rows, each a property of the loop rather than of a model: a missing
+# One hundred and seventeen rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1774,6 +1774,8 @@ cmd_selftest() {
     local loop_two_if_ref="$fixtures/LoopTwoIf.aum"
     local loop_start_rust="$fixtures/LoopStart.rs"
     local loop_start_ref="$fixtures/LoopStart.aum"
+    local loop_while_if_rust="$fixtures/LoopWhileIf.rs"
+    local loop_while_if_ref="$fixtures/LoopWhileIf.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1840,6 +1842,8 @@ cmd_selftest() {
     [ -r "$loop_two_if_ref" ] || die 2 "missing fixture: $loop_two_if_ref"
     [ -r "$loop_start_rust" ] || die 2 "missing fixture: $loop_start_rust"
     [ -r "$loop_start_ref" ] || die 2 "missing fixture: $loop_start_ref"
+    [ -r "$loop_while_if_rust" ] || die 2 "missing fixture: $loop_while_if_rust"
+    [ -r "$loop_while_if_ref" ] || die 2 "missing fixture: $loop_while_if_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -2831,6 +2835,18 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 117. M3 behavioural gate for an `if`/`else` inside a bounded `while` loop.
+        out=$("$SELF" behaviour --rust "$loop_while_if_rust" --austral "$loop_while_if_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIf.rs: sum_to agrees on 2 input(s): 0 => 6; 4 => 14;'; then
+            st_ok "behaviour: an if/else inside a bounded while loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 81. M3 behavioural gate with both arms of the `if` inside the loop.
         out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
             --inputs "0;4" 2>&1)
@@ -3002,9 +3018,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110 and 112-113 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113 and 115-116 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110 and 112-113 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113 and 115-116 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -3494,6 +3510,32 @@ RS_EOF
                     st_ok "rust-cps control: a changed start in a counted loop is reported different, with both bodies shown"
                 else
                     st_no "rust-cps control: expected exit 1 naming let v2 = 2 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 115. M3 `rust-cps`: an `if`/`else` inside a bounded `while`
+                #      lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_while_if_rust" --austral "$loop_while_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIf.rs: sum_to lowers to the same CPS body as .*LoopWhileIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 7; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: an if/else inside a bounded while lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-while-if shape for LoopWhileIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 116. The loop-while-if control: a changed condition (`i > 4`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 5 then/if i > 4 then/' "$loop_while_if_ref" > "$tmp/loop-while-if-4.aum"
+                out=$("$SELF" rust-cps --rust "$loop_while_if_rust" --austral "$tmp/loop-while-if-4.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopWhileIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 5)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 4)'; then
+                    st_ok "rust-cps control: a changed condition inside a bounded while is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 4) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
