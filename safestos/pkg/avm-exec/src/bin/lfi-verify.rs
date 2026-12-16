@@ -970,6 +970,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-flag-manipulation",
+            "aarch64",
+            // mov x5, x21; rmif x6, #4, #0; br x5 (reads x6, writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0xBA02_04C0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-setf",
+            "aarch64",
+            // mov x5, x21; setf8 w6; br x5 (writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0x3A00_08CD, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

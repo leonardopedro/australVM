@@ -5262,6 +5262,11 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-an-add-with-carry"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-add-with-carry-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-conditional-compare"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFE0_7C00 == 0xBA00_0400' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFFF_FC00 == 0x3A00_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFFF_FC00 == 0x3A00_4800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-flag-manipulation"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-setf"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'let excl = word & 0x3FE0_0000;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'let single = word & 0x7C00 == 0x7C00;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0x0840_0000 | 0x08C0_0000 =>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

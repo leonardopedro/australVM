@@ -556,9 +556,10 @@ disassemble() {
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
-            # Conditional compare (`ccmp`/`ccmn`) writes the flags only, so a
-            # copy stays live across it.
-            if (m == "ccmp" || m == "ccmn") tracked = 1
+            # Conditional compare (`ccmp`/`ccmn`) and the flag-manipulation
+            # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
+            # stays live across them.
+            if (m == "ccmp" || m == "ccmn" || m == "rmif" || m == "setf8" || m == "setf16") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.

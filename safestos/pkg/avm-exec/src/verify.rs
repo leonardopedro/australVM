@@ -786,6 +786,15 @@ fn effect(word: u32) -> Option<Effect> {
     if word & 0x3FE0_0410 == 0x3A40_0000 {
         return Some(Effect::Inert);
     }
+    // Flag-manipulation forms (`rmif`, `setf8`, `setf16`): they read a general
+    // register and write only the condition flags, so a copy stays live across
+    // them. `rmif` is 64-bit only; the two `setf` forms take a 32-bit source.
+    if word & 0xFFE0_7C00 == 0xBA00_0400
+        || word & 0xFFFF_FC00 == 0x3A00_0800
+        || word & 0xFFFF_FC00 == 0x3A00_4800
+    {
+        return Some(Effect::Inert);
+    }
     // `csel xd, xn, xn, cond` picks between two copies of xn, so it copies xn
     // whatever the condition. A condition of `al` or `nv` is always true, so any
     // of the four conditional-select operations (`csel`, `csinc`, `csinv`,
@@ -2507,6 +2516,9 @@ mod tests {
             0x9A02_0026,    // adc x6, x1, x2
             0xDA02_0026,    // sbc x6, x1, x2
             0xFA41_0000,    // ccmp x0, x1, #0, eq
+            0xBA02_04C0,    // rmif x6, #4, #0
+            0x3A00_08CD,    // setf8 w6
+            0x3A00_48CD,    // setf16 w6
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1

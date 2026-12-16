@@ -498,6 +498,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the non-memory SVE vector and predicate forms (including the forms that read general-purpose operands such as `whilelt`, `index` and `psel`) as writing no general-purpose register in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SIMD/FP non-memory forms (the vector/scalar moves and FP conversions that write a general-purpose register, and the rest as writing no general-purpose register) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the add/subtract-with-carry and conditional-compare forms (`adc`/`adcs`/`sbc`/`sbcs`, `ccmp`/`ccmn`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the flag-manipulation forms (`rmif`/`setf8`/`setf16`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1496,8 +1497,8 @@ Done (elevated, 2026-12-05):
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
-  the SVE vector/predicate forms, most SIMD/FP non-memory forms and the
-  conditional compares; bits 4:0
+  the SVE vector/predicate forms, most SIMD/FP non-memory forms, the
+  conditional compares and the flag-manipulation forms; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
   scalar forms, the add/subtract-with-carry forms, or a copy
   of Rn for a zero-immediate address add), so an unrelated load, store or
@@ -2023,6 +2024,25 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (91 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the two masks and
   the three fixture names.
+- **L4 (the flag-manipulation forms keep a copy alive, 2026-12-16):** the
+  flag-manipulation forms `rmif` (FEAT_FlagM) and `setf8`/`setf16` (FEAT_FlagM2)
+  were undecoded in the copy pass, so `mov x5, x21; rmif x6, #4, #0; br x5` and
+  `mov x5, x21; setf8 w6; br x5` dropped the whole state and admitted the
+  branch. They read a general register and write only the condition flags.
+  `rmif` has fixed bits 0xFFE0_7C00 == 0xBA00_0400 (its imm6, Rn and mask
+  fields are the only free bits), and `setf8`/`setf16` have fixed bits
+  0xFFFF_FC00 == 0x3A00_0800 and 0x3A00_4800 (only Rn is free). `objdump` over
+  every word of the `rmif` class (32,768) shows only `rmif`, and over every
+  `setf8`/`setf16` word (64) only the two forms. The fixtures
+  `branch-through-a-copy-after-a-flag-manipulation` and
+  `branch-through-a-copy-after-a-setf` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds the three encodings to its
+  surviving words.
+  `lfi-verify --selftest` holds **123 cases (26 admitted, 97 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=120 clean=27 forbidden=91
+  leaves=2 skipped=3 mismatched=0** (93 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the three masks and
+  the two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2043,7 +2063,8 @@ Blocked:
   add/subtract-with-carry forms are decoded as writing bits 4:0, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
-  register for the rest, and conditional compares as writing no general-purpose
+  register for the rest, conditional compares and the flag-manipulation forms
+  as writing no general-purpose
   register; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only;
