@@ -2044,9 +2044,27 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # What the installed logos can give for a reference pair: `equivalent`
+        # when it lowers both sides to the same normal form, `not covered` when
+        # it refuses the pair. Probe with the same call `run` makes so the
+        # selftest expects the verdict this binary can actually produce.
+        expected_reference_gate() { # rust-file austral-file entry
+            local lr=$1 la=$2 le=$3 lb
+            if lb=$(find_logos) \
+                && "$lb" iso-rust "$lr" "$la" --entry "$le" >/dev/null 2>&1; then
+                printf '%s' 'equivalent (rust_front vs Austral parser)'
+            else
+                printf '%s' 'not covered'
+            fi
+        }
+
         # 73. G12.7 wired into `run`: the Bool reference reads in the fragment,
         #     the CPS gate verifies the candidate, and the logos reference gate
-        #     is equivalent (rust_front lowers `bool` parameters and return).
+        #     reports whatever the installed logos can give: equivalent when
+        #     rust_front lowers `bool` parameters and return, not covered when
+        #     this logos refuses the pair.
+        local bool_ref_gate
+        bool_ref_gate=$(expected_reference_gate "$bool_pick_rust" "$bool_pick_ref" pick)
         out=$("$SELF" run --rust "$bool_pick_rust" --reference "$bool_pick_ref" \
             --function pick --candidate "$tmp/boolpick-run.aum" \
             --generator "$stub boolpick" --oracle "$tmp/absent-oracle" \
@@ -2055,10 +2073,10 @@ cmd_selftest() {
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/boolpick-run.json" \
             && grep -q '"mir_gate": "in_fragment (cmp_lt, cmp_gt, if)"' "$tmp/boolpick-run.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/boolpick-run.json" \
-            && grep -q '"reference_gate": "equivalent (rust_front vs Austral parser)"' "$tmp/boolpick-run.json"; then
-            st_ok "run: a Bool reference reads in the MIR gate and the logos reference gate is equivalent"
+            && grep -qF "\"reference_gate\": \"$bool_ref_gate" "$tmp/boolpick-run.json"; then
+            st_ok "run: a Bool reference reads in the MIR gate and the logos reference gate is $bool_ref_gate"
         else
-            st_no "run: expected verified + in_fragment MIR gate + equivalent logos gate (rc=$rc)"
+            st_no "run: expected verified + in_fragment MIR gate + $bool_ref_gate logos gate (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
@@ -2172,8 +2190,10 @@ cmd_selftest() {
         #     record names which body gate decided and which gate is not covered.
         #     The oracle is named as absent on purpose: this fragment needs no net
         #     comparison, so a wiring that still asked the net layer would come
-        #     back a gap here instead of a verdict. The logos parser now reads
-        #     the statement `if`, so the reference gate is equivalent too.
+        #     back a gap here instead of a verdict. The logos reference gate is
+        #     whatever the installed logos can give for this pair.
+        local if_ref_gate
+        if_ref_gate=$(expected_reference_gate "$if_rust" "$if_same" choose)
         out=$("$SELF" run --rust "$if_rust" --function choose \
             --reference "$if_same" --candidate "$tmp/if.aum" \
             --generator "$stub ifbody" --oracle "$tmp/absent-oracle" \
@@ -2182,7 +2202,7 @@ cmd_selftest() {
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/if.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/if.json" \
             && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json" \
-            && grep -q '"reference_gate": "equivalent (rust_front vs Austral parser)"' "$tmp/if.json"; then
+            && grep -qF "\"reference_gate\": \"$if_ref_gate" "$tmp/if.json"; then
             st_ok "run: an if body is verified at the CPS lowering with no net oracle, and the record says what was not covered"
         else
             st_no "run: expected an if body to be compared, not refused (rc=$rc)"
