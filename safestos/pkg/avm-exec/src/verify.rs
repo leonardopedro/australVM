@@ -1013,6 +1013,20 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // SVE loads and stores: the SVE group has bits 28..25 = 0010, and its
+    // memory space is bits 31..29 = 100..111 (mask 0x9E00_0000 ==
+    // 0x8400_0000; a sample of 400,000 words in that mask disassembles only
+    // to SVE loads, stores and prefetches). They write vector or predicate
+    // registers and no general-purpose register; the store half is op0 111
+    // (bits 30..29 both set), and a store drops the tracked slots. The same
+    // space holds the SVE prefetches (op0 100/110), which write no register
+    // and keep the slots.
+    if word & 0x9E00_0000 == 0x8400_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x6000_0000 == 0x6000_0000,
+        });
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
@@ -2254,12 +2268,12 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `ld1b z0.b, p0/z, [x0]` (an SVE load, still
-        // undecoded); `br x5`: the word is not decoded, so the whole state is
-        // dropped and the branch is admitted. The scalar and SIMD load/store
-        // forms the pass decodes are covered by
+        // `mov x5, x21`; `cntb x0` (a non-memory SVE word, still undecoded);
+        // `br x5`: the word is not decoded, so the whole state is dropped and
+        // the branch is admitted. The scalar, SIMD and SVE load/store forms
+        // the pass decodes are covered by
         // `a_copy_survives_an_unrelated_load_or_store`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0xA400_A000, 0xD61F_00A0];
+        let words = vec![BTI_C, 0xAA15_03E5, 0x0420_E3E0, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -2335,6 +2349,21 @@ mod tests {
             0x9C00_01A0,    // ldr q0, <literal>
             0xAD40_0400,    // ldp q0, q1, [x0]
             0xAD00_0420,    // stp q0, q1, [x1]
+            0x8580_4000,    // ldr z0, [x0]
+            0xE580_4020,    // str z0, [x1]
+            0xA400_A000,    // ld1b {z0.b}, p0/z, [x0]
+            0xE400_E020,    // st1b {z0.b}, p0, [x1]
+            0xA540_A000,    // ld1w {z0.s}, p0/z, [x0]
+            0xE5E0_E020,    // st1d {z0.d}, p0, [x1]
+            0xA410_A000,    // ldnf1b {z0.b}, p0/z, [x0]
+            0xA41F_6000,    // ldff1b {z0.b}, p0/z, [x0]
+            0x8501_4000,    // ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]
+            0xC581_4000,    // ld1d {z0.d}, p0/z, [x0, z1.d, uxtw]
+            0xA420_E000,    // ld2b {z0.b-z1.b}, p0/z, [x0]
+            0xE430_E020,    // st2b {z0.b-z1.b}, p0, [x1]
+            0xA400_E000,    // ldnt1b {z0.b}, p0/z, [x0]
+            0xE410_E020,    // stnt1b {z0.b}, p0, [x1]
+            0x85C0_0000,    // prfb pldl1keep, p0, [x0]
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]

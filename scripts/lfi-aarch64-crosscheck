@@ -382,8 +382,13 @@ disassemble() {
             # and drops every tracked spill, because a store through another
             # base can alias a slot. The mnemonics below are the classes the
             # scan decode matches.
-            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw)$/)
-            mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm|stlur|stlurb|stlurh)$/)
+            # SVE loads and stores (the scan decodes the whole SVE memory
+            # space as writing no general register; the store forms drop the
+            # tracked spills like any other store). `ldr`/`str` already cover
+            # the SVE vector and predicate forms; the contiguous, multi-vector,
+            # non-temporal, first-fault and no-fault families are named here.
+            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw|ld(1|2|3|4)(b|h|w|d|sb|sh|sw|rb|rh|rw|rd|rq[bwhd]|ro[bwhd]|rs[bwh])|ld(nt1|nf1|ff1)[bwhdsw]+)$/)
+            mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm|stlur|stlurb|stlurh|st(1|2|3|4)(b|h|w|d)|stnt1[bwhd])$/)
             mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
             mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
             if (!slot_handled && (mem_load || mem_store || mem_pair_load || mem_pair_store)) {
@@ -498,10 +503,10 @@ disassemble() {
                 }
                 tracked = 1
             }
-            # A prefetch (`prfm`/`prfum`) reads an address and writes no
-            # general register, so the scan decodes it as inert and keeps the
-            # copy map across it.
-            if (m == "prfm" || m == "prfum") tracked = 1
+            # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
+            # `prfw`) reads an address and writes no general register, so the
+            # scan decodes it as inert and keeps the copy map across it.
+            if (m == "prfm" || m == "prfum" || m ~ /^prf[bhwd]$/) tracked = 1
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the

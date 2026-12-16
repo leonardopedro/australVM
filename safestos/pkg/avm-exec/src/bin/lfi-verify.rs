@@ -736,6 +736,60 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-sve-load",
+            "aarch64",
+            // mov x5, x21; ld1b {z0.b}, p0/z, [x0]; br x5 (an SVE load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xA400_A000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-store",
+            "aarch64",
+            // mov x5, x21; st1b {z0.b}, p0, [x1]; br x5 (an SVE store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE400_E020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr z0, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x8580_4000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-store",
+            "aarch64",
+            // mov x5, x21; str z0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xE580_4020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-gather-load",
+            "aarch64",
+            // mov x5, x21; ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x8501_4000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-prefetch",
+            "aarch64",
+            // mov x5, x21; prfb pldl1keep, p0, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x85C0_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-a-vector-load-write",
             "aarch64",
             // mov x5, x21; ldr q0, [x5], #16; br x5 (write-back overwrites x5)
