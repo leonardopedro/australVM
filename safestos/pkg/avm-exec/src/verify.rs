@@ -463,6 +463,31 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         )));
                     }
                 }
+                // A vector register is the other place an address can leave
+                // the general registers the pass follows: a move into one is
+                // refused here, because a later SIMD store reads a register
+                // this decode does not model. The forms are the general-to-FP
+                // scalar moves (`fmov`), `ins (general)` and `dup (general)`,
+                // and the SVE scalar `dup`/`insr`.
+                if let Some((src, form)) = vector_copy_source(word) {
+                    let state = states[index].unwrap_or(State::empty());
+                    let (named, copy) = match state.regs[src] {
+                        Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
+                        None => (src as u32, None),
+                    };
+                    if let Some(why) = named_register(named) {
+                        let copied = match copy {
+                            Some(copied_at) => {
+                                format!(": it was copied from x{named} at offset {copied_at}")
+                            }
+                            None => String::new(),
+                        };
+                        return Err(refuse(format!(
+                            "{} contains a `{form}` of x{src} into a vector register at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and this scan does not follow vector registers, so a SIMD store could write it to memory untracked",
+                            owner(offset)
+                        )));
+                    }
+                }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
                 // jump into a mapping nobody scanned. Cross-cell calls are
@@ -983,6 +1008,39 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     // store pair from a load pair, and drops the size (31:30).
     if word & 0x3E40_0000 == 0x2800_0000 {
         return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
+    }
+    None
+}
+
+/// The general register a move into a SIMD/FP register reads: `fmov`
+/// (general), `ins (general)`, `dup (general)` and the SVE scalar
+/// `dup`/`insr`. A vector register is not followed by the copy pass, so a
+/// move of a named register there is refused before it can reach a SIMD store
+/// the scan cannot read. The destination is bits 4:0 where these forms have
+/// it; the source is Rn (bits 9:5) in every one of them.
+fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
+    let source = ((word >> 5) & 0x1F) as usize;
+    // FMOV Sd, Wn / Dd, Xn / Vd.D[1], Xn: the scalar general-to-FP moves.
+    if word & 0xFFFF_FC00 == 0x1E27_0000
+        || word & 0xFFFF_FC00 == 0x9E67_0000
+        || word & 0xFFFF_FC00 == 0x9EAF_0000
+    {
+        return Some((source, "fmov"));
+    }
+    // INS (general): `mov vN.d[1], xM` and the narrower element moves.
+    if word & 0xFFE0_FC00 == 0x4E00_1C00 {
+        return Some((source, "ins"));
+    }
+    // DUP (general): `dup vN.2d, xM` and the narrower widths, Q=0 or Q=1.
+    if word & 0xBFE0_FC00 == 0x0E00_0C00 {
+        return Some((source, "dup"));
+    }
+    // SVE DUP (scalar) and INSR (scalar): `mov zN.d, xM`, `insr zN.d, xM`.
+    if word & 0xFF3F_FC00 == 0x0520_3800 {
+        return Some((source, "dup (SVE)"));
+    }
+    if word & 0xFF3F_FC00 == 0x0524_3800 {
+        return Some((source, "insr (SVE)"));
     }
     None
 }
@@ -1788,6 +1846,85 @@ mod tests {
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .expect("a load overwrites the register, so it is not a store of it");
         }
+    }
+
+    /// A move into a SIMD/FP register is the other place the value of x18/x21
+    /// can leave the registers the pass follows: a vector register is not
+    /// modelled, so a later SIMD store could write the address to memory
+    /// untracked. The forms are refused at the move itself — `fmov` (scalar
+    /// and top half), `ins (general)`, `dup (general)` and the SVE scalar
+    /// `dup`/`insr`, of the register itself or a copy of it. Each encoding is
+    /// assembled with `aarch64-linux-gnu-as` and read back with `objdump`.
+    #[test]
+    fn a_vector_copy_of_the_arena_base_is_refused() {
+        let moves = [
+            0x9E67_02A0u32, // fmov d0, x21
+            0x1E27_02A0,    // fmov s0, w21
+            0x9EAF_02A0,    // fmov v0.d[1], x21
+            0x4E18_1EA0,    // mov v0.d[1], x21 (ins general)
+            0x4E0C_1EA0,    // mov v0.s[1], w21
+            0x4E08_0EA0,    // dup v0.2d, x21
+            0x4E04_0EA0,    // dup v0.4s, w21
+            0x0E01_0EA0,    // dup v0.8b, w21
+            0x05E0_3AA0,    // mov z0.d, x21 (SVE dup scalar)
+            0x05E4_3AA0,    // insr z0.d, x21 (SVE)
+        ];
+        for word in moves {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a vector register may not receive the arena base");
+            assert!(
+                refused.contains("into a vector register") && refused.contains("x21"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        // The same move through a `mov` copy of x21 names the copy's offset.
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&[BTI_C, 0xAA15_03E5, 0x9E67_00A0, 0xFD00_0000]),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy of the arena base may not reach a vector register");
+        assert!(refused.contains("`fmov` of x5"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// A move of an ordinary value into a vector register stays admitted: the
+    /// rule is a bound on the two named registers, not a ban on SIMD code.
+    #[test]
+    fn a_vector_copy_of_an_ordinary_value_is_admitted() {
+        let words = vec![
+            BTI_C,
+            0x9E67_0000, // fmov d0, x0
+            0x4E08_0CA0, // dup v0.2d, x5
+            0x05E0_38A0, // mov z0.d, x5
+            0x3D80_0000, // str q0, [x0]
+            0xD65F_03C0, // ret
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a vector move of a value with no provenance is not this rule's concern");
     }
 
     /// A word the pass does not decode still ends a `mov` chain: a load's

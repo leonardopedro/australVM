@@ -248,8 +248,12 @@ device), and reconciled with
     austral/`cps2cell`/`avm-pkg` and requires `main` to return 42 through the
     worker (measured 2026-12-08). The capability handoff exists at the boundary
     — `--cap-root` gives the entry root indices through `InstanceCaps`, and
-    `--cap-read` installs the only redemption path — but the real cell does not
-    bind the host verb yet. The on-device Android run of
+    `--cap-read` installs the only redemption path — and a real cell binds it:
+    `examples/cps-worker-cell/CapRead.aum` imports `au_cap_read`/`au_alloc`,
+    receives the root index, and `run.sh` requires `probe.txt` to read as 11
+    bytes, an unissued handle to return -1, and `deny-call-cap-read.cedar` to
+    refuse `Call:au_cap_read` before any executor (commit `3fa968ddf`,
+    2026-12-08). The on-device Android run of
     `cps_worker` / termux host (still a gap: hardware), and staging —
     `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
     and `scripts/lfi-acceptance` measures a staged directory running an isolate
@@ -473,6 +477,25 @@ device), and reconciled with
     executors at the default and at the raised `BatchBudget::FRAME` cap; §L12
     C.3 (1)–(5) below carry the numbers.
   - **L10–L11:** Android UI / scaling measurements on device.
+
+**Backlog (2026-12-16; device debugging is paused — no Waydroid runs for now).**
+The paragraphs above are a log. What is left splits by what it needs:
+
+| Queue | Unit | State |
+| --- | --- | --- |
+| host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
+| host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
+| host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
+| device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
+| device | L7: W^X transition and guarded-mapping edge cases; Android run of `cps_worker`/termux host | gap; paused |
+| device | L12: vendor-triggered `DEVICE_LOST`, preemption, VRAM peak | gap; paused |
+| owner | Open decision 3 (fuel units) and 5 (delete the fork fallback) | decisions, not code units |
+
+The next host-only units are L4 decode increments chosen from the §L4 Blocked
+list, each with its own fixture, independent crosscheck rule and gate-pin
+commit; none of them closes the general case, which stays stated as a gap.
+
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
 **Sibling plans reconciled:** [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
@@ -1600,6 +1623,27 @@ Done (elevated, 2026-12-05):
   **compared=52 clean=11 forbidden=39 leaves=2 skipped=3 mismatched=0**
   (41 fixtures blinded) with the four aarch64 real cells still clean. The same
   L4 shape check pins the new mask, op31 condition and the two fixture names.
+- **L4 (a vector register may not receive the arena base, 2026-12-16):** the
+  copy pass follows general registers and the `sp`-relative slots, so a move
+  of x18/x21 into a SIMD/FP register used to clear the state and admit a later
+  SIMD store of it. `vector_copy_source` now decodes the general-to-FP forms —
+  `fmov` (`Sd`/`Dd`/`Vd.D[1]`), `ins (general)`, `dup (general)` at every
+  width, and the SVE scalar `dup`/`insr` — and the scan refuses the move when
+  the source is either named register or a copy of one (measured: all ten
+  encodings, assembled with `aarch64-linux-gnu-as` and read back with
+  `objdump`, refused with `into a vector register`; a move of an ordinary
+  value admitted). `lfi-verify --selftest` holds **59 cases (10 admitted, 49
+  refused)** with four new fixtures (`branch-through-a-vector-copy-of-the-arena-base`,
+  `store-through-a-vector-dup-of-the-arena-base`,
+  `store-through-an-sve-vector-copy-of-the-arena-base`,
+  `store-through-an-sve-insr-of-the-arena-base`), and the crosscheck's own
+  decoder refuses the same moves as `bad` (its `fmov`/`dup`/`insr`/vector
+  `mov` operand rule), so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=56 clean=11 forbidden=43 leaves=2 skipped=3 mismatched=0**
+  (45 fixtures blinded) with the four aarch64 real cells still clean. The
+  same L4 shape check pins the new masks, the function name and the four
+  fixture names. A value loaded into a vector register from memory stays in the
+  general gap below: the pass has no memory model for it.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1607,13 +1651,17 @@ Blocked:
   copies across branch targets (a must-analysis that intersects at joins), and
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
   register allocator emits — and a store of either register through anything
-  else is refused outright, in every size and ordering the decode names, so
-  the two named registers cannot reach memory by a store it can name. What is
-  left is the general case: a value the pass never attributed (loaded from   the cell's own data), a store form the decode does not name (the memory-tag
-  `stg`/`stzgm`/`st2g`/`stz2g` write a tag, not the register's value, and the
-  SIMD/SVE stores read vector registers; `stset` is now read as the LSE
-  bit-set store, whose Rs operand is a source, and `stlur`/`st64b` are read
-  too), and a value assembled from
+  else is refused outright, in every size and ordering the decode names, and
+  a move of either into a SIMD/FP register is refused at the move (2026-12-16,
+  above), so the two named registers cannot reach memory by a store it can
+  name or by a GPR-to-vector move it names. What is
+  left is the general case: a value the pass never attributed (loaded from
+  the cell's own data), a store form the decode does not name (the memory-tag
+  `stg`/`stzgm`/`st2g`/`stz2g` write a tag, not the register's value; the
+  SIMD/SVE stores read vector registers, which the move rule above does not
+  cover when the value arrived by a load from memory; `stset` is now read as
+  the LSE bit-set store, whose Rs operand is a source, and `stlur`/`st64b` are
+  read too), and a value assembled from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does

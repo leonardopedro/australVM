@@ -5162,6 +5162,15 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"store-through-an-nv-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-multiply-add-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-through-a-multiply-sub-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-vector-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-vector-dup-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-sve-vector-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-sve-insr-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn vector_copy_source(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_FC00 == 0x4E00_1C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xBFE0_FC00 == 0x0E00_0C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FC00 == 0x0520_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FC00 == 0x0524_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x7FE0_0C00 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3FE0_0800 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

@@ -494,6 +494,45 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("contains a store of x"),
         ),
+        // A vector register is not modelled by the pass, so a move into one
+        // is refused at the move: `fmov`/`ins`/`dup` (general) and the SVE
+        // scalar `dup`/`insr`.
+        single(
+            "branch-through-a-vector-copy-of-the-arena-base",
+            "aarch64",
+            // mov x5, x21; fmov d0, x5; str d0, [x0]; ldr x6, [x0]; br x6
+            &[BTI_C, 0xAA15_03E5, 0x9E67_00A0, 0xFD00_0000, 0xF940_0006, 0xD61F_00C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `fmov` of x5"),
+        ),
+        single(
+            "store-through-a-vector-dup-of-the-arena-base",
+            "aarch64",
+            // dup v0.2d, x21; str q0, [x0]
+            &[BTI_C, 0x4E08_0EA0, 0x3D80_0000],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `dup` of x21"),
+        ),
+        single(
+            "store-through-an-sve-vector-copy-of-the-arena-base",
+            "aarch64",
+            // mov z0.d, x21 (SVE dup scalar); ret
+            &[BTI_C, 0x05E0_3AA0, 0xD65F_03C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `dup (SVE)` of x21"),
+        ),
+        single(
+            "store-through-an-sve-insr-of-the-arena-base",
+            "aarch64",
+            // insr z0.d, x21; ret
+            &[BTI_C, 0x05E4_3AA0, 0xD65F_03C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `insr (SVE)` of x21"),
+        ),
         single(
             "branch-through-copied-other-register",
             "aarch64",

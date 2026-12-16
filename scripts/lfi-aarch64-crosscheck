@@ -270,6 +270,20 @@ disassemble() {
                 else delete copy[copy_dst]
                 tracked = 1
             }
+            # A move into a SIMD/FP register is refused by the scan when its
+            # source is x21/x18 or a copy of one: a vector register is not
+            # modelled, so a later SIMD store would write the address to
+            # memory untracked. `fmov`, `dup`, `insr` and the vector/vector
+            # forms of `mov` (``mov v0.d[1], x5``, ``mov z0.d, x5``) are the
+            # GPR-to-vector forms the scan decodes; the operand check keeps an
+            # `fmov` of an FP register or an immediate from matching.
+            if ((m == "fmov" || m == "dup" || m == "insr" ||
+                 (m == "mov" && $(k + 1) ~ /^[vz][0-9]+(\.|,)/)) &&
+                $(k + 1) ~ /^[dshbqvz][0-9]+(\.|\[|,)/ &&
+                $(k + 2) ~ /^[xw][0-9]+,?$/) {
+                src = regof($(k + 2))
+                if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+            }
             # A spill is the other way a copied value outlives its register, and
             # the scan follows it: `str` writes the `sp`-relative slot at that
             # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair
