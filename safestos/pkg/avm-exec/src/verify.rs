@@ -770,6 +770,22 @@ fn effect(word: u32) -> Option<Effect> {
             }
         });
     }
+    // ADD/SUB (with carry): `adc`/`adcs`/`sbc`/`sbcs` (also spelled
+    // `ngc`/`ngcs` when Rn is the zero register). They write Rd (bits 4:0);
+    // register 31 is the zero register, so a destination of 31 writes nothing.
+    if word & 0x1FE0_FC00 == 0x1A00_0000 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Writes { dst }
+        });
+    }
+    // Conditional compare (`ccmp`/`ccmn`, register and immediate): reads two
+    // general registers and writes the condition flags only, so a copy stays
+    // live across it. Bit 29 is fixed set and bits 10 and 4 fixed clear.
+    if word & 0x3FE0_0410 == 0x3A40_0000 {
+        return Some(Effect::Inert);
+    }
     // `csel xd, xn, xn, cond` picks between two copies of xn, so it copies xn
     // whatever the condition. A condition of `al` or `nv` is always true, so any
     // of the four conditional-select operations (`csel`, `csinc`, `csinv`,
@@ -2488,6 +2504,9 @@ mod tests {
             0x1E26_0026,    // fmov w6, s1
             0x9E78_0026,    // fcvtzs x6, d1
             0x9E58_E026,    // fcvtzs x6, d1, #8
+            0x9A02_0026,    // adc x6, x1, x2
+            0xDA02_0026,    // sbc x6, x1, x2
+            0xFA41_0000,    // ccmp x0, x1, #0, eq
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2623,6 +2642,8 @@ mod tests {
             0x1E26_0025,    // fmov w5, s1
             0x9E78_0025,    // fcvtzs x5, d1
             0x9E58_E025,    // fcvtzs x5, d1, #8
+            0x9A02_0025,    // adc x5, x1, x2
+            0xDA02_0025,    // sbc x5, x1, x2
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(

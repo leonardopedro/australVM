@@ -497,6 +497,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the non-memory SVE scalar forms that write a general-purpose register (`cntb`…`cntd`, `inc`/`dec` and saturating families, `cntp`, `firstp`/`lastp`, scalar `lasta`/`lastb`/`clasta`/`clastb`, `rdvl`/`rdsvl`/`addvl`/`addpl`/`addsvl`/`addspl`, `ctermeq`/`ctermne`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the non-memory SVE vector and predicate forms (including the forms that read general-purpose operands such as `whilelt`, `index` and `psel`) as writing no general-purpose register in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SIMD/FP non-memory forms (the vector/scalar moves and FP conversions that write a general-purpose register, and the rest as writing no general-purpose register) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the add/subtract-with-carry and conditional-compare forms (`adc`/`adcs`/`sbc`/`sbcs`, `ccmp`/`ccmn`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1495,9 +1496,10 @@ Done (elevated, 2026-12-05):
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
-  the SVE vector/predicate forms and most SIMD/FP non-memory forms; bits 4:0
+  the SVE vector/predicate forms, most SIMD/FP non-memory forms and the
+  conditional compares; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
-  scalar forms, or a copy
+  scalar forms, the add/subtract-with-carry forms, or a copy
   of Rn for a zero-immediate address add), so an unrelated load, store or
   SIMD/FP or SVE
   instruction no
@@ -1999,6 +2001,28 @@ Done (elevated, 2026-12-05):
   reads **compared=115 clean=26 forbidden=87 leaves=2 skipped=3
   mismatched=0** (89 fixtures blinded) with the four aarch64 real cells still
   clean. The L4 shape check pins the five masks and the eight fixture names.
+- **L4 (the carry-add and conditional-compare forms keep a copy alive,
+  2026-12-16):** the add/subtract-with-carry forms (`adc`/`adcs`/`sbc`/`sbcs`,
+  also spelled `ngc`/`ngcs` when Rn is the zero register) and the conditional
+  compares (`ccmp`/`ccmn`, register and immediate) were undecoded in the copy
+  pass, so `mov x5, x21; adc x6, x1, x2; br x5` and `mov x5, x21; ccmp x0, x1,
+  #0, eq; br x5` dropped the whole state and admitted the branch. The carry
+  forms have fixed bits 0x1FE0_FC00 == 0x1A00_0000 and write bits 4:0 (a
+  destination of 31 is the zero register and writes nothing); `objdump` over
+  every word of that class (262,144) shows only `adc`/`adcs`/`sbc`/`sbcs` and
+  their `ngc`/`ngcs` aliases. The conditional compares have fixed bits
+  0x3FE0_0410 == 0x3A40_0000 and write the flags only; a 60,000-word sample of
+  the class disassembles only to `ccmp`/`ccmn`. The fixtures
+  `branch-through-a-copy-after-an-add-with-carry` and
+  `branch-through-a-copy-after-a-conditional-compare` are refused, and
+  `branch-through-a-copy-after-an-add-with-carry-write` is admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the carry and
+  conditional-compare encodings to its surviving and overwriting words.
+  `lfi-verify --selftest` holds **121 cases (26 admitted, 95 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=118 clean=27 forbidden=89
+  leaves=2 skipped=3 mismatched=0** (91 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the three fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2015,10 +2039,12 @@ Blocked:
   and SVE loads and stores are decoded as writing no general-purpose register,
   the non-memory SVE scalar forms are decoded as writing bits 4:0 or
   copying a zero-immediate address source, the non-memory SVE vector and
-  predicate forms are decoded as writing no general-purpose register, and the
+  predicate forms are decoded as writing no general-purpose register, the
+  add/subtract-with-carry forms are decoded as writing bits 4:0, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
-  register for the rest; the tag-only stores
+  register for the rest, and conditional compares as writing no general-purpose
+  register; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,

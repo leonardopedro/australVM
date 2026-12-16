@@ -549,6 +549,16 @@ disassemble() {
                 tracked = 1
             }
             if ($(k + 1) ~ /^[vqdshb][0-9]+/) tracked = 1
+            # ADD/SUB with carry (`adc`/`adcs`/`sbc`/`sbcs`, and the `ngc`/
+            # `ngcs` aliases) write only their destination register.
+            if (m ~ /^(adc|adcs|sbc|sbcs|ngc|ngcs)$/) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            # Conditional compare (`ccmp`/`ccmn`) writes the flags only, so a
+            # copy stays live across it.
+            if (m == "ccmp" || m == "ccmn") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.

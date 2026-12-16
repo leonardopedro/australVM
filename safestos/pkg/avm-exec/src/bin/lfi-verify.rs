@@ -943,6 +943,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-an-add-with-carry",
+            "aarch64",
+            // mov x5, x21; adc x6, x1, x2; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x9A02_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-add-with-carry-write",
+            "aarch64",
+            // mov x5, x21; adc x5, x1, x2 (the carry add overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9A02_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-conditional-compare",
+            "aarch64",
+            // mov x5, x21; ccmp x0, x1, #0, eq; br x5 (writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0xFA41_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)
