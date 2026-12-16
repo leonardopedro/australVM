@@ -505,6 +505,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1503,16 +1504,19 @@ Done (elevated, 2026-12-05):
   `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms, the SVE
   load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
-  `ldr`/`str za[...]` and `ld1q`/`st1q`),
+  `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
+  products, ZA array vector moves and `movt`),
   the non-memory SVE scalar forms, the non-memory SVE
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
   the SVE vector/predicate forms, most SIMD/FP non-memory forms,   the conditional compares, the flag-manipulation forms, the exception-generation
-  forms, the SME ZA memory forms and the system-encoded
+  forms, the SME ZA memory forms, the SME non-memory forms (except the `movt`
+  direction that writes a general register) and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
-  scalar forms, the add/subtract-with-carry forms, the authenticated loads into
+  scalar forms, the add/subtract-with-carry forms, the `movt` GPR transfer,
+  the authenticated loads into
   Rt, the acquire loads into Rt, or a copy
   of Rn for a zero-immediate address add; the pre-index authenticated load
   writes its base back as well), so an unrelated load, store or
@@ -2172,6 +2176,37 @@ Done (elevated, 2026-12-05):
   reads **compared=141 clean=33 forbidden=106 leaves=2 skipped=3
   mismatched=0** (108 fixtures blinded) with the four aarch64 real cells still
   clean. The L4 shape check pins the two masks and the four fixture names.
+- **L4 (SME non-memory and ZT0 transfers no longer clear a copy,
+  2026-12-16):** the SME non-memory forms in top bytes 0x80/0x81 (outer
+  products such as `fmopa za0.s, p4/m, p0/m, z17.s, z1.s`) and 0xC0/0xC1 (ZA
+  array vector moves, LUTI, `zero {za}` and the rest) were undecoded in the
+  copy pass, so a word such as `fmopa za0.s, p4/m, p0/m, z17.s, z1.s` cleared
+  the whole state and admitted a branch through a copy of x21. They write ZA,
+  ZT0 or vector/predicate state and no general-purpose register, and none
+  accesses memory; their fixed top bits are `word & 0xFE00_0000 == 0x8000_0000`
+  and `word & 0xFE00_0000 == 0xC000_0000`. The exception inside them is the
+  SME2 ZT0 transfer `movt` (`word & 0xFFFC_8FE0 == 0xC04C_03E0`):
+  direction bits 17:16 = 00 is `movt Xt, zt0[...]`, which writes the
+  general-purpose register in bits 4:0 (31 is the zero register), and
+  directions 10 (`movt zt0[...], Xt`) and 11 (`movt zt0[...], Zt`) write ZT0
+  and no general-purpose register. A sample of 9,000 words around the mask
+  disassembles only to `movt` or undefined encodings, and a sample of 500,000
+  words in each of the four top bytes finds no other form that writes a
+  general-purpose register. The fixtures
+  `branch-through-a-copy-after-an-sme-outer-product`,
+  `branch-through-a-copy-after-a-za-array-vector-move`,
+  `branch-through-a-copy-after-a-zt0-from-gpr` and
+  `branch-through-a-copy-after-a-zt0-from-vector` are refused, and
+  `branch-through-a-copy-after-a-movt-from-zt0-write` is admitted (the
+  transfer overwrites the copy). `a_copy_survives_an_unrelated_load_or_store`
+  adds the five surviving encodings and the overwriting `movt x5, zt0[16]` to
+  its overwriting words. The crosscheck tracks ZA destinations and the `movt`
+  forms (a GPR destination ends its copy; a `zt0` destination keeps the map).
+  `lfi-verify --selftest` holds **149 cases (33 admitted, 116 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=146 clean=34 forbidden=110
+  leaves=2 skipped=3 mismatched=0** (112 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2203,7 +2238,9 @@ Blocked:
   the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
   exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`, and
   the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` and the ZA array and
-  multi-vector forms `ldr`/`str za[...]`/`ld1q`/`st1q` as
+  multi-vector forms `ldr`/`str za[...]`/`ld1q`/`st1q`, and the SME
+  non-memory forms (outer products, ZA array vector moves and the ZT0
+  transfers except `movt Xt, zt0[...]`, which writes Rt) as
   writing no general-purpose register;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block

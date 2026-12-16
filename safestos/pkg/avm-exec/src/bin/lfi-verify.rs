@@ -814,6 +814,53 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-sme-outer-product",
+            "aarch64",
+            // mov x5, x21; fmopa za0.s, p4/m, p0/m, z17.s, z1.s; br x5
+            // (an SME outer product writes ZA and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x8081_1220, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-vector-move",
+            "aarch64",
+            // mov x5, x21; mov z2.s, p0/m, za3h.s[w12, 3]; br x5
+            // (a ZA array vector move writes Z and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xC082_01E2, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-zt0-from-gpr",
+            "aarch64",
+            // mov x5, x21; movt zt0[8], x12; br x5 (writes ZT0, reads x12)
+            &[BTI_C, 0xAA15_03E5, 0xC04E_13EC, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-zt0-from-vector",
+            "aarch64",
+            // mov x5, x21; movt zt0[0, mul vl], z4; br x5 (writes ZT0)
+            &[BTI_C, 0xAA15_03E5, 0xC04F_03E4, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-movt-from-zt0-write",
+            "aarch64",
+            // mov x5, x21; movt x5, zt0[16] (the transfer overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xC04C_23E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-vector-load",
             "aarch64",
             // mov x5, x21; ldr z0, [x0]; br x5

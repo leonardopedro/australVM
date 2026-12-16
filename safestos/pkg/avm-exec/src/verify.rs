@@ -1261,6 +1261,37 @@ fn effect(word: u32) -> Option<Effect> {
             store: word & 0x0020_0000 != 0,
         });
     }
+    // SME2 ZT0 transfers (`movt`) sit inside the SME 0xC0 space: fixed bits
+    // 0xFFFC_8FE0 == 0xC04C_03E0, with bits 17:16 selecting the direction.
+    // 00 is `movt Xt, zt0[...]` and writes the general-purpose register in
+    // bits 4:0 (31 is the zero register); 10 is `movt zt0[...], Xt` and 11 is
+    // `movt zt0[...], Zt`, which write ZT0 and no general-purpose register.
+    // A sample of 9,000 words around the mask disassembles only to these
+    // forms or undefined encodings (direction 01 is undefined), and a sample
+    // of 500,000 words in each of the four SME top bytes finds no other form
+    // that writes a general-purpose register.
+    if word & 0xFFFC_8FE0 == 0xC04C_03E0 {
+        return Some(Effect::Registers {
+            mask: if (word >> 16) & 3 == 0 && dst != 31 {
+                1 << dst
+            } else {
+                0
+            },
+            store: false,
+        });
+    }
+    // SME non-memory instructions: outer products (`fmopa`/`fmops`,
+    // `bmopa`/`bmops`, `ftmopa`, ...) in top bytes 0x80/0x81, and ZA array
+    // vector, LUTI and ZA move forms in top bytes 0xC0/0xC1. They write ZA,
+    // ZT0 or vector/predicate state and no general-purpose register (the
+    // `movt` direction that writes one is decoded above), and none accesses
+    // memory, so a copy stays live across them.
+    if word & 0xFE00_0000 == 0x8000_0000 || word & 0xFE00_0000 == 0xC000_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: false,
+        });
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
@@ -2600,6 +2631,11 @@ mod tests {
             0xE1E4_B06C,    // st1q {za12v.q[w13, 0]}, p4, [x3, x4, lsl #4]
             0xE100_614C,    // ldr za[w15, 12], [x10, #12, mul vl]
             0xE120_0121,    // str za[w12, 1], [x9, #1, mul vl]
+            0x8081_1220,    // fmopa za0.s, p4/m, p0/m, z17.s, z1.s
+            0xC082_01E2,    // mov z2.s, p0/m, za3h.s[w12, 3]
+            0xC04E_13EC,    // movt zt0[8], x12 (writes ZT0, not x5)
+            0xC04F_03E4,    // movt zt0[0, mul vl], z4 (writes ZT0, not x5)
+            0xC04C_63EE,    // movt x14, zt0[48] (writes x14, not x5)
             0xA410_A000,    // ldnf1b {z0.b}, p0/z, [x0]
             0xA41F_6000,    // ldff1b {z0.b}, p0/z, [x0]
             0x8501_4000,    // ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]
@@ -2780,6 +2816,7 @@ mod tests {
             0xD50B_7765,    // gcsss2 x5: writes the copy's register
             0xF820_0405,    // ldraa x5, [x0]: writes the copy's register
             0xF8A0_1CA6,    // ldrab x6, [x5, #8]!: write-back overwrites x5
+            0xC04C_23E5,    // movt x5, zt0[16]: writes the copy's register
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(

@@ -536,6 +536,16 @@ disassemble() {
             # `index`, `psel`). Their destination is a vector or predicate
             # register (or the FFR for `setffr`), so the copy map stays live.
             if ($(k + 1) ~ /^[zp][0-9]+/ || m == "setffr") tracked = 1
+            # SME2 ZT0 transfer (`movt`): `movt Xt, zt0[...]` writes the GPR
+            # and ends that copy; a `movt` whose destination is `zt0[...]`
+            # writes ZT0 and keeps the copy map. A ZA destination (`fmopa`,
+            # `add za...`, `mov za...) writes no general-purpose register.
+            if (m == "movt") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            if (index($(k + 1), "za") == 1 || index($(k + 1), "{za") == 1) tracked = 1
             # SIMD/FP non-memory forms: the moves and conversions that write a
             # general-purpose register (`umov`, `smov`, `fmov` to GPR, the
             # `fcvt*` to integer forms including the fixed-point ones, and
