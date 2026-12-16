@@ -574,6 +574,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-prefetch",
+            "aarch64",
+            // mov x5, x21; prfm pldl1keep, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF980_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unscaled-prefetch",
+            "aarch64",
+            // mov x5, x21; prfum pldl1keep, [x0, #8]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF880_8000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-copied-other-register",
             "aarch64",
             &[BTI_C, 0xAA00_03E5, 0xD61F_00A0], // mov x5, x0; br x5

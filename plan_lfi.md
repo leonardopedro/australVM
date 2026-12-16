@@ -485,6 +485,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | --- | --- | --- |
 | host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
 | host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
+| host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1660,9 +1661,9 @@ Done (elevated, 2026-12-05):
   writes its destination (and its base when the addressing mode writes back,
   or for a pair), so a load into another register leaves the copy live; a
   store writes only its write-back base and drops the tracked `sp` slots,
-  because a store through an unknown base can alias them. The `prfm` and
-  vector-load spellings stay undecoded, and the five-class address masks live
-  in the L4 shape check. Measured: `a_copy_survives_an_unrelated_load_or_store`
+  because a store through an unknown base can alias them. The vector-load
+  spellings stay undecoded (`prfm`/`prfum` are decoded in the bullet below),
+  and the five-class address masks live in the L4 shape check. Measured: `a_copy_survives_an_unrelated_load_or_store`
   refuses `br x5` after thirteen unrelated load/store words (including
   post/pre-index, register-offset, literal and pair forms) and admits a load
   or write-back that overwrites x5 itself; `a_copy_chain_ends_at_an_undecoded_word`
@@ -1678,6 +1679,24 @@ Done (elevated, 2026-12-05):
   (49 fixtures blinded) with the four aarch64 real cells still clean. The
   same L4 shape check pins `Registers { mask: u32, store: bool }`, the new
   test name, the new masks and the four fixture names.
+- **L4 (a prefetch writes no register, 2026-12-16):** `prfm` and `prfum`
+  were undecoded, so a prefetch cleared the whole state and laundered a copy:
+  `mov x5, x21; prfm pldl1keep, [x0]; br x5` was admitted. `effect` now
+  decodes the prefetch forms (unsigned-offset `prfm`, unscaled `prfum`,
+  register-offset `prfm` and the PC-relative literal `prfm`) as `Inert`, since
+  none writes a general-purpose register or a write-back base. Measured with
+  `aarch64-linux-gnu-as`/`objdump`: `a_copy_survives_an_unrelated_load_or_store`
+  refuses `br x5` after all four encoding forms; `cargo test -p avm-exec --lib`
+  **111 passed**. `lfi-verify --selftest` holds **65 cases (10 admitted, 55
+  refused)** with two new fixtures
+  (`branch-through-a-copy-after-a-prefetch`,
+  `branch-through-a-copy-after-an-unscaled-prefetch`), and the crosscheck's
+  own decoder keeps the copy map across `prfm`/`prfum`, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=62 clean=11 forbidden=49
+  leaves=2 skipped=3 mismatched=0** (51 fixtures blinded) with the four
+  aarch64 real cells still clean. The same L4 shape check pins the four
+  prefetch class masks and the two fixture names. The vector-load spellings
+  stay undecoded, and the general memory gap below is unchanged.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

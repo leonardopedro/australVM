@@ -5181,6 +5181,12 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-post-index-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-unrelated-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unscaled-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFC0_0000 == 0xF980_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFC0_0000 == 0xF880_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_0C00 == 0xF8A0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF00_0000 == 0xD800_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x7FE0_0C00 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3FE0_0800 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

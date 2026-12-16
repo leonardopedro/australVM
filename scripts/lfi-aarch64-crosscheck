@@ -421,6 +421,10 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # A prefetch (`prfm`/`prfum`) reads an address and writes no
+            # general register, so the scan decodes it as inert and keeps the
+            # copy map across it.
+            if (m == "prfm" || m == "prfum") tracked = 1
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first
             # such operand after the mnemonic, before any `//` comment, is the

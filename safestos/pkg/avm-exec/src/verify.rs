@@ -935,10 +935,21 @@ fn effect(word: u32) -> Option<Effect> {
     let rn = (word >> 5) & 0x1F;
     let rt = (word & 0x1F) as usize;
     let rt2 = ((word >> 10) & 0x1F) as usize;
+    // Prefetch (`prfm` in the unsigned-offset and register-offset forms,
+    // `prfum` in the unscaled form, and the PC-relative literal form). It
+    // reads an address and writes no general-purpose register, so a copy
+    // stays live across it.
+    if word & 0xFFC0_0000 == 0xF980_0000
+        || word & 0xFFC0_0000 == 0xF880_0000
+        || word & 0xFFE0_0C00 == 0xF8A0_0800
+        || word & 0xFF00_0000 == 0xD800_0000
+    {
+        return Some(Effect::Inert);
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
-    // size-11 spelling of the 0x3980 class and is left undecoded.
+    // size-11 spelling of the 0x3980 class and is decoded above.
     if word & 0x3FC0_0000 == 0x3900_0000 {
         return Some(Effect::Registers {
             mask: 0,
@@ -984,8 +995,8 @@ fn effect(word: u32) -> Option<Effect> {
         });
     }
     // Loads (literal, PC-relative): no base register, so they write only the
-    // destination. PRFM (bits 31:30 = 11) writes no register; it and the
-    // reserved size stay undecoded.
+    // destination. PRFM (bits 31:30 = 11) writes no register and is decoded
+    // above; the reserved size stays undecoded.
     if word & 0x3F00_0000 == 0x1800_0000 && word >> 30 != 3 {
         return Some(if rt == 31 {
             Effect::Inert
@@ -2059,9 +2070,9 @@ mod tests {
     /// An ordinary load or store that writes another register no longer ends
     /// a copy: the pass decodes the plain load/store forms far enough to name
     /// the general registers they write, so an unrelated load, a store, a
-    /// write-back form or a pair load between `mov x5, x21` and `br x5` does
-    /// not launder the copy. A load that writes the copy itself, or a
-    /// write-back that overwrites the copy's register, still ends it.
+    /// write-back form, a pair load or a prefetch between `mov x5, x21` and
+    /// `br x5` does not launder the copy. A load that writes the copy itself,
+    /// or a write-back that overwrites the copy's register, still ends it.
     #[test]
     fn a_copy_survives_an_unrelated_load_or_store() {
         for word in [
@@ -2074,6 +2085,10 @@ mod tests {
             0xF861_6806,    // ldr x6, [x0, x1]
             0x5800_01A6,    // ldr x6, <literal>
             0xA940_1C06,    // ldp x6, x7, [x0]
+            0xF980_0000,    // prfm pldl1keep, [x0]
+            0xF880_8000,    // prfum pldl1keep, [x0, #8]
+            0xF8A1_6800,    // prfm pldl1keep, [x0, x1]
+            0xD800_0000,    // prfm pldl1keep, <literal>
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
