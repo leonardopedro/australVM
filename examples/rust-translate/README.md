@@ -46,6 +46,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopLet.rs` / `LoopLet.aum` | the M3 loop-let pair: a `let` local inside a counted loop |
 | `LoopInElse.rs` / `LoopInElse.aum` | the M3 loop-in-else pair: a counted loop inside an `else` arm |
 | `LoopTwoIf.rs` / `LoopTwoIf.aum` | the M3 loop-two-if pair: two `if` statements in sequence inside a counted loop |
+| `LoopStart.rs` / `LoopStart.aum` | the M3 loop-start pair: a counted loop whose start is not zero |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `BoolAnd.rs` / `BoolOr.rs` / `BoolNot.rs` / `BoolMixed.rs` | the Bool-operator fixtures: `&&`, `||`, `!` and a nested expression for the `rust-cps` differential against `BoolOps.aum` (and the behavioural gate for `mixed`) |
@@ -339,7 +340,10 @@ bodies shown (row 107). Row 108 runs it through the behavioural gate on `-2;4`
 (`-6, 1`). Rows 109–110 add two `if` statements in sequence inside a counted
 loop: the lowering agrees (row 109), and a changed condition (`n > 2`) is
 reported different with both bodies shown (row 110). Row 111 runs it through
-the behavioural gate on `0;1;4` (`0, 3, 15`).
+the behavioural gate on `0;1;4` (`0, 3, 15`). Rows 112–113 add a counted loop
+whose start is not zero: the lowering agrees (row 112), and a changed start
+(`from 2`) is reported different with both bodies shown (row 113). Row 114 runs
+it through the behavioural gate on `0;4` (`0, 12`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -421,7 +425,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: one hundred and eleven rows over the fixtures, no model involved
+# the whole selftest: one hundred and fourteen rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
