@@ -938,13 +938,24 @@ fn effect(word: u32) -> Option<Effect> {
     // Memory-tag stores (`stzgm`, `stgm`, `stg`, `stzg`, `st2g`, `stz2g`):
     // they write a tag, not the register's value, so a copy stays live across
     // them. A post- or pre-index form writes its base back, so that base is
-    // cleared. The tag loads (`ldg`/`ldgm`) share the class and stay undecoded.
+    // cleared. The tag loads (`ldg`/`ldgm`, classes 1 and 3 with mode 0) write
+    // Rt only and no base, so a copy in another register stays live across
+    // them; a load into the copy's own register clears it.
     if word & 0xFF20_0000 == 0xD920_0000 {
         let tag_class = (word >> 22) & 3;
         let tag_mode = (word >> 10) & 3;
+        if (tag_class == 1 || tag_class == 3) && tag_mode == 0 {
+            return Some(if rt == 31 {
+                Effect::Inert
+            } else {
+                Effect::Registers {
+                    mask: 1 << rt,
+                    store: false,
+                }
+            });
+        }
         let tag_store = match (tag_class, tag_mode) {
             (0, 0) | (2, 0) => (word >> 12) & 0x1FF == 0, // stzgm / stgm
-            (1, 0) | (3, 0) => false,                     // ldg / ldgm
             _ => true,
         };
         if tag_store {
@@ -2214,6 +2225,8 @@ mod tests {
             0xD920_1420,    // stg x0, [x1], #16 (post-index writes x1)
             0xD9E0_2C20,    // stz2g x0, [x1, #32]! (pre-index writes x1)
             0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
+            0xD960_0006,    // ldg x6, [x0]
+            0xD9E0_0006,    // ldgm x6, [x0]
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]
@@ -2269,6 +2282,8 @@ mod tests {
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
             0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5
             0xD9E0_2CA0,    // stz2g x0, [x5, #32]! (pre-index overwrites x5)
+            0xD960_0005,    // ldg x5, [x0]: writes the copy's register
+            0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
             0xC805_7C20,    // stxr w5, x0, [x1]: status register writes x5
             0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
             0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register

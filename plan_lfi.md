@@ -489,6 +489,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
 | host | L4: decode the exclusive and ordered loads/stores (`ldxr`/`ldaxr`/`ldar`/`ldlar`, `ldxp`/`ldaxp`, `stxr`/`stlxr`, `stlr`/`stllr`, `stxp`/`stlxp`) | done in this revision (§L4) |
 | host | L4: decode the atomic read-modify-write and compare-and-swap forms (`swp`, `ldadd`/`stadd`, `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, `cas`/`casp`) | done in this revision (§L4) |
+| host | L4: decode the memory-tag loads (`ldg`/`ldgm`) as writing Rt only | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1781,6 +1782,23 @@ Done (elevated, 2026-12-05):
   `block_store_sources` opcode check and the six fixture names. The 64-byte
   block and unprivileged-release forms stay undecoded in the copy pass, and the
   general memory gap below is unchanged.
+- **L4 (a memory-tag load keeps a copy alive, 2026-12-16):** the tag loads
+  `ldg` and `ldgm` (tag classes 1 and 3, mode 0) share the memory-tag class
+  with the tag stores but were left undecoded, so `mov x5, x21; ldg x6, [x0];
+  br x5` cleared the state and laundered the copy. `effect` now decodes them
+  as writing Rt only (`Registers { mask: 1 << rt, store: false }`; Rt = 31 is
+  `Inert`), with no write-back base, so a copy in another register stays live
+  across them and a load into the copy's own register ends it. The fixture
+  `branch-through-a-copy-after-a-memory-tag-load` and
+  `branch-through-a-copy-after-a-memory-tag-load-multiple` are refused, and
+  `branch-through-a-copy-after-a-memory-tag-load-write` (`ldg x5, [x0]`) is
+  admitted; `a_copy_survives_an_unrelated_load_or_store` adds `ldg`/`ldgm` to
+  its surviving encodings and `ldg x5`/`ldgm x5` to the writes that end the
+  copy. `lfi-verify --selftest` holds **81 cases (15 admitted, 66 refused)**,
+  and `scripts/lfi-aarch64-crosscheck` reads **compared=78 clean=16
+  forbidden=60 leaves=2 skipped=3 mismatched=0** (62 fixtures blinded) with
+  the four aarch64 real cells still clean. The same L4 shape check pins the
+  three fixture names and the tag load condition.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1795,9 +1813,9 @@ Blocked:
   left is the general case: a value the pass never attributed (loaded from
   the cell's own data), a store form the decode does not name (the SIMD/SVE
   stores read vector registers, which the move rule above does not cover when
-  the value arrived by a load from memory; the memory-tag loads `ldg`/`ldgm`
-  stay undecoded, while the tag-only stores
-  `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value;
+  the value arrived by a load from memory; the tag-only stores
+  `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
+  and the tag loads `ldg`/`ldgm` as writing Rt only;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; those store checks do not by themselves
   decode the 64-byte block or unprivileged-release forms in the copy pass,

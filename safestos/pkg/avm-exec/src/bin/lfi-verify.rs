@@ -619,6 +619,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-memory-tag-load",
+            "aarch64",
+            // mov x5, x21; ldg x6, [x0]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD960_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-load-multiple",
+            "aarch64",
+            // mov x5, x21; ldgm x6, [x0]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD9E0_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-load-write",
+            "aarch64",
+            // mov x5, x21; ldg x5, [x0]; br x5 (Rt overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD960_0005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-exclusive-load",
             "aarch64",
             // mov x5, x21; ldxr x6, [x0]; br x5

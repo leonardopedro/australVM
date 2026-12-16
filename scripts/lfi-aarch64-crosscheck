@@ -382,7 +382,7 @@ disassemble() {
             # and drops every tracked spill, because a store through another
             # base can alias a slot. The mnemonics below are the classes the
             # scan decode matches.
-            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh)$/)
+            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm)$/)
             mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm)$/)
             mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
             mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
