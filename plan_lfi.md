@@ -487,6 +487,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
 | host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
 | host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
+| host | L4: decode the exclusive and ordered loads/stores (`ldxr`/`ldaxr`/`ldar`/`ldlar`, `ldxp`/`ldaxp`, `stxr`/`stlxr`, `stlr`/`stllr`, `stxp`/`stlxp`) | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1719,6 +1720,30 @@ Done (elevated, 2026-12-05):
   (53 fixtures blinded) with the four aarch64 real cells still clean. The same
   L4 shape check pins the class mask, the tag-class and tag-mode lines and the
   three fixture names. The general memory gap below is unchanged.
+- **L4 (an exclusive or ordered load/store keeps a copy alive, 2026-12-16):**
+  the exclusive and ordered load/store forms were undecoded, so `mov x5, x21;
+  ldxr x6, [x0]; br x5` and `stxr w6, x0, [x1]` cleared the state and
+  laundered the copy. `effect` now decodes the class (mask `0x3FE0_0000`,
+  dropping the size and the acquire/release bit; a single form is `0x7C00 ==
+  0x7C00`): `ldxr`/`ldaxr` and `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write
+  Rt and Rt2, `stxr`/`stlxr`/`stxp`/`stlxp` write the status register Ws, and
+  `stlr`/`stllr` write no general register. A store drops the tracked slots
+  like any other store. Measured with `aarch64-linux-gnu-as`/`objdump`: the
+  fourteen encodings join `a_copy_survives_an_unrelated_load_or_store` and four
+  writes of x5 (status or load) join the ending loop; `cargo test -p avm-exec
+  --lib` **111 passed**. `lfi-verify --selftest` holds **72 cases (12 admitted,
+  60 refused)** with four new fixtures
+  (`branch-through-a-copy-after-an-exclusive-load`,
+  `branch-through-a-copy-after-a-load-acquire`,
+  `branch-through-a-copy-after-an-exclusive-store`,
+  `branch-through-a-copy-after-an-exclusive-status-write`), and the
+  crosscheck's own decoder follows the same writes, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=69 clean=13 forbidden=54
+  leaves=2 skipped=3 mismatched=0** (56 fixtures blinded) with the four aarch64
+  real cells still clean. The same L4 shape check pins the class mask, the
+  single-form check, the load-class match and the four fixture names. The
+  atomic read-modify-write, 64-byte block and unprivileged-release forms stay
+  undecoded, and the general memory gap below is unchanged.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1737,7 +1762,10 @@ Blocked:
   stay undecoded, while the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
-  and `stlur`/`st64b` are read too), and a value assembled from
+  and `stlur`/`st64b` are read too; those store checks do not by themselves
+  decode the atomic read-modify-write, 64-byte block or unprivileged-release
+  forms in the copy pass, which stay undecoded there), and a value assembled
+  from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does

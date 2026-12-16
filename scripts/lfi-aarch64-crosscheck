@@ -421,6 +421,31 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # Exclusive and ordered loads and stores keep the copy map: a
+            # load writes its destination (and the second pair destination),
+            # an exclusive store writes its status register, and no form writes
+            # its base back. A store still drops every tracked spill.
+            excl_load = (m ~ /^(ldxr|ldaxr|ldar|ldlar)$/)
+            excl_pair_load = (m ~ /^(ldxp|ldaxp)$/)
+            excl_store = (m ~ /^(stxr|stlxr|stlr|stllr)$/)
+            excl_pair_store = (m ~ /^(stxp|stlxp)$/)
+            if (excl_load || excl_pair_load || excl_store || excl_pair_store) {
+                if (excl_store || excl_pair_store) {
+                    for (s in spill) delete spill[s]
+                    if (excl_store && m != "stlr" && m != "stllr" || excl_pair_store) {
+                        status = $(k + 1); sub(/,/, "", status)
+                        if (status ~ /^[xw][0-9]+$/) delete copy[regof(status)]
+                    }
+                } else {
+                    dest = $(k + 1); sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    if (excl_pair_load) {
+                        dest2 = $(k + 2); sub(/,/, "", dest2)
+                        if (dest2 ~ /^[xw][0-9]+$/) delete copy[regof(dest2)]
+                    }
+                }
+                tracked = 1
+            }
             # A prefetch (`prfm`/`prfum`) reads an address and writes no
             # general register, so the scan decodes it as inert and keeps the
             # copy map across it.

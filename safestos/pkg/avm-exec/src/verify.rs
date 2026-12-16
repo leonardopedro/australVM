@@ -1013,6 +1013,55 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Load/store exclusive and ordered forms: `ldxr`/`ldaxr` and
+    // `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write Rt and Rt2, `stxr`/
+    // `stlxr`/`stxp`/`stlxp` write the status register Ws (bits 20:16), and
+    // `stlr`/`stllr` write no general register. The mask drops the size
+    // (bits 31:30) and the acquire/release bit (bit 15). A store drops the
+    // tracked slots like any other store.
+    let excl = word & 0x3FE0_0000;
+    let single = word & 0x7C00 == 0x7C00;
+    if single || excl == 0x0820_0000 || excl == 0x0860_0000 {
+        match excl {
+            0x0800_0000 | 0x0820_0000 => {
+                let ws = (word >> 16) & 0x1F;
+                return Some(Effect::Registers {
+                    mask: if ws == 31 { 0 } else { 1 << ws },
+                    store: true,
+                });
+            }
+            0x0840_0000 | 0x08C0_0000 => {
+                return Some(if rt == 31 {
+                    Effect::Inert
+                } else {
+                    Effect::Registers {
+                        mask: 1 << rt,
+                        store: false,
+                    }
+                });
+            }
+            0x0860_0000 => {
+                let mut mask = 0u32;
+                if rt != 31 {
+                    mask |= 1 << rt;
+                }
+                if rt2 != 31 {
+                    mask |= 1 << rt2;
+                }
+                return Some(Effect::Registers {
+                    mask,
+                    store: false,
+                });
+            }
+            0x0880_0000 => {
+                return Some(Effect::Registers {
+                    mask: 0,
+                    store: true,
+                })
+            }
+            _ => {}
+        }
+    }
     // Loads (literal, PC-relative): no base register, so they write only the
     // destination. PRFM (bits 31:30 = 11) writes no register and is decoded
     // above; the reserved size stays undecoded.
@@ -2089,9 +2138,10 @@ mod tests {
     /// An ordinary load or store that writes another register no longer ends
     /// a copy: the pass decodes the plain load/store forms far enough to name
     /// the general registers they write, so an unrelated load, a store, a
-    /// write-back form, a pair load, a prefetch or a memory-tag store between
-    /// `mov x5, x21` and `br x5` does not launder the copy. A load that writes
-    /// the copy itself, or a write-back that overwrites the copy's register,
+    /// write-back form, a pair load, a prefetch, a memory-tag store or an
+    /// exclusive/ordered load or store between `mov x5, x21` and `br x5` does
+    /// not launder the copy. A load that writes the copy itself, or a
+    /// write-back or exclusive status that overwrites the copy's register,
     /// still ends it.
     #[test]
     fn a_copy_survives_an_unrelated_load_or_store() {
@@ -2118,6 +2168,20 @@ mod tests {
             0xD920_1420,    // stg x0, [x1], #16 (post-index writes x1)
             0xD9E0_2C20,    // stz2g x0, [x1, #32]! (pre-index writes x1)
             0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
+            0xC85F_7C06,    // ldxr x6, [x0]
+            0x885F_7C06,    // ldxr w6, [x0]
+            0xC85F_FC06,    // ldaxr x6, [x0]
+            0xC8DF_FC06,    // ldar x6, [x0]
+            0x88DF_FC06,    // ldar w6, [x0]
+            0xC8DF_7C06,    // ldlar x6, [x0]
+            0xC87F_1C06,    // ldxp x6, x7, [x0]
+            0xC87F_9C06,    // ldaxp x6, x7, [x0]
+            0xC806_7C20,    // stxr w6, x0, [x1]: writes status x6
+            0xC806_FC20,    // stlxr w6, x0, [x1]
+            0xC826_1C20,    // stxp w6, x0, x7, [x1]
+            0xC826_9C20,    // stlxp w6, x0, x7, [x1]
+            0xC89F_FC20,    // stlr x0, [x1]
+            0xC89F_7C20,    // stllr x0, [x1]
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -2148,6 +2212,10 @@ mod tests {
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
             0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5
             0xD9E0_2CA0,    // stz2g x0, [x5, #32]! (pre-index overwrites x5)
+            0xC805_7C20,    // stxr w5, x0, [x1]: status register writes x5
+            0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
+            0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register
+            0xC87F_1C05,    // ldxp x5, x7, [x0]: writes the copy's register
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(
