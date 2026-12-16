@@ -1,0 +1,10 @@
+module body LetSum is
+    function double(x: Int64, y: Int64): Int64 is
+        let s: Int64 := (x + y);
+        return (s * 2);
+    end;
+
+    function main(): Int64 is
+        return double(3, 4);
+    end;
+end module body.

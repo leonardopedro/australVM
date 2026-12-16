@@ -21,7 +21,11 @@
 #   ui_mount nodes=2   the description frame became a two-node tree
 #   ui_patch id=1      the patch named a node the mount had issued
 #
-# Exit: 0 both hold, 1 a check failed, 2 a required tool is absent.
+# Then the negative leg on the same module bytes: a deployment with no style
+# rule for the token the tree asks for (`--ui-style`/`--ui-theme` both absent)
+# must refuse the mount with `LFI-7140` and report no `ui_mount`.
+#
+# Exit: 0 both legs hold, 1 a check failed, 2 a required tool is absent.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,4 +105,26 @@ if ! grep -q '"event":"ui_patch","id":1' "$SCRATCH/out.json"; then
     exit 1
 fi
 
-echo "ui_mount nodes=2, ui_patch id=1"
+# Negative control: the same module bytes under a deployment that names no rule
+# for the token the tree asks for. The mount boundary is the last writer, and an
+# unknown token refuses the whole mount (`LFI-7140`), so the acceptance above is
+# the host's decision on the module's bytes and not a rubber stamp.
+if "$MODHOST" host "$SCRATCH" --allow-ring --ring-page --call main \
+    --json > "$SCRATCH/refused.json" 2> "$SCRATCH/refused.log"; then
+    echo "lfi-ring: the host accepted a token its policy does not resolve" >&2
+    cat "$SCRATCH/refused.json" >&2
+    exit 1
+fi
+if ! grep -q 'LFI-7140' "$SCRATCH/refused.json"; then
+    echo "lfi-ring: the refused run did not name LFI-7140" >&2
+    cat "$SCRATCH/refused.json" >&2
+    cat "$SCRATCH/refused.log" >&2
+    exit 1
+fi
+if grep -q '"event":"ui_mount"' "$SCRATCH/refused.json"; then
+    echo "lfi-ring: a refused mount still reported a mounted tree" >&2
+    cat "$SCRATCH/refused.json" >&2
+    exit 1
+fi
+
+echo "ui_mount nodes=2, ui_patch id=1 (no style rule: refused LFI-7140)"

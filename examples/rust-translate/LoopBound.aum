@@ -1,0 +1,13 @@
+module body LoopBound is
+    function sum_to(n: Int64, m: Index): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to m do
+            total := total + n;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4, 9);
+    end;
+end module body.

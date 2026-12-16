@@ -16,19 +16,24 @@
 #
 #   scripts/llm-translate run --rust FILE --reference FILE --candidate FILE \
 #                            --generator CMD [--function NAME] \
-#                            [--max-retries N] [--record FILE]
+#                            [--max-retries N] [--record FILE] \
+#                            [--inputs "A B; C D"]
 #   scripts/llm-translate body FILE FUNCTION
 #   scripts/llm-translate frontends FILE...
 #   scripts/llm-translate trap --rust FILE --austral FILE [--function NAME]
 #                            [--message TEXT]
 #   scripts/llm-translate mir --rust FILE [--function NAME] [--rustc PATH]
 #   scripts/llm-translate cps --reference FILE --candidate FILE --function NAME
+#   scripts/llm-translate coreir --rust FILE --austral FILE --function NAME
+#   scripts/llm-translate rust-cps --rust FILE --austral FILE --function NAME
+#   scripts/llm-translate behaviour --rust FILE --austral FILE --function NAME \
+#                                  --inputs "A B; C D"
 #   scripts/llm-translate selftest
 #
 # `--generator CMD` is a shell command; it reads the prompt on stdin and writes
 # the candidate module on stdout. A CMD may name a model client or a stub.
 #
-# Exit 0: verified (all three gates passed). 1: the candidate was refused
+# Exit 0: verified (the gates passed). 1: the candidate was refused
 # (compile error, different value, different body, or an exhausted retry
 # budget). 2: the run could not be made (no generator, no `dnx-verify`, no
 # `austral`) or the input is not in the compared fragment — a gap, and the
@@ -151,7 +156,23 @@ uses_if() { # file function
             next
         }
         /^[ \t]*end;[ \t]*$/ { exit }
-        /(^|[ \t])if[ \t]/ { found = 1; exit }
+        /(^|[^A-Za-z0-9_])if[ \t]/ { found = 1; exit }
+        END { exit(found ? 0 : 1) }
+    ' "$1"
+}
+
+# Does the named function's body carry a `for` or `while` keyword? The MIR
+# reader refuses a loop (G12.7) and the net body gate refuses it too, so `run`
+# takes the CPS lowering gate for such a reference and reads the Rust side
+# with `rust-cps` instead of the MIR.
+uses_loop() { # file function
+    awk -v fn="$2" '
+        !inside {
+            if ($0 ~ ("^[ \\t]*function[ \\t]+" fn "\\(")) inside = 1
+            next
+        }
+        /^[ \t]*end;[ \t]*$/ { exit }
+        /(^|[^A-Za-z0-9_])(for|while)[ \t]/ { found = 1; exit }
         END { exit(found ? 0 : 1) }
     ' "$1"
 }
@@ -165,11 +186,14 @@ GENERATOR=
 FUNCTION=add_pair
 MIR_GATE=unknown
 BODY_GATE=net
+LOOP_REF=0
+REF_GATE=unknown
 MAX_RETRIES=3
 RECORD=
 ORACLE=${DNX_VERIFY:-}
 AUSTRAL=${AVM_AUSTRAL:-}
 PROMPT_OUT=
+INPUTS=
 
 parse_run() {
     while [ $# -gt 0 ]; do
@@ -184,6 +208,7 @@ parse_run() {
             --oracle) ORACLE=$2; shift 2 ;;
             --austral) AUSTRAL=$2; shift 2 ;;
             --prompt-out) PROMPT_OUT=$2; shift 2 ;;
+            --inputs) INPUTS=$2; shift 2 ;;
             -h | --help) usage; exit 0 ;;
             *) die 2 "unknown argument: $1" ;;
         esac
@@ -197,8 +222,48 @@ parse_run() {
 }
 
 prompt_text() { # feedback
-    local feedback=${1:-} rule shape call
-    if [ "$BODY_GATE" = cps ]; then
+    local feedback=${1:-} rule shape call ref_header ref_loop
+    if [ "$LOOP_REF" -eq 1 ]; then
+        # The target shape follows the reference module's own signature and
+        # loop header, so a reference with an `Index` parameter or another
+        # bound is described as it is, not as this script's first fixture.
+        ref_header=$(awk -v fn="$FUNCTION" '
+            $0 ~ ("^[ \t]*function[ \t]+" fn "\\(") {
+                s = $0
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                print s
+                exit
+            }
+        ' "$REFERENCE")
+        ref_loop=$(awk -v fn="$FUNCTION" '
+            !inside {
+                if ($0 ~ ("^[ \t]*function[ \t]+" fn "\\(")) inside = 1
+                next
+            }
+            /^[ \t]*end;[ \t]*$/ { exit }
+            /^[ \t]*(for|while)[ \t]/ {
+                s = $0
+                sub(/^[ \t]+/, "", s)
+                sub(/[ \t]+$/, "", s)
+                print s
+                exit
+            }
+        ' "$REFERENCE")
+        [ -n "$ref_header" ] || ref_header="function $FUNCTION(<parameters>): Int64 is"
+        [ -n "$ref_loop" ] || ref_loop="for i from A to B do"
+        call="$FUNCTION(<literal>)"
+        rule="- the body is one bounded finite-range \`for\` fold (\`for i from A to B do ... end for;\`)
+  followed by \`return <expr>;\` — no \`while\`, no second loop, no call other
+  than the one below;"
+        shape="    $ref_header
+        var total: Int64 := 0;
+        $ref_loop
+            <the loop body statements>
+        end for;
+        return <expr>;
+    end;"
+    elif [ "$BODY_GATE" = cps ]; then
         call="$FUNCTION(<literal>)"
         rule="- the body is exactly one \`if\`: a comparison of \`n\` with a literal,
   and \`return <literal>;\` in each arm — no loop, no second \`if\`, no call other
@@ -256,6 +321,7 @@ run_loop() {
     [ -n "$PROMPT_OUT" ] && printf '%s\n' "$prompt" > "$PROMPT_OUT"
 
     local static=no gate_a=no gate_b=no digest_ref digest_cand
+    local behaviour_gate="not covered — no --inputs given; printLn gives the output channel (G12.8)"
     if [ "$BODY_GATE" = net ]; then
         digest_ref=$(digest_of_body "$REF_BODY")
         case $digest_ref in
@@ -340,7 +406,9 @@ $value_log"
             if [ "$cps_rc" -ne 0 ]; then
                 gate_b=different
                 printf '%s\n' "$cps_out" >&2
-                feedback="body gate (the net layer refuses an \`if\` body, so the CPS
+                local refused_shape="an \`if\` body"
+                [ "$LOOP_REF" -eq 1 ] && refused_shape="a loop body"
+                feedback="body gate (the net layer refuses $refused_shape, so the CPS
 lowering is compared instead):
 $cps_out"
                 printf 'llm-translate: attempt %s: CPS lowering gate: different\n' "$attempt" >&2
@@ -373,9 +441,32 @@ form, not only its value."
             gate_b=identical
         fi
 
-        record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
+        # Stage 4: the behavioural gate (G12.8), when an input set was given.
+        # Both functions are compiled and run on the same bounded inputs; the
+        # Rust side prints its result, the Austral side prints through Pervasive
+        # `printLn` (stdout), and the two output lists must match. Without
+        # `--inputs` the record says not covered, never a pass.
+        if [ -n "$INPUTS" ]; then
+            local beh_out beh_rc
+            beh_out=$("$SELF" behaviour --rust "$RUST" --austral "$CANDIDATE" \
+                --function "$FUNCTION" --inputs "$INPUTS" 2>&1)
+            beh_rc=$?
+            if [ "$beh_rc" -eq 2 ]; then
+                gap "the behavioural gate could not run: $beh_out"
+            fi
+            if [ "$beh_rc" -ne 0 ]; then
+                printf '%s\n' "$beh_out" >&2
+                feedback="behavioural gate (compiled and run on the input set):\n$beh_out"
+                printf 'llm-translate: attempt %s: behavioural gate: different\n' "$attempt" >&2
+                prompt=$(prompt_text "$feedback")
+                continue
+            fi
+            behaviour_gate="agreed on inputs: $INPUTS"
+        fi
+
+        record "verified" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE" "$behaviour_gate"
         if [ "$BODY_GATE" = cps ]; then
-            printf "llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses an \`if\` body, so the closed-value gate is not covered)\n"
+            printf 'llm-translate: verified — static gate accepted, body compared at the CPS lowering (the net layer refuses this body, so the closed-value gate is not covered)\n'
             return 0
         fi
         printf 'llm-translate: verified — static gate accepted, closed value identical, body net identical (attempt %s)\n' "$attempt"
@@ -383,12 +474,12 @@ form, not only its value."
         return 0
     done
 
-    record "refused" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE"
+    record "refused" "$attempt" "$static" "$gate_a" "$gate_b" "$MIR_GATE" "$behaviour_gate"
     printf 'llm-translate: refused after %s attempt(s)\n' "$attempt" >&2
     return 1
 }
 
-record() { # verdict, attempts, static, gate_a, gate_b, mir
+record() { # verdict, attempts, static, gate_a, gate_b, mir, behaviour
     [ -n "$RECORD" ] || return 0
     {
         printf '{\n'
@@ -400,16 +491,43 @@ record() { # verdict, attempts, static, gate_a, gate_b, mir
         printf '  "attempts": %s,\n' "$2"
         printf '  "max_retries": %s,\n' "$MAX_RETRIES"
         printf '  "mir_gate": "%s",\n' "$6"
+        printf '  "reference_gate": "%s",\n' "$REF_GATE"
         printf '  "body_gate": "%s",\n' "$([ "$BODY_GATE" = cps ] && printf 'cps lowering (G12.9)' || printf 'net-layer open body')"
         printf '  "static_gate": "%s",\n' "$3"
         printf '  "closed_value_gate": "%s",\n' "$4"
         printf '  "open_body_gate": "%s",\n' "$5"
-        printf '  "inputs": "the fixed call in main (loop-free fixture; no sampled inputs)",\n'
-        printf '  "step_bound": "none (no loop in the compared fragment)",\n'
-        printf '  "behavioural_gate": "not covered — the Austral entrypoint returns ExitCode, which is success or failure and carries no value, so a sampled-input comparison has no output to read (G12.8)",\n'
+        if [ -n "$INPUTS" ]; then
+            printf '  "inputs": "%s",\n' "$INPUTS"
+        else
+            printf '  "inputs": "none given (--inputs; the fixed call in main is not a sample set)",\n'
+        fi
+        if [ "$LOOP_REF" -eq 1 ]; then
+            printf '  "step_bound": "bounded finite-range fold (the compared body has a counted loop)",\n'
+        else
+            printf '  "step_bound": "none (no loop in the compared fragment)",\n'
+        fi
+        printf '  "behavioural_gate": "%s",\n' "$7"
         printf '  "verdict": "%s"\n' "$1"
         printf '}\n'
     } > "$RECORD"
+}
+
+# The logos binary that carries the Rust->CoreIR lowering (G12.10):
+# `UNFER_LOGOS_BIN` when set, else the sibling checkout's build.
+find_logos() {
+    local logos=${UNFER_LOGOS_BIN:-} cand
+    if [ -n "$logos" ]; then
+        [ -x "$logos" ] || return 1
+        printf '%s\n' "$logos"
+        return 0
+    fi
+    for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+        if [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
 }
 
 cmd_run() {
@@ -422,27 +540,96 @@ cmd_run() {
     # Stage 0: the Rust side is read, not quoted (G12.7). The loop compares an
     # Austral body against a Rust body, so a Rust body the reader cannot see
     # makes the run unmeasured: it exits 2 as a gap, and a `rustc` that is
-    # absent is a gap too; neither is a pass.
+    # absent is a gap too; neither is a pass. The MIR reader refuses a loop
+    # (row 15), so a loop reference is read by `rust-cps` in stage 0c instead,
+    # and the MIR gate is recorded as not covered rather than as a gap.
     local mir_log mir_rc mir_ops
-    mir_log=$("$SELF" mir --rust "$RUST" --function "$FUNCTION" 2>&1)
-    mir_rc=$?
-    if [ "$mir_rc" -ne 0 ]; then
-        printf '%s\n' "$mir_log" >&2
-        gap "the Rust reference is not readable as the compared fragment (above); the loop cannot translate what it cannot read"
+    if uses_loop "$REFERENCE" "$FUNCTION"; then
+        LOOP_REF=1
+        MIR_GATE="not covered — the MIR reader refuses a loop (G12.7); the Rust side is read by rust-cps"
+        printf 'llm-translate: the reference body contains a loop; the MIR reader refuses it, so the Rust side is read by rust-cps\n'
+    else
+        mir_log=$("$SELF" mir --rust "$RUST" --function "$FUNCTION" 2>&1)
+        mir_rc=$?
+        if [ "$mir_rc" -ne 0 ]; then
+            printf '%s\n' "$mir_log" >&2
+            gap "the Rust reference is not readable as the compared fragment (above); the loop cannot translate what it cannot read"
+        fi
+        mir_ops=$(printf '%s\n' "$mir_log" \
+            | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
+        MIR_GATE="in_fragment ($mir_ops)"
+        printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
     fi
-    mir_ops=$(printf '%s\n' "$mir_log" \
-        | sed -n 's/.*in the fragment: \(.*\) ([0-9]* i64.*/\1/p')
-    MIR_GATE="in_fragment ($mir_ops)"
-    printf 'llm-translate: the Rust reference reads as: %s\n' "$mir_ops"
 
-    # Stage 0b: which body gate can compare this reference? A `let`/`return`
-    # body goes to the net layer. An `if` body is refused there (its statement
-    # bodies are let/return/clone/destroy, G12.2), so G12.9's CPS lowering gate
-    # compares it and the net oracle is not needed at all. A body that is
-    # neither stops the run as a gap: nothing compared it.
+    # Stage 0c: the Rust reference and the Austral reference must describe the
+    # same function when the Rust->CoreIR front end is available (G12.10). A
+    # host without the logos binary records the check as not covered; a pair
+    # that lowers to different normal forms is refused before a candidate is
+    # generated, because the loop would otherwise verify a candidate against a
+    # reference that contradicts the Rust source.
+    local logos_bin iso_out iso_rc
+    if [ "$LOOP_REF" -eq 1 ]; then
+        # The CoreIR lowering refuses loops (row 57), so a loop reference pair
+        # is compared through `rust-cps` instead: the Rust side's CPS lowering
+        # against the compiler's CPS body for the Austral reference.
+        if logos_bin=$(find_logos); then
+            iso_out=$("$SELF" rust-cps --rust "$RUST" --austral "$REFERENCE" \
+                --function "$FUNCTION" 2>&1)
+            iso_rc=$?
+            case $iso_rc in
+                0) REF_GATE="equivalent (rust_front CPS vs Austral CPS)" ;;
+                1)
+                    printf '%s\n' "$iso_out" >&2
+                    printf '[FAIL] %s: the Rust reference and %s lower to different CPS bodies\n' \
+                        "$RUST" "$REFERENCE" >&2
+                    return 1
+                    ;;
+                *)
+                    REF_GATE="not covered — rust-cps could not lower the pair: $(printf '%s\n' "$iso_out" | head -n 1)"
+                    ;;
+            esac
+        else
+            REF_GATE="not covered — no logos binary (set UNFER_LOGOS_BIN, G12.10)"
+        fi
+    elif logos_bin=$(find_logos); then
+        iso_out=$("$logos_bin" iso-rust "$RUST" "$REFERENCE" --entry "$FUNCTION" 2>&1)
+        iso_rc=$?
+        case $iso_rc in
+            0) REF_GATE="equivalent (rust_front vs Austral parser)" ;;
+            1)
+                printf '%s\n' "$iso_out" >&2
+                printf '[FAIL] %s: the Rust reference and %s lower to different normal forms\n' \
+                    "$RUST" "$REFERENCE" >&2
+                return 1
+                ;;
+            *)
+                REF_GATE="not covered — logos could not lower the pair: $(printf '%s\n' "$iso_out" | head -n 1)"
+                ;;
+        esac
+    else
+        REF_GATE="not covered — no logos binary (set UNFER_LOGOS_BIN, G12.10)"
+    fi
+    printf 'llm-translate: reference gate: %s\n' "$REF_GATE"
+
+    # Stage 0b: which body gate can compare this reference? An `if` in the
+    # body — a statement `if` the net layer refuses (G12.2) or an expression
+    # `if` its hash refused to read — goes to G12.9's CPS lowering gate, which
+    # compares the whole module and needs no net oracle. That test comes first
+    # because the expression form passes the `let`/`return` shape and the net
+    # oracle then stops at the `if` inside the return (measured: `expected )` at
+    # the `if`). A straight `let`/`return` body goes to the net layer. A body
+    # that is neither stops the run as a gap: nothing compared it.
     local body_err
     body_err=$(mktemp)
-    if REF_BODY=$(body_of "$REFERENCE" "$FUNCTION" 2> "$body_err"); then
+    if [ "$LOOP_REF" -eq 1 ]; then
+        BODY_GATE=cps
+        REF_BODY=
+        printf 'llm-translate: the reference body contains a loop, which the net layer refuses; the CPS lowering gate compares it (G12.9)\n'
+    elif uses_if "$REFERENCE" "$FUNCTION"; then
+        BODY_GATE=cps
+        REF_BODY=
+        printf "llm-translate: the reference body contains an \`if\`, which the net layer refuses or cannot hash; the CPS lowering gate compares it (G12.9)\n"
+    elif REF_BODY=$(body_of "$REFERENCE" "$FUNCTION" 2> "$body_err"); then
         BODY_GATE=net
         if [ -z "$ORACLE" ]; then
             ORACLE=$(pick "dnx-verify" \
@@ -451,10 +638,6 @@ cmd_run() {
                 || gap "no dnx-verify: the net gates cannot run (see examples/nix-pkg/run.sh for the sibling checkout)"
         fi
         [ -x "$ORACLE" ] || gap "not executable: $ORACLE"
-    elif uses_if "$REFERENCE" "$FUNCTION"; then
-        BODY_GATE=cps
-        REF_BODY=
-        printf "llm-translate: the reference body is an \`if\`, which the net layer refuses; the CPS lowering gate compares it (G12.9)\n"
     else
         cat "$body_err" >&2
         rm -f "$body_err"
@@ -774,15 +957,26 @@ cmd_trap() {
 #
 # The Rust side read, not quoted. `rustc -Zunpretty=mir` prints the MIR of the
 # reference function, and this gate decides whether that body is inside the
-# compared fragment: `i64` arithmetic under the overflow check, plus M2's `if`
-# shape (one comparison and a bool `switchInt` whose jumps all go forward).
-# Nothing here is a lowering yet: the MIR ops are *named* (`add`, `sub`, `mul`,
-# `cmp_lt`…, `if`) in the CPS vocabulary, and every other construct is refused
+# compared fragment: `i64` arithmetic under the overflow check, M2's `if`
+# shape (one comparison and a bool `switchInt` whose jumps all go forward), and
+# M2's tuple return (`(T, R)` as the return type, `_0 = (copy _N, copy _M)` as
+# its construction). Nothing here is a lowering yet: the MIR ops are *named*
+# (`add`, `sub`, `mul`, `cmp_lt`…, `if`, `tuple`) in the CPS vocabulary, and
+# every other construct is refused
 # with its own line, so "the Rust file is prompt text" becomes a measured
 # statement about what the file does. A back edge is refused as `loop`, and a
 # `switchInt` on a non-bool value as `match`, because both look like an `if` on
 # shape alone; a parameter that is not `i64` is refused as `parameter`, because
-# counting `: i64` in the header used to drop every other parameter. A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
+# counting `: i64` in the header used to drop every other parameter. One
+# `&mut i64` parameter is accepted and reported as M2's returned pair
+# `(i64, i64)`, with a read or write through only that place named; a second
+# `&mut` parameter or a deref of another place is refused. The
+# return type must be `i64`, `bool` or M2's returned pair `(i64, i64)`; any
+# other type — `(i64, bool)` included — is refused with the type shown. A
+# parameter may be `i64`, `bool` (switched by `switchInt(copy _N)` too) or one
+# `&mut i64`; a `u8` parameter is refused as `parameter`. A `const true` or
+# `const false` assignment is a Bool literal and is admitted only when its
+# destination is a bool place (`bool_const`). A stable `rustc` prints MIR only with `RUSTC_BOOTSTRAP=1` set;
 # that is how the flake's 1.99.1 is called here. Exit 0: in the fragment. 1:
 # outside it (a finding). 2: nothing was measured (no `rustc`, the file does not
 # compile, or the function is not in it).
@@ -849,6 +1043,12 @@ cmd_mir() {
                 rest = substr(rest, RSTART + RLENGTH)
             }
         }
+        # The index of the `(*_N)` place a deref line names, as a string.
+        function deref_index(s,   r) {
+            r = s
+            match(r, /\(\*_[0-9]+\)/)
+            return substr(r, RSTART + 3, RLENGTH - 4)
+        }
         function classify(s,   r, n) {
             if (s == "" || s == "}" || s == "{") return 1
             if (s ~ /^fn [A-Za-z0-9_]+\(/) return 1
@@ -868,8 +1068,40 @@ cmd_mir() {
                 return 1
             }
             if (s == "return;") return 1
+            # A read or write through a `&mut` parameter. The M2 convention is
+            # one `&mut i64` parameter returned as the `(i64, i64)` pair, so
+            # only that place may be dereferenced or stored to.
+            if (s ~ /^_[0-9]+ = (copy|move) \(\*_[0-9]+\);$/) {
+                n = deref_index(s)
+                if (nmut == 1 && n == mutidx) return 1
+                bad("deref", s); return 1
+            }
+            if (s ~ /^\(\*_[0-9]+\) = /) {
+                n = deref_index(s)
+                if (nmut == 1 && n == mutidx) return 1
+                bad("deref", s); return 1
+            }
             if (s ~ /^_[0-9]+ = (move|copy) /) return 1
             if (s ~ /^_[0-9]+ = const [-]?[0-9]/) return 1
+            # A Bool literal is the other constant place: `_0 = const true` or
+            # `_N = const false`. Only a bool place is admitted; a bool literal
+            # anywhere else falls through to the refusal below.
+            if (s ~ /^_[0-9]+ = const (true|false);$/) {
+                r = s
+                match(r, /_[0-9]+/)
+                n = substr(r, RSTART + 1, RLENGTH - 1)
+                if (!(n in booltemp)) { bad("operation", s); return 1 }
+                op["bool_const"] = 1
+                return 1
+            }
+            # A returned pair — `&mut T` as a returned `(T, R)` pair in the M2
+            # subset — is the tuple construction into the return place. Only
+            # that destination and two `i64` reads/moves are named; any other
+            # aggregate assignment stays an `operation`.
+            if (s ~ /^_0 = \((move|copy) _[0-9]+, (move|copy) _[0-9]+\);$/) {
+                op["tuple"] = 1
+                return 1
+            }
             if (s ~ /^_[0-9]+ = (Add|Sub|Mul)WithOverflow\(/) {
                 if (s ~ /^_[0-9]+ = AddWithOverflow\(/) op["add"] = 1
                 else if (s ~ /^_[0-9]+ = SubWithOverflow\(/) op["sub"] = 1
@@ -890,12 +1122,14 @@ cmd_mir() {
             }
             if (s ~ /^switchInt\(/) {
                 # Only a bool switch is the `if` shape; a switch on any other
-                # value is a `match`, which this reader does not name yet.
-                if (s !~ /^switchInt\(move _[0-9]+\)/) { bad("match", s); return 1 }
+                # value is a `match`, which this reader does not name yet. The
+                # switched value may be a bool temporary or a bool parameter,
+                # moved or copied.
+                if (s !~ /^switchInt\((move|copy) _[0-9]+\)/) { bad("match", s); return 1 }
                 r = s
-                match(r, /move _[0-9]+/)
+                match(r, /(move|copy) _[0-9]+/)
                 n = substr(r, RSTART + 6, RLENGTH - 6)
-                if (!(n in booltemp)) { bad("match", s); return 1 }
+                if (!(n in booltemp) && !(n in boolparam)) { bad("match", s); return 1 }
                 op["if"] = 1
                 targets(s)
                 return 1
@@ -905,14 +1139,14 @@ cmd_mir() {
             if (s ~ /^_[0-9]+ = /) { bad("operation", s); return 1 }
             bad("construct", s); return 1
         }
-        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; ret = ""; cur = 0; params = "" }
+        BEGIN { inside = 0; failed = 0; nbad = 0; nparams = 0; nbool = 0; ret = ""; cur = 0; params = ""; nmut = 0; mutidx = "" }
         {
             line = $0
             if (!inside) {
                 if (line ~ ("^fn " fn "\\(")) {
                     inside = 1
                     header = line
-                    if (match(header, /-> [A-Za-z0-9_()]+ \{$/)) {
+                    if (match(header, /-> [A-Za-z0-9_(), ]+ \{$/)) {
                         ret = substr(header, RSTART + 3, RLENGTH - 5)
                     }
                     # Every parameter must be an `i64`. Counting `: i64` was
@@ -922,13 +1156,29 @@ cmd_mir() {
                     if (match(params, /\(/)) params = substr(params, RSTART + 1)
                     sub(/\).*/, "", params)
                     nparams = 0
+                    nmut = 0
+                    mutidx = ""
                     np = split(params, plist, ",")
                     for (i = 1; i <= np; i++) {
                         pt = trim(plist[i])
                         if (pt == "") continue
-                        if (pt !~ /^_[0-9]+: i64$/) bad("parameter", header)
-                        else nparams++
+                        if (pt ~ /^_[0-9]+: i64$/) nparams++
+                        else if (pt ~ /^_[0-9]+: bool$/) {
+                            nbool++
+                            r = pt
+                            sub(/^_/, "", r)
+                            sub(/:.*/, "", r)
+                            boolparam[r] = 1
+                        }
+                        else if (pt ~ /^_[0-9]+: &mut i64$/) {
+                            nmut++
+                            r = pt
+                            sub(/^_/, "", r)
+                            sub(/:.*/, "", r)
+                            mutidx = r
+                        } else bad("parameter", header)
                     }
+                    if (nmut > 1) bad("parameter", header)
                 }
                 next
             }
@@ -949,11 +1199,11 @@ cmd_mir() {
             n = 0
             # Fixed order, not `asort`: mawk has no gawk extensions, and the
             # same body must print the same line under either awk.
-            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if", ops)
-            for (i = 1; i <= 11; i++) if (ops[i] in op) names[++n] = ops[i]
+            split("add sub mul cmp_lt cmp_gt cmp_lte cmp_gte cmp_eq cmp_neq if tuple bool_const", ops)
+            for (i = 1; i <= 13; i++) if (ops[i] in op) names[++n] = ops[i]
             if (n == 0) printf "(no arithmetic op)"
             else for (i = 1; i <= n; i++) printf "%s%s", (i > 1 ? ", " : ""), names[i]
-            printf "\t%s\t%s\n", nparams, (ret == "" ? "?" : ret)
+            printf "\t%s\t%s\t%s\t%s\n", nparams, nbool, (ret == "" ? "?" : ret), nmut
         }
     ' "$mir")
     local rc=$?
@@ -970,23 +1220,436 @@ cmd_mir() {
             | awk -F '\t' '{ printf "       %-9s %s\n", $1, $2 }'
         return 1
     fi
-    local ops nparams ret
+    local ops nparams nbool ret nmut mutpart='' boolpart='' retkind
     ops=$(printf '%s\n' "$report" | head -n 1 | cut -f2)
     nparams=$(printf '%s\n' "$report" | head -n 1 | cut -f3)
-    ret=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
-    if [ "$ret" != i64 ]; then
-        printf '[FAIL] %s: %s returns %s; the compared fragment is i64\n' \
-            "$rust" "$function" "$ret"
+    nbool=$(printf '%s\n' "$report" | head -n 1 | cut -f4)
+    ret=$(printf '%s\n' "$report" | head -n 1 | cut -f5)
+    nmut=$(printf '%s\n' "$report" | head -n 1 | cut -f6)
+    if [ "$nbool" != 0 ]; then
+        boolpart=", $nbool bool parameter(s)"
+    fi
+    if [ "$nmut" = 1 ]; then
+        mutpart=", $nmut &mut i64 parameter"
+        if [ "$ret" != i64 ]; then
+            printf "[FAIL] %s: %s returns %s; a \`&mut i64\` parameter is returned as the (i64, i64) pair, so the Rust return must be i64\n" \
+                "$rust" "$function" "$ret"
+            return 1
+        fi
+        retkind="(i64, i64) return — &mut i64 as the returned pair"
+    else
+        case $ret in
+            i64) retkind="i64 return" ;;
+            bool) retkind="bool return" ;;
+            "(i64, i64)") retkind="(i64, i64) return" ;;
+            *)
+                printf '[FAIL] %s: %s returns %s; the compared fragment is i64, bool or the returned pair (i64, i64)\n' \
+                    "$rust" "$function" "$ret"
+                return 1
+                ;;
+        esac
+    fi
+    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s)%s%s, %s)\n' \
+        "$rust" "$function" "$ops" "$nparams" "$mutpart" "$boolpart" "$retkind"
+    return 0
+}
+
+# ── coreir ──────────────────────────────────────────────────────────────────
+#
+# M2's differential check on the same source: the Rust reference is not only
+# named from its MIR (G12.7) but lowered, and its CoreIR normal form is
+# compared with the Austral reference's. The Rust front end lives in
+# `../unfer/logos` (`rust_front`); `logos iso-rust` lowers both sides through
+# their own front ends and compares them by UNF hash plus the isomorphism
+# witness. No logos binary (`UNFER_LOGOS_BIN`, else
+# `../unfer/target/{release,debug}/logos`) is a gap: nothing was compared.
+# Exit 0: same normal form. 1: different. 2: no binary, or a source outside the
+# fragment of its front end.
+
+cmd_coreir() {
+    local rust='' austral='' function=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral reference: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+
+    local logos=${UNFER_LOGOS_BIN:-} cand
+    if [ -n "$logos" ]; then
+        [ -x "$logos" ] || gap "UNFER_LOGOS_BIN=$logos is not executable"
+    else
+        for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+            if [ -x "$cand" ]; then
+                logos=$cand
+                break
+            fi
+        done
+        [ -n "$logos" ] || gap "no logos binary: the Rust->CoreIR lowering cannot run (set UNFER_LOGOS_BIN)"
+    fi
+
+    local out rc line
+    out=$("$logos" iso-rust "$rust" "$austral" --entry "$function" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+        gap "logos could not lower the pair: $out"
+    fi
+    line=$(printf '%s\n' "$out" | head -n 1)
+    local fn eq verified unf_rust unf_aust witness sym_rust sym_aust
+    IFS=$'\t' read -r fn eq verified unf_rust unf_aust witness sym_rust sym_aust <<< "$line"
+    if [ "$rc" -eq 0 ] && [ "$eq" = true ] && [ "$verified" = true ]; then
+        printf '[pass] %s: %s lowers to the same normal form as in %s: %s (unf %s, witness %s)\n' \
+            "$rust" "$function" "$austral" "$sym_rust" "$unf_rust" "$witness"
+        return 0
+    fi
+    printf '[FAIL] %s: %s lowers to a different normal form than in %s\n' \
+        "$rust" "$function" "$austral"
+    printf '       rust:    %s  unf %s\n' "$sym_rust" "$unf_rust"
+    printf '       austral: %s  unf %s\n' "$sym_aust" "$unf_aust"
+    return 1
+}
+
+# ── rust-cps ────────────────────────────────────────────────────────────────
+#
+# M2's Rust→CPS lowering: logos lowers the Rust source to CoreIR and then to
+# the CPS body text the compiler's `CpsGen.string_of_stmt` prints (CPS_DEBUG
+# shape), and the compiler lowers the Austral reference to its own CPS body.
+# The two bodies must match after renaming the locals bound by `let`: the Rust
+# lowering picks its own local names (`__x__1` for the `&mut` pair) while the
+# compiler prints the Austral source's names. Everything else is compared
+# literally — the same lowering conventions (zeroed local + assignment,
+# `__if_expr`, `__union_new(24, 0, a, b)`, Clone/Drop erased) are the point.
+
+normalize_cps_body() { # body text -> text with `let` locals renamed in order
+    printf '%s\n' "$1" | awk '
+    function is_start(c) { return c ~ /[A-Za-z_]/ }
+    function is_ident(c) { return c ~ /[A-Za-z0-9_]/ }
+    {
+        line = $0; out = ""; i = 1; n = length(line); next_bind = 0
+        while (i <= n) {
+            c = substr(line, i, 1)
+            if (is_start(c)) {
+                j = i
+                while (j <= n && is_ident(substr(line, j, 1))) j++
+                w = substr(line, i, j - i)
+                if (w == "let") {
+                    out = out w; next_bind = 1
+                } else if (next_bind) {
+                    if (!(w in map)) { count++; map[w] = "v" count }
+                    out = out map[w]; next_bind = 0
+                } else if (w in map) {
+                    out = out map[w]
+                } else {
+                    out = out w
+                }
+                i = j
+            } else {
+                if (c != " " && c != "\t") next_bind = 0
+                out = out c; i++
+            }
+        }
+        print out
+    }'
+}
+
+cmd_rust_cps() {
+    local rust='' austral='' function=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral reference: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+
+    local logos_bin
+    logos_bin=$(find_logos) \
+        || gap "no logos binary: the Rust->CPS lowering cannot run (set UNFER_LOGOS_BIN)"
+    local rust_body rc
+    rust_body=$("$logos_bin" rust-cps "$rust" --entry "$function" 2>&1)
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        gap "logos could not lower the Rust source to CPS: $rust_body"
+    fi
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the CPS lowering cannot run"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+    local work ref_body n_rust n_ref
+    work=$(mktemp -d)
+    ref_body=$(cps_body "$austral" "$function" "$work/ref")
+    rc=$?
+    rm -rf "$work"
+    if [ "$rc" -ne 0 ]; then
+        gap "the Austral reference has no CPS body for $function (above)"
+    fi
+    n_rust=$(normalize_cps_body "$rust_body")
+    n_ref=$(normalize_cps_body "$ref_body")
+    if [ "$n_rust" = "$n_ref" ]; then
+        printf '[pass] %s: %s lowers to the same CPS body as %s: %s\n' \
+            "$rust" "$function" "$austral" "$n_ref"
+        return 0
+    fi
+    printf '[FAIL] %s: %s lowers to a different CPS body than %s\n' \
+        "$rust" "$function" "$austral"
+    printf '       rust:    %s\n' "$n_rust"
+    printf '       austral: %s\n' "$n_ref"
+    return 1
+}
+
+# ── behaviour ───────────────────────────────────────────────────────────────
+#
+# Step 5 of §12.3 (G12.8): both functions are compiled and executed on the
+# same bounded input set. The output channel is Pervasive `printLn`, measured:
+# the compiler refuses an `Int64` entrypoint, but an `ExitCode` entrypoint can
+# print a computed `Int64` to stdout through `printLn`. The Rust side is an
+# `include!` driver built with `-C overflow-checks=on -C panic=abort`; the
+# Austral side is a driver module that imports the function and prints each
+# call with `printLn`. The two output lists must match; when both sides stop on
+# the input set (a trap), that input counts as equal, as step 5 says. Only
+# `i64`/`Int64`, `i64`/`Index` (an `Index` argument must be a non-negative
+# integer, because the Austral side builds it as one), `bool`/`Bool` (the
+# input token is `true` or `false`) parameters and an `Int64` or `Bool`
+# return are in this gate; anything else is a gap.
+
+behaviour_signature() { # file function -> module|params|return
+    local file=$1 fn=$2 module sig
+    module=$(sed -n 's/^[ \t]*module body \([A-Za-z0-9_.]*\) is[ \t]*$/\1/p' "$file" \
+        | head -n 1)
+    [ -n "$module" ] || return 2
+    sig=$(awk -v fn="$fn" '
+        $0 ~ "^[ \t]*function[ \t]+" fn "\\(" {
+            line = $0
+            sub(/^[ \t]*function[ \t]+[A-Za-z0-9_]+\(/, "", line)
+            endpos = index(line, "):")
+            if (endpos == 0) next
+            params = substr(line, 1, endpos - 1)
+            rest = substr(line, endpos + 2)
+            sub(/^[ \t]*/, "", rest)
+            ret = rest
+            sub(/[ \t].*/, "", ret)
+            print params "|" ret
+            found = 1; exit
+        }
+        END { if (!found) exit 1 }
+    ' "$file") || return 3
+    printf '%s|%s\n' "$module" "$sig"
+}
+
+cmd_behaviour() {
+    local rust='' austral='' function='' inputs=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --rust) rust=$2; shift 2 ;;
+            --austral) austral=$2; shift 2 ;;
+            --function) function=$2; shift 2 ;;
+            --inputs) inputs=$2; shift 2 ;;
+            -h | --help) usage; exit 0 ;;
+            *) die 2 "unknown argument: $1" ;;
+        esac
+    done
+    [ -n "$rust" ] || die 2 "--rust is required"
+    [ -n "$austral" ] || die 2 "--austral is required"
+    [ -n "$function" ] || die 2 "--function is required"
+    [ -r "$rust" ] || die 2 "cannot read the Rust source: $rust"
+    [ -r "$austral" ] || die 2 "cannot read the Austral module: $austral"
+    valid_name "$function" || die 2 "not a function name: $function"
+    [ -n "$inputs" ] \
+        || die 2 "--inputs is required (groups of integers separated by ';', values by a space)"
+
+    local sig_info module params ret rest
+    sig_info=$(behaviour_signature "$austral" "$function") \
+        || gap "cannot read the signature of $function in $austral"
+    module=${sig_info%%|*}
+    rest=${sig_info#*|}
+    params=${rest%|*}
+    ret=${rest#*|}
+    case $module in
+        *[!A-Za-z0-9_.]*) gap "not a module name: $module" ;;
+    esac
+    case $ret in
+        Int64 | Bool) ;;
+        *) gap "the behavioural gate covers an Int64 or Bool return; $austral returns $ret" ;;
+    esac
+
+    local -a param_parts param_types param_names
+    IFS=',' read -ra param_parts <<< "$params"
+    local p pname ptype arity=0 aui_params=''
+    for p in ${param_parts[@]+"${param_parts[@]}"}; do
+        p=$(printf '%s' "$p" | tr -d '[:space:]')
+        [ -n "$p" ] || gap "empty parameter in $austral's $function signature"
+        case $p in
+            *:Int64) ptype=Int64 ;;
+            *:Index) ptype=Index ;;
+            *:Bool) ptype=Bool ;;
+            *) gap "the behavioural gate covers Int64, Index and Bool parameters; $function has $p" ;;
+        esac
+        pname=${p%%:*}
+        valid_name "$pname" || gap "not a parameter name: $pname"
+        aui_params="${aui_params:+$aui_params, }$pname: $ptype"
+        param_types+=("$ptype")
+        param_names+=("$pname")
+        arity=$((arity + 1))
+    done
+
+    local -a rows input_rows
+    local row vals v args n_groups=0 k
+    IFS=';' read -ra rows <<< "$inputs"
+    for row in "${rows[@]}"; do
+        row=$(printf '%s' "$row" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+        [ -n "$row" ] || continue
+        read -ra vals <<< "$row"
+        [ "${#vals[@]}" -eq "$arity" ] \
+            || die 2 "input '$row' has ${#vals[@]} value(s); $function takes $arity"
+        for k in "${!vals[@]}"; do
+            v=${vals[$k]}
+            case ${param_types[$k]} in
+                Index)
+                    printf '%s' "$v" | grep -Eq '^[0-9]+$' \
+                        || die 2 "not a non-negative integer in input '$row' for Index parameter ${param_names[$k]}: $v"
+                    ;;
+                Bool)
+                    printf '%s' "$v" | grep -Eq '^(true|false)$' \
+                        || die 2 "not a boolean (true or false) in input '$row' for Bool parameter ${param_names[$k]}: $v"
+                    ;;
+                *)
+                    printf '%s' "$v" | grep -Eq '^-?[0-9]+$' \
+                        || die 2 "not an integer in input '$row': $v"
+                    ;;
+            esac
+        done
+        input_rows+=("$row")
+        n_groups=$((n_groups + 1))
+    done
+    [ "$n_groups" -gt 0 ] || die 2 "--inputs names no input"
+
+    local rustc_bin=${RUSTC:-}
+    if [ -z "$rustc_bin" ]; then
+        rustc_bin=$(command -v rustc 2>/dev/null || true)
+    fi
+    [ -n "$rustc_bin" ] && [ -x "$rustc_bin" ] \
+        || gap "no rustc: the Rust side of the behavioural gate cannot be built"
+    if [ -z "$AUSTRAL" ]; then
+        AUSTRAL=$(pick "austral" "$ROOT/austral") \
+            || gap "no austral binary and no --austral: the Austral side cannot be built"
+    fi
+    [ -x "$AUSTRAL" ] || gap "not executable: $AUSTRAL"
+
+    local work log rust_abs
+    work=$(mktemp -d)
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+    rust_abs=$(cd "$(dirname "$rust")" && pwd)/$(basename "$rust")
+
+    {
+        printf 'include!(r#"%s"#);\n\n' "$rust_abs"
+        printf 'fn main() {\n'
+        for row in "${input_rows[@]}"; do
+            read -ra vals <<< "$row"
+            args=''
+            for v in "${vals[@]}"; do
+                args="${args:+$args, }$v"
+            done
+            printf '    println!("{}", %s(%s));\n' "$function" "$args"
+        done
+        printf '}\n'
+    } > "$work/rust_driver.rs"
+    if ! log=$("$rustc_bin" -C overflow-checks=on -C panic=abort \
+        -o "$work/rust-bin" "$work/rust_driver.rs" 2>&1); then
+        gap "the Rust fixture does not build for the behavioural gate: $log"
+    fi
+
+    cp "$austral" "$work/$module.aum"
+    printf 'module %s is\n    function %s(%s): Int64;\nend module.\n' \
+        "$module" "$function" "$aui_params" > "$work/$module.aui"
+    {
+        printf 'import %s (%s);\n\n' "$module" "$function"
+        printf 'module body BehaviourDriver is\n    function main(): ExitCode is\n'
+        for row in "${input_rows[@]}"; do
+            read -ra vals <<< "$row"
+            args=''
+            for v in "${vals[@]}"; do
+                args="${args:+$args, }$v"
+            done
+            printf '        printLn(%s(%s));\n' "$function" "$args"
+        done
+        printf '        return ExitSuccess();\n    end;\nend module body.\n'
+    } > "$work/BehaviourDriver.aum"
+    if ! log=$(LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$AUSTRAL" compile "$work/$module.aum" "$work/BehaviourDriver.aum" \
+        --use-cps-jit --target-type=exe --pkg-totality=true --allow-all \
+        --entrypoint=BehaviourDriver:main --output="$work/behaviour.bin" 2>&1); then
+        gap "the Austral module does not build for the behavioural gate: $log"
+    fi
+
+    # The Rust side runs in a shell of its own, so a trap's "Aborted (core
+    # dumped)" notice is that shell's to print and does not pollute this gate.
+    bash -c '"$1" > "$2" 2> "$3"' _ "$work/rust-bin" "$work/rust.out" "$work/rust.err" 2> /dev/null
+    local rstatus=$?
+    LD_LIBRARY_PATH="$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+        "$work/behaviour.bin" > "$work/aus.out" 2> "$work/aus.err"
+    local astatus=$?
+
+    if [ "$rstatus" -ne 0 ] || [ "$astatus" -ne 0 ]; then
+        if [ "$rstatus" -ne 0 ] && [ "$astatus" -ne 0 ]; then
+            printf '[pass] %s: %s stops on the input set on both sides (rust status %s, austral status %s)\n' \
+                "$rust" "$function" "$rstatus" "$astatus"
+            return 0
+        fi
+        printf '[FAIL] %s: %s stops on the input set on one side only (rust status %s, austral status %s)\n' \
+            "$rust" "$function" "$rstatus" "$astatus"
         return 1
     fi
-    printf '[pass] %s: %s is in the fragment: %s (%s i64 parameter(s), i64 return)\n' \
-        "$rust" "$function" "$ops" "$nparams"
+
+    local -a rout aout
+    mapfile -t rout < "$work/rust.out"
+    mapfile -t aout < "$work/aus.out"
+    if [ "${#rout[@]}" -ne "$n_groups" ] || [ "${#aout[@]}" -ne "$n_groups" ]; then
+        printf '[FAIL] %s: %s printed %s line(s) from the Rust side and %s from the Austral side for %s input(s)\n' \
+            "$rust" "$function" "${#rout[@]}" "${#aout[@]}" "$n_groups"
+        return 1
+    fi
+    local i diffs=0
+    for ((i = 0; i < n_groups; i++)); do
+        if [ "${rout[$i]}" != "${aout[$i]}" ]; then
+            if [ "$diffs" -eq 0 ]; then
+                printf '[FAIL] %s: %s differs on the input set\n' "$rust" "$function"
+            fi
+            printf '       input %s: rust %s, austral %s\n' \
+                "${input_rows[$i]}" "${rout[$i]}" "${aout[$i]}"
+            diffs=$((diffs + 1))
+        fi
+    done
+    [ "$diffs" -eq 0 ] || return 1
+    printf '[pass] %s: %s agrees on %s input(s):' "$rust" "$function" "$n_groups"
+    for ((i = 0; i < n_groups; i++)); do
+        printf ' %s => %s;' "${input_rows[$i]}" "${rout[$i]}"
+    done
+    printf '\n'
     return 0
 }
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Twenty-four rows, each a property of the loop rather than of a model: a missing
+# Seventy-four rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1001,7 +1664,38 @@ cmd_mir() {
 # and a candidate whose compared body matches while its `main` does not), and
 # that same comparison wired into `run`: an `if` reference is compared there
 # rather than refused by the net layer, with a candidate whose `main` differs
-# refused through `run` and not only through the `cps` subcommand.
+# refused through `run` and not only through the `cps` subcommand, and the
+# tuple return M2's subset lists (an `(i64, i64)` read as `tuple`, and an
+# `(i64, bool)` return refused with its type shown), the `&mut i64` parameter
+# M2's subset lists as a returned `(i64, i64)` pair (a write and read through it
+# accepted, a second `&mut` parameter refused), and the differential check
+# through logos (`coreir`): the Rust source lowered to the same normal form as
+# the Austral reference, a changed operator refused, an absent logos binary a
+# gap — and that same comparison wired into `run`, which records an agreeing
+# pair, refuses a disagreeing one before generation, and records a missing
+# binary as not covered; the expression-form `if` reference `IfChoose.aum`
+# routed to the CPS gate rather than stopped as a gap, and its swapped-arms
+# control refused there; and the differential over M2's tuple pair (the
+# `(i64, i64)` return and the `&mut i64` pair compared through `coreir`, with a
+# swapped pair refused), and the Rust->CPS lowering against the compiler on the
+# same function (`rust-cps`: straight-line, expression if, let, tuple return
+# and the `&mut i64` pair, with a changed operator refused), and M3's loop rows
+# (a Rust `for` and a bounded `while` lowered to the compiler's finite-range
+# loop, a changed body refused, the behavioural gate agreeing and its control
+# refusing, and the structural gate still refusing loops by name), and the loop
+# pair wired into `run` (a loop reference compared at the CPS lowering, with
+# the Rust side read by rust-cps and the MIR gate not covered; a changed loop
+# body refused; a disagreeing reference pair refused before generation), and
+# the exclusive range `0..10` (ten iterations, the same fold as `to 9`), with
+# a variable exclusive end refused rather than read as inclusive, and a
+# variable inclusive bound with an `Index` parameter in the behavioural gate
+# (a negative `Index` argument refused by name), and that loop through `run`
+# (the prompt follows the reference's signature and loop header, and
+# `run --inputs` also passes the behavioural gate), and a `Bool` parameter and
+# return in the behavioural gate (a non-boolean token refused by name), and the
+# MIR reader counting `bool` parameters and returns (a `u8` parameter refused,
+# and a Bool reference verified through `run` at the CPS lowering), and the
+# MIR reader admitting a Bool literal on a bool place.
 
 SELFTEST_FAIL=0
 
@@ -1020,11 +1714,35 @@ cmd_selftest() {
     local branch_rust="$fixtures/BranchSum.rs"
     local loop_rust="$fixtures/LoopSum.rs"
     local bool_rust="$fixtures/BoolParam.rs"
+    local u8_rust="$fixtures/U8Param.rs"
     local if_same="$fixtures/IfSame.aum"
     local if_renamed="$fixtures/IfRenamed.aum"
     local if_swapped="$fixtures/IfSwapped.aum"
     local if_other="$fixtures/IfOther.aum"
     local if_rust="$fixtures/IfChoose.rs"
+    local if_choose="$fixtures/IfChoose.aum"
+    local tuple_rust="$fixtures/TuplePair.rs"
+    local tuple_wrong="$fixtures/TupleWrong.rs"
+    local tuple_ref="$fixtures/TuplePair.aum"
+    local tuple_cps="$fixtures/TuplePairCps.aum"
+    local mut_rust="$fixtures/BumpMut.rs"
+    local mut_wrong="$fixtures/MutWrong.rs"
+    local mut_ref="$fixtures/BumpMut.aum"
+    local mut_cps="$fixtures/BumpMutCps.aum"
+    local if_expr_rust="$fixtures/IfExpr.rs"
+    local if_expr="$fixtures/IfExpr.aum"
+    local let_rust="$fixtures/LetSum.rs"
+    local let_ref="$fixtures/LetSum.aum"
+    local loop_for_rust="$fixtures/LoopFor.rs"
+    local loop_while_rust="$fixtures/LoopWhile.rs"
+    local loop_excl_rust="$fixtures/LoopExclusive.rs"
+    local loop_excl_var_rust="$fixtures/LoopExclusiveVar.rs"
+    local loop_bound_rust="$fixtures/LoopBound.rs"
+    local loop_bound_ref="$fixtures/LoopBound.aum"
+    local bool_pick_rust="$fixtures/BoolPick.rs"
+    local bool_pick_ref="$fixtures/BoolPick.aum"
+    local bool_lit_rust="$fixtures/BoolLit.rs"
+    local loop_ref="$fixtures/LoopSum.aum"
     ST_TMP=$(mktemp -d)
     local tmp=$ST_TMP
     trap 'rm -rf "$ST_TMP"' EXIT
@@ -1038,11 +1756,28 @@ cmd_selftest() {
     [ -r "$branch_rust" ] || die 2 "missing fixture: $branch_rust"
     [ -r "$loop_rust" ] || die 2 "missing fixture: $loop_rust"
     [ -r "$bool_rust" ] || die 2 "missing fixture: $bool_rust"
+    [ -r "$bool_lit_rust" ] || die 2 "missing fixture: $bool_lit_rust"
     [ -r "$if_same" ] || die 2 "missing fixture: $if_same"
     [ -r "$if_renamed" ] || die 2 "missing fixture: $if_renamed"
     [ -r "$if_swapped" ] || die 2 "missing fixture: $if_swapped"
     [ -r "$if_other" ] || die 2 "missing fixture: $if_other"
     [ -r "$if_rust" ] || die 2 "missing fixture: $if_rust"
+    [ -r "$if_choose" ] || die 2 "missing fixture: $if_choose"
+    [ -r "$tuple_rust" ] || die 2 "missing fixture: $tuple_rust"
+    [ -r "$tuple_wrong" ] || die 2 "missing fixture: $tuple_wrong"
+    [ -r "$tuple_ref" ] || die 2 "missing fixture: $tuple_ref"
+    [ -r "$mut_rust" ] || die 2 "missing fixture: $mut_rust"
+    [ -r "$mut_wrong" ] || die 2 "missing fixture: $mut_wrong"
+    [ -r "$mut_ref" ] || die 2 "missing fixture: $mut_ref"
+    [ -r "$tuple_cps" ] || die 2 "missing fixture: $tuple_cps"
+    [ -r "$mut_cps" ] || die 2 "missing fixture: $mut_cps"
+    [ -r "$if_expr_rust" ] || die 2 "missing fixture: $if_expr_rust"
+    [ -r "$if_expr" ] || die 2 "missing fixture: $if_expr"
+    [ -r "$let_rust" ] || die 2 "missing fixture: $let_rust"
+    [ -r "$let_ref" ] || die 2 "missing fixture: $let_ref"
+    [ -r "$loop_for_rust" ] || die 2 "missing fixture: $loop_for_rust"
+    [ -r "$loop_while_rust" ] || die 2 "missing fixture: $loop_while_rust"
+    [ -r "$loop_ref" ] || die 2 "missing fixture: $loop_ref"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -1287,16 +2022,90 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
-        # 16. G12.7's second control: a `bool` parameter is outside the
-        #     fragment. Counting `: i64` in the header dropped it and reported
-        #     `0 i64 parameter(s)`, so the row pins the refusal itself.
+        # 16. G12.7: a `bool` parameter is counted as a bool parameter, not
+        #     dropped. Counting `: i64` in the header used to report
+        #     `0 i64 parameter(s)` and pass it silently.
         out=$("$SELF" mir --rust "$bool_rust" --function widened 2>&1)
         rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolParam.rs: widened is in the fragment: (no arithmetic op) (0 i64 parameter(s), 1 bool parameter(s), i64 return)'; then
+            st_ok "mir: a bool parameter is counted, not dropped"
+        else
+            st_no "mir: expected exit 0 counting 1 bool parameter (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 71. G12.7: a `bool` parameter and return with a bool `switchInt(copy)`
+        #     read as the comparison and `if` ops, so the reader names the whole
+        #     Bool function.
+        out=$("$SELF" mir --rust "$bool_pick_rust" --function pick 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick is in the fragment: cmp_lt, cmp_gt, if (2 i64 parameter(s), 1 bool parameter(s), bool return)'; then
+            st_ok "mir: a Bool parameter and return read as the named ops"
+        else
+            st_no "mir: expected exit 0 naming cmp_lt, cmp_gt, if and the Bool types (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 72. G12.7's parameter control: a `u8` parameter is refused as
+        #     `parameter`, not dropped from the count.
+        out=$("$SELF" mir --rust "$u8_rust" --function widened 2>&1)
+        rc=$?
         if [ "$rc" -eq 1 ] \
-            && printf '%s' "$out" | grep -q '\[FAIL\].*BoolParam.rs: widened is outside the compared fragment: parameter'; then
-            st_ok "mir control: a non-i64 parameter is refused, not dropped"
+            && printf '%s' "$out" | grep -q '\[FAIL\].*U8Param.rs: widened is outside the compared fragment: parameter'; then
+            st_ok "mir control: a non-i64/bool parameter is refused, not dropped"
         else
             st_no "mir control: expected exit 1 naming the parameter (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # What the installed logos can give for a reference pair: `equivalent`
+        # when it lowers both sides to the same normal form, `not covered` when
+        # it refuses the pair. Probe with the same call `run` makes so the
+        # selftest expects the verdict this binary can actually produce.
+        expected_reference_gate() { # rust-file austral-file entry
+            local lr=$1 la=$2 le=$3 lb
+            if lb=$(find_logos) \
+                && "$lb" iso-rust "$lr" "$la" --entry "$le" >/dev/null 2>&1; then
+                printf '%s' 'equivalent (rust_front vs Austral parser)'
+            else
+                printf '%s' 'not covered'
+            fi
+        }
+
+        # 73. G12.7 wired into `run`: the Bool reference reads in the fragment,
+        #     the CPS gate verifies the candidate, and the logos reference gate
+        #     reports whatever the installed logos can give: equivalent when
+        #     rust_front lowers `bool` parameters and return, not covered when
+        #     this logos refuses the pair.
+        local bool_ref_gate
+        bool_ref_gate=$(expected_reference_gate "$bool_pick_rust" "$bool_pick_ref" pick)
+        out=$("$SELF" run --rust "$bool_pick_rust" --reference "$bool_pick_ref" \
+            --function pick --candidate "$tmp/boolpick-run.aum" \
+            --generator "$stub boolpick" --oracle "$tmp/absent-oracle" \
+            --record "$tmp/boolpick-run.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/boolpick-run.json" \
+            && grep -q '"mir_gate": "in_fragment (cmp_lt, cmp_gt, if)"' "$tmp/boolpick-run.json" \
+            && grep -q '"body_gate": "cps lowering' "$tmp/boolpick-run.json" \
+            && grep -qF "\"reference_gate\": \"$bool_ref_gate" "$tmp/boolpick-run.json"; then
+            st_ok "run: a Bool reference reads in the MIR gate and the logos reference gate is $bool_ref_gate"
+        else
+            st_no "run: expected verified + in_fragment MIR gate + $bool_ref_gate logos gate (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 74. G12.7: a Bool literal (`const true` / `const false`) on a bool
+        #     place is admitted and named; it used to be refused as an
+        #     unknown `operation` though `rust_front` lowers the same literal.
+        out=$("$SELF" mir --rust "$bool_lit_rust" --function nonneg 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolLit.rs: nonneg is in the fragment: cmp_gte, if, bool_const (1 i64 parameter(s), bool return)'; then
+            st_ok "mir: a Bool literal is admitted on a bool place and named"
+        else
+            st_no "mir: expected exit 0 naming cmp_gte, if, bool_const and the Bool return (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
@@ -1410,7 +2219,10 @@ cmd_selftest() {
         #     record names which body gate decided and which gate is not covered.
         #     The oracle is named as absent on purpose: this fragment needs no net
         #     comparison, so a wiring that still asked the net layer would come
-        #     back a gap here instead of a verdict.
+        #     back a gap here instead of a verdict. The logos reference gate is
+        #     whatever the installed logos can give for this pair.
+        local if_ref_gate
+        if_ref_gate=$(expected_reference_gate "$if_rust" "$if_same" choose)
         out=$("$SELF" run --rust "$if_rust" --function choose \
             --reference "$if_same" --candidate "$tmp/if.aum" \
             --generator "$stub ifbody" --oracle "$tmp/absent-oracle" \
@@ -1418,7 +2230,8 @@ cmd_selftest() {
         rc=$?
         if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/if.json" \
             && grep -q '"body_gate": "cps lowering' "$tmp/if.json" \
-            && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json"; then
+            && grep -q '"closed_value_gate": "not-covered"' "$tmp/if.json" \
+            && grep -qF "\"reference_gate\": \"$if_ref_gate" "$tmp/if.json"; then
             st_ok "run: an if body is verified at the CPS lowering with no net oracle, and the record says what was not covered"
         else
             st_no "run: expected an if body to be compared, not refused (rc=$rc)"
@@ -1443,6 +2256,730 @@ cmd_selftest() {
             st_no "run control: expected exit 1 + a CPS difference through run (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
+
+        # 25. M2's subset lists a tuple return: `&mut T` becomes a returned
+        #     `(T, R)` pair. The reader names the tuple and accepts `(i64, i64)`.
+        #     It names it only: nothing here lowers it.
+        out=$("$SELF" mir --rust "$tuple_rust" --function swap_pair 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair is in the fragment: tuple (2 i64 parameter(s), (i64, i64) return)'; then
+            st_ok "mir: a tuple return reads as one tuple with the (i64, i64) return named"
+        else
+            st_no "mir: expected exit 0 naming tuple and the (i64, i64) return (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 26. The control: a tuple of any types is not that pair. The body is
+        #     inside the fragment, so a reader that admitted any tuple return
+        #     would read this function as covered.
+        out=$("$SELF" mir --rust "$tuple_wrong" --function pair_bad 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*TupleWrong.rs: pair_bad returns (i64, bool); the compared fragment is i64, bool or the returned pair'; then
+            st_ok "mir control: a tuple return with a wrong element type is refused, with the type shown"
+        else
+            st_no "mir control: expected exit 1 naming the (i64, bool) return (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 36. M2's `&mut T` convention: one `&mut i64` parameter is lowered as
+        #     the returned `(i64, i64)` pair. The reader names the parameter and
+        #     accepts the write and the read through it.
+        out=$("$SELF" mir --rust "$mut_rust" --function bump 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump is in the fragment: add (1 i64 parameter(s), 1 &mut i64 parameter, (i64, i64) return'; then
+            st_ok "mir: a &mut i64 parameter reads as the returned (i64, i64) pair"
+        else
+            st_no "mir: expected exit 0 naming the &mut i64 parameter and the pair (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 37. The control: a second `&mut` parameter is not the one returned
+        #     pair, so the reader refuses it as `parameter` rather than
+        #     counting zero `i64` parameters and passing the body.
+        out=$("$SELF" mir --rust "$mut_wrong" --function pair_mut 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*MutWrong.rs: pair_mut is outside the compared fragment: parameter'; then
+            st_ok "mir control: a second &mut parameter is refused as parameter"
+        else
+            st_no "mir control: expected exit 1 naming the parameter refusal (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 47-49. The behavioural gate (G12.8): both sides are compiled and run
+        #     on an explicit input set, and the output lists must match. The
+        #     output channel is Pervasive `printLn` (stdout), measured: an
+        #     `Int64` entrypoint is refused, but an `ExitCode` entrypoint can
+        #     print a computed `Int64`.
+        out=$("$SELF" behaviour --rust "$rust" --austral "$ref" --function add_pair \
+            --inputs "0 0;1 2;3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair agrees on 3 input(s): 0 0 => 0; 1 2 => 3; 3 4 => 7;'; then
+            st_ok "behaviour: both sides agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the three outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 48. The control: the cheat body agrees with `main`'s fixed call (and
+        #     with the closed-value gate) but differs on another input.
+        sed 's/return (x + y);/return ((x - y) + 8);/' "$ref" > "$tmp/behaviour-cheat.aum"
+        out=$("$SELF" behaviour --rust "$rust" --austral "$tmp/behaviour-cheat.aum" --function add_pair \
+            --inputs "1 2;3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair differs on the input set' \
+            && printf '%s' "$out" | grep -q 'input 1 2: rust 3, austral 7'; then
+            st_ok "behaviour control: a different output on an input is a counterexample"
+        else
+            st_no "behaviour control: expected exit 1 naming input 1 2 (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 49. The trap case: both sides stop on the overflowing input, and
+        #     step 5 counts "both abort" as equal (SIGABRT on the Rust side, a
+        #     non-zero stop on the Austral side).
+        cat > "$tmp/BehTrap.rs" <<'BEH_EOF'
+pub fn mul(a: i64, b: i64) -> i64 {
+    a * b
+}
+BEH_EOF
+        cat > "$tmp/BehTrap.aum" <<'BEH_EOF'
+module body BehTrap is
+    function mul(a: Int64, b: Int64): Int64 is
+        return trappingMultiply(a, b);
+    end;
+
+    function main(): Int64 is
+        return mul(2, 3);
+    end;
+end module body.
+BEH_EOF
+        out=$("$SELF" behaviour --rust "$tmp/BehTrap.rs" --austral "$tmp/BehTrap.aum" \
+            --function mul --inputs "9223372036854775807 2" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BehTrap.rs: mul stops on the input set on both sides (rust status 134, austral status 255)'; then
+            st_ok "behaviour: both sides stopping on the input set counts as equal"
+        else
+            st_no "behaviour: expected exit 0 naming both stops (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 50. `run --inputs`: the behavioural gate runs after the body gate and
+        #     the record names the input set and the verdict.
+        if [ ! -x "$oracle" ]; then
+            st_gap "row 50 not made: dnx-verify is needed for the net gates of run"
+        else
+            out=$("$SELF" run --rust "$rust" --reference "$ref" \
+                --candidate "$tmp/behaviour-run.aum" --generator "$stub clean" \
+                --inputs "0 0;1 2;3 4" --record "$tmp/behaviour-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && grep -q '"behavioural_gate": "agreed on inputs: 0 0;1 2;3 4"' "$tmp/behaviour-run.json" \
+                && grep -q '"inputs": "0 0;1 2;3 4"' "$tmp/behaviour-run.json"; then
+                st_ok "run --inputs: the behavioural gate runs and the record names the input set"
+            else
+                st_no "run --inputs: expected verified + behavioural_gate agreed + inputs (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+        fi
+
+        # 51-53 and 57 need the logos binary from ../unfer (rows 51-53 also need
+        # the compiler; 54-56 are behavioural and need only rustc and austral).
+        if [ -x "$austral" ] && find_logos >/dev/null 2>&1; then
+            local loop_rust_cps_probe has_loop_rust_cps=1
+            loop_rust_cps_probe=$("$(find_logos)" rust-cps 2>&1 || true)
+            case "$loop_rust_cps_probe" in
+                *"Unknown subcommand"*) has_loop_rust_cps=0 ;;
+            esac
+            if [ "$has_loop_rust_cps" -eq 0 ]; then
+                st_gap "rows 51-53, 58-62, 64, 67 and 68 not made: this logos has no rust-cps subcommand"
+            else
+            # 51. M3: a counted Rust `for` lowers to the same finite-range
+            #     fold the compiler emits for Austral's `for` loop (the
+            #     loop variable, the bound temporaries, and the appended
+            #     increment), compared after `let`-local renaming.
+            out=$("$SELF" rust-cps --rust "$loop_for_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopFor.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a counted for lowers to the compiler's finite-range loop"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 52. M3: a bounded Rust `while` (a mutable counter, guard
+            #     `counter <= END`, body ending `counter = counter + 1;`)
+            #     lowers to the same finite-range fold as the `for` above.
+            out=$("$SELF" rust-cps --rust "$loop_while_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopWhile.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a bounded while lowers to the same finite-range loop"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 53. The control: a changed loop body is a different CPS body,
+            #     reported with both sides shown.
+            sed 's/total := total + n;/total := total + 1;/' "$loop_ref" > "$tmp/loop-wrong.aum"
+            out=$("$SELF" rust-cps --rust "$loop_for_rust" --austral "$tmp/loop-wrong.aum" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*LoopFor.rs: sum_to lowers to a different CPS body' \
+                && printf '%s' "$out" | grep -q 'austral: .*(v1 + 1)'; then
+                st_ok "rust-cps control: a changed loop body is a different CPS body, with both shown"
+            else
+                st_no "rust-cps control: expected exit 1 naming (v1 + 1) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 61. M3 exclusive range: `for i in 0..10` is ten iterations, so
+            #     it lowers to the same fold as `for i from 0 to 9`.
+            out=$("$SELF" rust-cps --rust "$loop_excl_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopExclusive.rs: sum_to lowers to the same CPS body as .*LoopSum.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: an exclusive range lowers to the inclusive finite-range fold"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 62. The exclusive-range control: a variable end is refused rather
+            #     than treated as inclusive, with the range shape named.
+            out=$("$SELF" rust-cps --rust "$loop_excl_var_rust" --austral "$loop_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 2 ] \
+                && printf '%s' "$out" | grep -q 'exclusive range `A..B` is admitted only with a positive integer literal end'; then
+                st_ok "rust-cps control: a variable exclusive end is refused, not read as inclusive"
+            else
+                st_no "rust-cps control: expected exit 2 naming the exclusive-range rule (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 64. M3 variable inclusive bound: a Rust `for i in 0..=m` lowers to
+            #     the same CPS body as the Austral `for i from 0 to m` whose
+            #     bound parameter is `Index`.
+            out=$("$SELF" rust-cps --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*LoopBound.rs: sum_to lowers to the same CPS body as .*LoopBound.aum: .*while (v4 <= v3)'; then
+                st_ok "rust-cps: a variable inclusive bound lowers like the Austral Index-bound for"
+            else
+                st_no "rust-cps: expected exit 0 naming while (v4 <= v3) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 67. M3 `run` with an `Index`-bound loop reference: the prompt
+            #     follows the reference's own signature and loop header, and
+            #     the run verifies the candidate at the CPS lowering.
+            out=$("$SELF" run --rust "$loop_bound_rust" --function sum_to \
+                --reference "$loop_bound_ref" --candidate "$tmp/loopb-run.aum" \
+                --generator "$stub loopbound" --oracle "$tmp/absent-oracle" \
+                --prompt-out "$tmp/loopb-prompt.txt" \
+                --record "$tmp/loopb-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loopb-run.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loopb-run.json" \
+                && grep -q '"reference_gate": "equivalent (rust_front CPS vs Austral CPS)"' "$tmp/loopb-run.json" \
+                && grep -qF 'function sum_to(n: Int64, m: Index): Int64 is' "$tmp/loopb-prompt.txt" \
+                && grep -qF 'for i from 0 to m do' "$tmp/loopb-prompt.txt"; then
+                st_ok "run: an Index-bound loop reference is verified, and the prompt names its signature and loop header"
+            else
+                st_no "run: expected verified + prompt naming the reference signature and loop header (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+                [ -r "$tmp/loopb-prompt.txt" ] && sed 's/^/         /' "$tmp/loopb-prompt.txt" | head -n 25
+            fi
+
+            # 68. M3 `run --inputs` on that loop: the behavioural gate runs too,
+            #     with the `Index` bound taken from the non-negative inputs.
+            out=$("$SELF" run --rust "$loop_bound_rust" --function sum_to \
+                --reference "$loop_bound_ref" --candidate "$tmp/loopb-beh.aum" \
+                --generator "$stub loopbound" --inputs "1 9;4 4" \
+                --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loopb-beh.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loopb-beh.json" \
+                && grep -q '"behavioural_gate": "agreed on inputs: 1 9;4 4"' "$tmp/loopb-beh.json" \
+                && grep -q '"inputs": "1 9;4 4"' "$tmp/loopb-beh.json" \
+                && grep -q '"step_bound": "bounded finite-range fold' "$tmp/loopb-beh.json"; then
+                st_ok "run --inputs: the Index-bound loop run also passes the behavioural gate"
+            else
+                st_no "run --inputs: expected verified + behavioural_gate agreed for the loop (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 58. M3 wired into `run`: a loop reference used to stop the run at
+            #     the MIR read as a gap (row 15). The MIR gate is now recorded
+            #     as not covered, the Rust side is read by rust-cps (the
+            #     reference gate), and the candidate is compared at the CPS
+            #     lowering with no net oracle named.
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$loop_ref" --candidate "$tmp/loop-run.aum" \
+                --generator "$stub loopbody" --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loop-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/loop-run.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loop-run.json" \
+                && grep -q '"closed_value_gate": "not-covered"' "$tmp/loop-run.json" \
+                && grep -q '"mir_gate": "not covered — the MIR reader refuses a loop' "$tmp/loop-run.json" \
+                && grep -q '"reference_gate": "equivalent (rust_front CPS vs Austral CPS)"' "$tmp/loop-run.json" \
+                && grep -q '"step_bound": "bounded finite-range fold' "$tmp/loop-run.json"; then
+                st_ok "run: a loop reference is verified at the CPS lowering, read by rust-cps, with the MIR gate not covered"
+            else
+                st_no "run: expected a loop reference to be compared, not refused (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 59. The loop run's control: a changed loop body is refused there.
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$loop_ref" --candidate "$tmp/loop-wrong-run.aum" \
+                --generator "$stub loopwrong" --max-retries 0 \
+                --oracle "$tmp/absent-oracle" --record "$tmp/loop-wrong-run.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && grep -q '"body_gate": "cps lowering' "$tmp/loop-wrong-run.json" \
+                && grep -q '"open_body_gate": "different"' "$tmp/loop-wrong-run.json" \
+                && printf '%s' "$out" | grep -q 'lowers to a different CPS body'; then
+                st_ok "run control: a loop candidate with a changed body is refused by the CPS gate"
+            else
+                st_no "run control: expected exit 1 + a CPS difference for the loop body (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 60. The loop reference gate's control: a Rust source and an
+            #     Austral reference that lower to different loop bodies stop
+            #     the run before any candidate is generated.
+            sed 's/total := total + n;/total := total + 1;/' "$loop_ref" > "$tmp/loop-ref-wrong.aum"
+            out=$("$SELF" run --rust "$loop_for_rust" --function sum_to \
+                --reference "$tmp/loop-ref-wrong.aum" --candidate "$tmp/loop-refdiff.aum" \
+                --generator "$stub loopbody" --oracle "$tmp/absent-oracle" \
+                --record "$tmp/loop-refdiff.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q 'lower to different CPS bodies' \
+                && [ ! -e "$tmp/loop-refdiff.aum" ]; then
+                st_ok "run control: a Rust and an Austral loop reference that disagree are refused before generation"
+            else
+                st_no "run control: expected exit 1 and no candidate written for the loop references (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+            fi
+        else
+            st_gap "rows 51-53, 58-62, 64, 67 and 68 not made: the compiler and logos are both needed"
+        fi
+
+        # 54. M3 behavioural gate: the Rust `for` and the Austral `for`
+        #     print the same results on the input set.
+        out=$("$SELF" behaviour --rust "$loop_for_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopFor.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the Rust for and the Austral for agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 55. M3 behavioural gate for the bounded `while`: it lowers and
+        #     runs as the same fold, so the outputs must match too.
+        out=$("$SELF" behaviour --rust "$loop_while_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhile.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the bounded while and the Austral for agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 63. M3 behavioural gate for the exclusive range: `0..10` runs ten
+        #     times, so it prints the same outputs as the Austral `to 9`.
+        out=$("$SELF" behaviour --rust "$loop_excl_rust" --austral "$loop_ref" --function sum_to \
+            --inputs "0;1;4;-3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopExclusive.rs: sum_to agrees on 4 input(s): 0 => 0; 1 => 10; 4 => 40; -3 => -30;'; then
+            st_ok "behaviour: the exclusive range agrees with the Austral for on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four loop outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 65. M3 behavioural gate with an `Index` parameter: the Rust bound is
+        #     `i64`, the Austral bound is `Index`, and the non-negative inputs
+        #     print the same results.
+        out=$("$SELF" behaviour --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to \
+            --inputs "0 9;1 9;4 9;-3 4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopBound.rs: sum_to agrees on 4 input(s): 0 9 => 0; 1 9 => 10; 4 9 => 40; -3 4 => -15;'; then
+            st_ok "behaviour: the Index-bounded loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four outputs for LoopBound (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 66. The `Index` parameter control: a negative value is refused before
+        #     either side is built, naming the parameter and the rule.
+        out=$("$SELF" behaviour --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to \
+            --inputs "4 -1" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] \
+            && printf '%s' "$out" | grep -q "not a non-negative integer in input '4 -1' for Index parameter m: -1"; then
+            st_ok "behaviour control: a negative Index argument is refused by name"
+        else
+            st_no "behaviour control: expected exit 2 naming the Index parameter rule (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 69. The behavioural gate with a `Bool` parameter and a `Bool`
+        #     return: the inputs use `true`/`false` tokens and the outputs
+        #     print as `true`/`false` on both sides.
+        out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
+            --inputs "true 3 0;false 0 -2;true -2 0;false 0 3" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick agrees on 4 input(s): true 3 0 => true; false 0 -2 => true; true -2 0 => false; false 0 3 => false;'; then
+            st_ok "behaviour: a Bool parameter and Bool return agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four Bool outputs (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 70. The `Bool` parameter control: a token other than `true`/`false`
+        #     is refused before either side is built, naming the parameter.
+        out=$("$SELF" behaviour --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick \
+            --inputs "yes 3 0" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] \
+            && printf '%s' "$out" | grep -q "not a boolean (true or false) in input 'yes 3 0' for Bool parameter flag: yes"; then
+            st_ok "behaviour control: a non-boolean input token is refused by name"
+        else
+            st_no "behaviour control: expected exit 2 naming the Bool parameter rule (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 56. M3 behavioural control: a reference one iteration short is
+        #     a counterexample on input 1 (Rust 10, Austral 9).
+        sed 's/for i from 0 to 9 do/for i from 0 to 8 do/' "$loop_ref" > "$tmp/loop-short.aum"
+        out=$("$SELF" behaviour --rust "$loop_for_rust" --austral "$tmp/loop-short.aum" --function sum_to \
+            --inputs "1;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] \
+            && printf '%s' "$out" | grep -q '\[FAIL\].*LoopFor.rs: sum_to differs on the input set' \
+            && printf '%s' "$out" | grep -q 'input 1: rust 10, austral 9'; then
+            st_ok "behaviour control: a loop one iteration short is a counterexample"
+        else
+            st_no "behaviour control: expected exit 1 naming input 1: rust 10, austral 9 (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 27-31, 34-35 and 38-40 need the logos binary from ../unfer: the Rust->CoreIR lowering
+        # lives there (`logos iso-rust`) and no other tool lowers the Rust side.
+        local logos_bin=${UNFER_LOGOS_BIN:-} cand
+        if [ -z "$logos_bin" ]; then
+            for cand in "$ROOT/../unfer/target/release/logos" "$ROOT/../unfer/target/debug/logos"; do
+                if [ -x "$cand" ]; then
+                    logos_bin=$cand
+                    break
+                fi
+            done
+        fi
+        if [ -z "$logos_bin" ] || [ ! -x "$logos_bin" ]; then
+            st_gap "rows 27-31, 34-35, 38-46 not made: no logos binary (set UNFER_LOGOS_BIN)"
+        else
+            # 27. M2's differential check: the Rust reference is lowered, not
+            #     only named, and its normal form matches the Austral
+            #     reference's. Without this row nothing would check that the
+            #     lowering is wired to a real front end.
+            out=$("$SELF" coreir --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair lowers to the same normal form as in .*AddPair.aum: (Add64 x y)'; then
+                st_ok "coreir: the Rust reference lowers to the same normal form as the Austral one"
+            else
+                st_no "coreir: expected exit 0 naming (Add64 x y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 28. The same check on the `if` fragment. The Austral form uses
+            #     `let` literals plus `return (if ... then a else b);`, which
+            #     both the compiler and the logos parser accept, so the two
+            #     front ends really compare the same function.
+            out=$("$SELF" coreir --rust "$if_rust" --austral "$if_choose" --function choose 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*IfChoose.rs: choose lowers to the same normal form as in .*IfChoose.aum: (ite (Lt64 n 2) 1 2)'; then
+                st_ok "coreir: an if body lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming the ite on both sides (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 29. The control: one operator changed in the Austral body lowers
+            #     to a different normal form, and the gate must say so with
+            #     both forms shown.
+            sed 's/return (x + y);/return (x - y);/' "$ref" > "$tmp/ref-sub.aum"
+            out=$("$SELF" coreir --rust "$rust" --austral "$tmp/ref-sub.aum" --function add_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair lowers to a different normal form' \
+                && printf '%s' "$out" | grep -q 'austral: (Sub64 x y)'; then
+                st_ok "coreir control: a changed operator is a different normal form, with both shown"
+            else
+                st_no "coreir control: expected exit 1 naming (Sub64 x y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 38. The tuple return that M2's `&mut T` convention produces: both
+            #     sides build the same tagged pair, so the differential covers
+            #     the tuple as well as the straight-line arithmetic.
+            out=$("$SELF" coreir --rust "$tuple_rust" --austral "$tuple_ref" --function swap_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair lowers to the same normal form as in .*TuplePair.aum: Tag200(y, x)'; then
+                st_ok "coreir: the tuple return lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming Tag200(y, x) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 39. The `&mut i64` convention: the Austral side reads the same
+            #     pair `(Add64 x y)` twice, through the clone chain the linear
+            #     checker needs, so the pair matches the Rust lowering.
+            out=$("$SELF" coreir --rust "$mut_rust" --austral "$mut_ref" --function bump 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] \
+                && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump lowers to the same normal form as in .*BumpMut.aum: Tag200((Add64'; then
+                st_ok "coreir: a &mut i64 pair lowers to the same normal form on both sides"
+            else
+                st_no "coreir: expected exit 0 naming Tag200((Add64 ... (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 40. The control: the pair with its elements swapped is a
+            #     different normal form, so the tuple differential compares the
+            #     values and not only the constructor.
+            sed 's/Tag200(y, x)/Tag200(x, y)/' "$tuple_ref" > "$tmp/tuple-swapped.aum"
+            out=$("$SELF" coreir --rust "$tuple_rust" --austral "$tmp/tuple-swapped.aum" --function swap_pair 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q '\[FAIL\].*TuplePair.rs: swap_pair lowers to a different normal form' \
+                && printf '%s' "$out" | grep -q 'austral: Tag200(x, y)'; then
+                st_ok "coreir control: a swapped pair is a different normal form, with both shown"
+            else
+                st_no "coreir control: expected exit 1 naming Tag200(x, y) (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            local rust_cps_probe has_rust_cps=1
+            rust_cps_probe=$("$logos_bin" rust-cps 2>&1 || true)
+            case "$rust_cps_probe" in
+                *"Unknown subcommand"*) has_rust_cps=0 ;;
+            esac
+            if [ "$has_rust_cps" -eq 0 ]; then
+                st_gap "rows 41-46 not made: this logos has no rust-cps subcommand"
+            elif [ ! -x "$austral" ]; then
+                st_gap "rows 41-46 not made: the compiler is needed for the CPS reference"
+            else
+                # 41. M2's Rust->CPS lowering against the compiler on the same
+                #     function: the straight-line body reads identically.
+                out=$("$SELF" rust-cps --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*AddPair.rs: add_pair lowers to the same CPS body as .*AddPair.aum: return (x + y)'; then
+                    st_ok "rust-cps: the straight-line body lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming return (x + y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 42. The expression `if` fragment: Rust Ite and the compiler's
+                #     `__if_expr` agree on the condition and both arms.
+                out=$("$SELF" rust-cps --rust "$if_expr_rust" --austral "$if_expr" --function choose 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*IfExpr.rs: choose lowers to the same CPS body as .*IfExpr.aum: return __if_expr((n < 2), one, two)'; then
+                    st_ok "rust-cps: an expression if lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming __if_expr((n < 2), one, two) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 43. A `let`: both sides declare the local zeroed, assign it,
+                #     and read it; the local name is normalised because the Rust
+                #     lowering and the Austral source pick different names.
+                out=$("$SELF" rust-cps --rust "$let_rust" --austral "$let_ref" --function double 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LetSum.rs: double lowers to the same CPS body as .*LetSum.aum: let v1 = 0; v1 = (x + y); return (v1 \* 2)'; then
+                    st_ok "rust-cps: a let lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming let v1 = 0; v1 = (x + y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 44. The tuple return: Rust's `(y, x)` and the compiler's union
+                #     constructor are the same `__union_new(24, 0, y, x)` call.
+                out=$("$SELF" rust-cps --rust "$tuple_rust" --austral "$tuple_cps" --function swap_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*TuplePair.rs: swap_pair lowers to the same CPS body as .*TuplePairCps.aum: return __union_new(24, 0, y, x)'; then
+                    st_ok "rust-cps: a tuple return lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming __union_new(24, 0, y, x) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 45. The `&mut i64` pair: Clone/Drop are erased in CPS, so both
+                #     sides read the returned pair with the new value twice.
+                out=$("$SELF" rust-cps --rust "$mut_rust" --austral "$mut_cps" --function bump 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BumpMut.rs: bump lowers to the same CPS body as .*BumpMutCps.aum: let v1 = 0; v1 = (x + y); return __union_new(24, 0, v1, v1)'; then
+                    st_ok "rust-cps: the &mut i64 pair lowers to the same CPS body as the compiler"
+                else
+                    st_no "rust-cps: expected exit 0 naming let v1 = 0; ... __union_new(24, 0, v1, v1) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 46. The control: one operator changed in the Austral reference
+                #     is a different CPS body and must be reported with both.
+                sed 's/x + y/x - y/' "$ref" > "$tmp/cps-sub.aum"
+                out=$("$SELF" rust-cps --rust "$rust" --austral "$tmp/cps-sub.aum" --function add_pair 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*AddPair.rs: add_pair lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'austral: return (x - y)'; then
+                    st_ok "rust-cps control: a changed operator is a different CPS body, with both shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming return (x - y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+            fi
+
+            if [ -x "$austral" ]; then
+                # 57. M3 keeps the structural gate refusing loops: the CoreIR
+                #     lowering is not widened by the CPS loop lowering and names
+                #     the loop keyword it refuses.
+                cat > "$tmp/for-structure.rs" <<'RS_EOF'
+pub fn sum_to(n: i64) -> i64 {
+    for i in 0..=9 {
+        return n;
+    }
+    0
+}
+RS_EOF
+                out=$("$SELF" coreir --rust "$tmp/for-structure.rs" --austral "$loop_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`for` is a keyword the fragment does not lower'; then
+                    st_ok "coreir control: the structural gate still refuses a loop and names it"
+                else
+                    st_no "coreir control: expected exit 2 naming the refused `for` keyword (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+            else
+                st_gap "row 57 not made: the compiler is needed for the structural control"
+            fi
+
+            # 30. G12.10 wired into `run`: before the generator is called, the
+            #     Rust reference and the Austral reference are checked to lower
+            #     to the same normal form, and the record says the gate ran.
+            out=$("$SELF" run --rust "$rust" --reference "$ref" \
+                --candidate "$tmp/refgate.aum" --generator "$stub clean" \
+                --record "$tmp/refgate.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/refgate.json" \
+                && grep -q '"reference_gate": "equivalent' "$tmp/refgate.json"; then
+                st_ok "run: the reference pair is lowered and compared before the loop runs"
+            else
+                st_no "run: expected the reference gate to report equivalent (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 31. The control: a Rust reference whose body disagrees with the
+            #     Austral reference stops the run before any candidate is
+            #     generated, so a contradictory pair cannot be "verified".
+            sed 's/x + y/x - y/' "$rust" > "$tmp/add-sub.rs"
+            out=$("$SELF" run --rust "$tmp/add-sub.rs" --reference "$ref" \
+                --candidate "$tmp/refdiff.aum" --generator "$stub clean" \
+                --record "$tmp/refdiff.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && printf '%s' "$out" | grep -q 'lower to different normal forms' \
+                && [ ! -e "$tmp/refdiff.aum" ]; then
+                st_ok "run control: a Rust and an Austral reference that disagree are refused before generation"
+            else
+                st_no "run control: expected exit 1 and no candidate written (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 34. An expression-form `if` reference: `IfChoose.aum` passes the
+            #     `let`/`return` shape, then the net hash refuses the `if`
+            #     inside the return, and the run used to stop there as a gap.
+            #     The `if` test comes first now, so the run takes the CPS
+            #     lowering gate and the reference pair agrees through logos.
+            out=$("$SELF" run --rust "$if_rust" --reference "$if_choose" \
+                --function choose --candidate "$tmp/ifchoose.aum" \
+                --generator "$stub ifchoose" --record "$tmp/ifchoose.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/ifchoose.json" \
+                && grep -q '"reference_gate": "equivalent' "$tmp/ifchoose.json" \
+                && grep -q '"body_gate": "cps lowering' "$tmp/ifchoose.json" \
+                && grep -q '"closed_value_gate": "not-covered"' "$tmp/ifchoose.json"; then
+                st_ok "run: an expression-form if reference takes the CPS gate, with the reference pair agreeing through logos"
+            else
+                st_no "run: expected verified + reference_gate equivalent + CPS gate for IfChoose.aum (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+
+            # 35. The control: the same expression-form `if` with swapped arms
+            #     is refused by the CPS lowering gate, so the routed gate still
+            #     compares the program.
+            out=$("$SELF" run --rust "$if_rust" --reference "$if_choose" \
+                --function choose --candidate "$tmp/ifchoose-swap.aum" \
+                --generator "$stub ifchoose-swap" --max-retries 0 \
+                --record "$tmp/ifchoose-swap.json" 2>&1)
+            rc=$?
+            if [ "$rc" -eq 1 ] \
+                && grep -q '"body_gate": "cps lowering' "$tmp/ifchoose-swap.json" \
+                && grep -q '"open_body_gate": "different"' "$tmp/ifchoose-swap.json" \
+                && printf '%s' "$out" | grep -q 'lower to different CPS bodies\|lowers to a different CPS body'; then
+                st_ok "run control: an expression-form if with swapped arms is refused by the CPS gate"
+            else
+                st_no "run control: expected exit 1 + a CPS difference for the swapped arms (rc=$rc)"
+                printf '%s\n' "$out" | sed 's/^/         /'
+            fi
+        fi
+
+        # 32. No logos binary in `run`: the gate is recorded as not covered, not
+        #     a gap and not a silent pass.
+        out=$(UNFER_LOGOS_BIN="$tmp/absent-logos" "$SELF" run --rust "$rust" \
+            --reference "$ref" --candidate "$tmp/nologos.aum" \
+            --generator "$stub clean" --record "$tmp/nologos.json" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] && grep -q '"verdict": "verified"' "$tmp/nologos.json" \
+            && grep -q '"reference_gate": "not covered — no logos binary' "$tmp/nologos.json"; then
+            st_ok "run: no logos binary is recorded as not covered, not a silent pass"
+        else
+            st_no "run: expected verified + not covered for the missing logos binary (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 33. No logos binary: a gap, not a failure and not a pass.
+        out=$(UNFER_LOGOS_BIN="$tmp/absent-logos" "$SELF" coreir \
+            --rust "$rust" --austral "$ref" --function add_pair 2>&1)
+        rc=$?
+        if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\] UNFER_LOGOS_BIN=.* is not executable'; then
+            st_ok "coreir: an absent logos binary is exit 2 + [gap]"
+        else
+            st_no "coreir: expected exit 2 + [gap] for an absent logos binary (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
     fi
 
     if [ "$SELFTEST_FAIL" -ne 0 ]; then
@@ -1459,6 +2996,9 @@ case ${1:-} in
     trap) shift; cmd_trap "$@" ;;
     cps) shift; cmd_cps "$@" ;;
     mir) shift; cmd_mir "$@" ;;
+    coreir) shift; cmd_coreir "$@" ;;
+    rust-cps) shift; cmd_rust_cps "$@" ;;
+    behaviour) shift; cmd_behaviour "$@" ;;
     body)
         shift
         [ $# -eq 2 ] || die 2 "body FILE FUNCTION"

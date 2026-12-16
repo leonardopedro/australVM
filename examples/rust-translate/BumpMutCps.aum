@@ -1,0 +1,16 @@
+module body BumpMutCps is
+    union Pair: Free is
+        case Mk is
+            a: Int64;
+            b: Int64;
+    end;
+
+    function bump(x: Int64, y: Int64): Pair is
+        let nx: Int64 := (x + y);
+        return Mk(a => nx, b => nx);
+    end;
+
+    function main(): Int64 is
+        return 0;
+    end;
+end module body.

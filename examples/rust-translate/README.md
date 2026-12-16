@@ -4,7 +4,7 @@ This directory is the fixture set for [`scripts/llm-translate`](../../scripts/ll
 the bounded translation loop of [PLAN_avm_pkg.md §12](../../PLAN_avm_pkg.md).
 A model, or `stub-generator` standing in for one, writes an Austral module; the
 loop first reads the Rust reference from its MIR and then accepts a candidate
-only when three gates agree.
+only when the gates agree. An explicit input set adds the behavioural gate.
 
 ## The pair
 
@@ -12,25 +12,47 @@ only when three gates agree.
 |---|---|
 | `AddPair.rs` | the reference function, `fn add_pair(x: i64, y: i64) -> i64` |
 | `AddPair.aum` | its trusted Austral translation, plus a `main` that calls it with `(3, 4)` |
-| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother` |
+| `stub-generator` | a fixture generator: `clean`, `twostmt`, `mutant`, `cheat`, `broken`, `eventually`, `ifbody`, `ifother`, `ifchoose`, `ifchoose-swap`, `loopbody`, `loopwrong`, `loopother`, `loopbound`, `boolpick` |
 | `IfBranch.aum` | the G12.2 control: an `if` body the compiler accepts and the net translator refuses |
 | `IfSame.aum` | the G12.9 reference: the `if` body the CPS comparison starts from |
 | `IfRenamed.aum` | the same `if` body in a second module, so the CPS bodies and lowerings must agree |
 | `IfSwapped.aum` | the G12.9 control: swapped arms, so the CPS bodies must differ |
 | `IfOther.aum` | the G12.9 control: the same `choose` and a `main` that calls it with `4`, so the whole lowering differs |
 | `IfChoose.rs` | the Rust side of that `if` fragment, for `run`: its MIR reads as `cmp_lt` and `if` |
+| `IfChoose.aum` | the same `choose` in the `let` + `return (if … then … else …)` form, for the `coreir` differential |
+| `IfExpr.rs` / `IfExpr.aum` | the expression-`if` pair for the `rust-cps` differential (typed parameters so the compiler accepts the reference) |
+| `LetSum.rs` / `LetSum.aum` | the `let` pair for the `rust-cps` differential |
 | `BranchSum.rs` | the G12.7 `if` fixture: a comparison and a bool switch, read as `cmp_gt` and `if` |
+| `TuplePair.rs` | the G12.7 tuple-return fixture: `(i64, i64)` read as `tuple` |
+| `TuplePair.aum` | the same pair in the `Tag200(y, x)` wire form, for the `coreir` differential |
+| `TuplePairCps.aum` | the same pair as a compiler-valid union, for the `rust-cps` differential |
+| `TupleWrong.rs` | the G12.7 control: a `(i64, bool)` return the reader refuses with the type shown |
+| `BumpMut.rs` | the G12.7 `&mut i64` fixture: one `&mut i64` parameter read as the returned `(i64, i64)` pair |
+| `BumpMut.aum` | the same returned pair in the `Tag200` wire form, for the `coreir` differential |
+| `BumpMutCps.aum` | the same pair as a compiler-valid union, for the `rust-cps` differential |
+| `MutWrong.rs` | the G12.7 control: a second `&mut` parameter the reader refuses as `parameter` |
 | `LoopSum.rs` | the G12.7 control: a `while` body the MIR reader must refuse as a `loop` |
-| `BoolParam.rs` | the G12.7 control: a `bool` parameter the MIR reader must refuse as `parameter` |
+| `LoopFor.rs` / `LoopWhile.rs` | the M3 loop fixtures: a counted `for i in 0..=9` and a bounded `while` that must lower to the same finite-range fold |
+| `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
+| `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
+| `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
+| `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run` and the behavioural gate (`true`/`false` input tokens) |
+| `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
+| `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
+| `BoolParam.rs` | the G12.7 `bool`-parameter check: the reader counts it as a bool parameter instead of dropping it |
+| `U8Param.rs` | the G12.7 control: a `u8` parameter the MIR reader must refuse as `parameter` |
 | `OverflowMul.rs` / `OverflowMul.aum` | the G12.5 trap pair: a `u64` product that does not fit |
 
-`AddPair.rs` has no Rust→net *lowering* behind it: the lowering is M2 in §12
-and is not done. What exists since 2026-12-14 is a MIR reader (`scripts/llm-translate mir`)
-that names the ops of a Rust body (arithmetic and the `if` shape) and refuses any
-other construct, so the Rust file is read rather than quoted. `AddPair.aum` stays the human-authored
-ground truth the gates compare against.
+`AddPair.rs` has a Rust→CoreIR lowering in `../unfer/logos` (`rust_front`, M2 of
+§12) and a Rust→CPS lowering built from it (`logos rust-cps`). On this side a
+MIR reader (`scripts/llm-translate mir`) names the ops of a Rust body
+(arithmetic, the `if` shape, the tuple return) and refuses any other construct,
+so the Rust file is read rather than quoted; `coreir` and `rust-cps` (below)
+lower it through logos and compare it with the Austral reference and with the
+compiler's own CPS lowering. `AddPair.aum` stays the human-authored ground
+truth the gates compare against.
 
-## The three gates
+## The gates
 
 0. **The Rust read** — `scripts/llm-translate mir` reads the reference
    function out of `rustc -Zunpretty=mir` before anything is compared. A body
@@ -46,20 +68,34 @@ ground truth the gates compare against.
 3. **Body gate** — the net layer's `dnx-verify austral-hash --expr '<body>'`
    for each side; the two digests must match. The body is the function itself
    with its parameters unknown, so this gate compares the program and not one
-   of its values. An `if` body is not that shape: the net layer refuses it, so
+   of its values. An `if` or loop body is not that shape: the net layer refuses it, so
    the run compares the two modules' CPS lowering instead (G12.9, below), and
-   the record names which gate decided in `body_gate`.
+   the record names which gate decided in `body_gate`. A loop reference also
+takes the CPS gate to bypass the MIR read, and its Rust side is compared with
+`rust-cps` as the reference gate (rows 58–60).
 
 The third gate is not redundant. A body of `((x - y) + 8)` returns the
 reference's 7 on `main`'s fixed call and passes the second gate; only the third
 gate sees that the nets differ. `stub-generator cheat` is that body, and
 selftest row 4 pins it.
 
+4. **Behavioural gate** (step 5 of §12.3, G12.8) — with `--inputs`, both
+   functions are compiled and run on the same bounded input set. The Rust side
+   is an `include!` driver built with `-C overflow-checks=on -C panic=abort`;
+   the Austral side is a driver module that imports the function and prints
+   each call with `printLn`. The output channel is stdout through `printLn`:
+   the compiler refuses an `Int64` entrypoint, but an `ExitCode` entrypoint
+   can print a computed `Int64`. The two output lists must match; if both
+   sides stop on the input set (a trap), step 5 counts that as equal. The gate
+   covers `i64`/`Int64`, `i64`/`Index` and `bool`/`Bool` parameters and an
+   `Int64` or `Bool` return (an `Index` argument must be non-negative; a `Bool`
+   argument is `true` or `false`); anything else is a gap. Without `--inputs` the record reads `not covered`, never a pass.
+
 ## What the compared fragment is
 
 The net translator (`../unfer/logos`) accepts `let` / `return` / `clone` /
-`destroy` bodies with `Int64` / `Float64` / `Bool` values — no `if`, no loop, no
-`for`, and no recursive call. `scripts/llm-translate` therefore enforces a
+`destroy` bodies with `Int64` / `Float64` / `Bool` values — no loop, no `for`,
+and no recursive call; an `if` is compared at the CPS lowering (below). `scripts/llm-translate` therefore enforces a
 narrower shape of its own: the function body is `let NAME: TYPE := <expr>;`
 lines and then exactly one `return <expr>;`, one statement per line. It is
 returned as one statement list, which is what the body gate hashes, and
@@ -129,17 +165,128 @@ as one `add`; `sub` and `mul` are the same shape. A comparison followed by
 one comparison name and one `if`. A `while` body has the same comparison and the
 same switch, so only a back edge (`goto -> bb1` from a later block) separates a
 loop from an `if`; the reader refuses that as `loop`, and a `switchInt` on a
-value that is not a `bool` as `match`. Every parameter must be `i64`; a header
-with any other parameter type is refused as `parameter`, because counting the
-`: i64` in the header dropped the other parameters and still reported the body
-as inside the fragment. Everything else is a finding: the reader
+value that is not a `bool` as `match`. Every parameter must be `i64` or `bool`;
+a header with any other parameter type is refused as `parameter`, because
+counting only `: i64` in the header dropped the other parameters and still
+reported the body as inside the fragment. Everything else is a finding: the reader
 is a whitelist, so a construct it does not know is refused with its line, never
 admitted. Exit 0 means in the fragment, 1 means outside it, 2 means nothing was
 measured (no `rustc`, the file does not compile, or the function is not in it).
 This names the MIR ops in the CPS vocabulary; it does not lower them to CoreIR
 or CPS, and it does not compare nets. Selftest rows 13-16 pin the `add`, the
 `if`, the loop and the parameter rule; row 18 pins the read running first in
-`run` itself.
+`run` itself; rows 25 and 26 pin M2's tuple return — `(i64, i64)` read as one
+`tuple`, and `(i64, bool)` refused with its type named. Rows 36 and 37 pin
+M2's `&mut i64` parameter: `BumpMut.rs`'s one `&mut i64` parameter reads as the
+returned `(i64, i64)` pair, with `*x` and `*x = EXPR;` accepted, and
+`MutWrong.rs`'s second `&mut` parameter is refused as `parameter`. A Bool
+literal on a bool place (`_0 = const true` / `const false`) reads as one
+`bool_const`; `BoolLit.rs` pins it (row 74). The Rust→CoreIR
+lowering in `../unfer/logos` implements the same convention: `*x` reads,
+`*x = EXPR;` rebinds at the top level of the body, the returned pair is
+`(new x, Rust result)`, and a write inside an `if` arm is refused.
+
+## The Rust lowering (`coreir`)
+
+Naming the ops from MIR is not lowering them. The Rust→CoreIR front end lives
+in `../unfer/logos` (`rust_front`), and `scripts/llm-translate coreir` runs it
+through `logos iso-rust`: the Rust source is lowered, the Austral reference is
+parsed by logos' straight-line Austral parser, and the two normal forms are
+compared by UNF hash plus the isomorphism witness:
+
+```sh
+./scripts/llm-translate coreir \
+  --rust examples/rust-translate/AddPair.rs \
+  --austral examples/rust-translate/AddPair.aum \
+  --function add_pair
+# [pass] …AddPair.rs: add_pair lowers to the same normal form as in …AddPair.aum: (Add64 x y) (unf a2c99368…)
+```
+
+`IfChoose.aum` is the same `choose` written `let one: Int64 := 1; let two: Int64
+:= 2; return (if n < 2 then one else two);`, which both the compiler and the
+logos parser accept, so the `if` fragment has a differential too (row 28). The
+symbolic lowering is `(ite (Lt64 n 2) 1 2)`. The tuple return has one too
+(row 38): `TuplePair.aum` writes the returned pair as the constructor
+`Tag200(y, x)`, the wire form the emitter uses for `Con(TUPLE_TAG, …)`, and
+both sides read `Tag200(y, x)`; a swapped pair is refused (row 40). The
+`&mut i64` pair is row 39: `BumpMut.aum` reads `(Add64 x y)` into `nx`, uses
+the clone chain the linear checker needs to consume it twice, and returns
+`Tag200(a, b)`, which matches the Rust lowering's `(new x, Rust result)` pair.
+The binary is found through
+`UNFER_LOGOS_BIN`, else `../unfer/target/{release,debug}/logos`; without it the
+rows are `[gap]`, and the subcommand exits 2. A changed operator is refused
+with both normal forms shown (row 29). This compares the Rust front end with
+the Austral one; the differential against the compiler's CPS lowering is
+`rust-cps` (below).
+
+`run` uses the same comparison as its stage 0c, before the generator is called.
+An agreeing pair is recorded in `reference_gate` as `equivalent`; a pair that
+lowers to different normal forms stops the run with exit 1 before any candidate
+is written (row 31); and a host without the logos binary or a reference the
+logos parser cannot read records `not covered` (rows 32 and 23), the same way
+`behavioural_gate` records what the loop cannot compare.
+
+## The Rust→CPS lowering (`rust-cps`)
+
+`logos rust-cps FILE.rs --entry NAME` composes the Rust→CoreIR lowering with a
+CoreIR→CPS lowering and prints the body in the compiler's own CPS text shape.
+`scripts/llm-translate rust-cps --rust … --austral … --function …` compares
+that body with the compiler's `CPS_DEBUG` body for the Austral reference:
+
+```sh
+./scripts/llm-translate rust-cps \
+  --rust examples/rust-translate/BumpMut.rs \
+  --austral examples/rust-translate/BumpMutCps.aum \
+  --function bump
+# [pass] …BumpMut.rs: bump lowers to the same CPS body as …BumpMutCps.aum: let v1 = 0; v1 = (x + y); return __union_new(24, 0, v1, v1)
+```
+
+The conventions are the compiler's, measured on its `CPS_DEBUG` output: a
+local is declared zeroed and assigned (`let s = 0; s = (x + y);`), an expression
+`if` is `__if_expr(cond, yes, no)`, the returned pair is
+`__union_new(24, 0, a, b)` (two fields, first case), and linearity's
+`Clone`/`Drop` nodes are erased because CPS variables are not linear. The two
+bodies are compared literally after renaming the locals bound by `let`, since
+the Rust lowering picks its own names (`__x__1` for the `&mut` pair) while the
+compiler prints the Austral source's names; parameters must match by name.
+Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
+`&mut i64` pair, and row 46 changes `x + y` to `x - y` in the reference and
+expects the refusal with both bodies shown. A `rust-cps` comparison needs both
+`logos` and `austral`; a missing either is exit 2, `[gap]`.
+
+M3 adds the finite-range loop (rows 51–53, 58–62 and 64–68): a counted Rust
+`for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
+`i <= 9`, body ending `i = i + 1;`) both lower to the same CPS body the
+compiler emits for the Austral `for i from 0 to 9` in `LoopSum.aum` — the two
+bound temporaries, the loop variable, `while (i <= end)` with the increment
+appended, and a temporary per assignment. Row 53 changes the loop body in the
+reference and requires the refusal with both bodies shown. The exclusive
+range `0..10` folds to the same bound `9` (row 61), and a variable exclusive
+end (`0..n`) is refused, not read as inclusive (row 62); row 63 checks the
+exclusive range on the behavioural inputs. A variable inclusive bound is
+compared with the Austral `Index` reference (row 64), and the behavioural gate
+now takes `i64`/`Index` parameters too (row 65): `Index` arguments must be
+non-negative, and row 66 pins the refusal of a negative one by parameter name.
+Row 67 runs that `Index`-bound reference through `run` and checks that the
+prompt names the reference's own signature and loop header; row 68 adds
+`--inputs` to that run so the behavioural gate runs too. Rows 69–70 add the
+behavioural gate's `Bool` parameter and `Bool` return: `true`/`false` input
+tokens and outputs, with a non-boolean token refused by parameter name. The
+MIR reader now counts `bool` parameters and a `bool` return too (row 16, a
+counted bool parameter; row 71, `BoolPick.rs` reading as `cmp_lt, cmp_gt, if`),
+and a `u8` parameter is the refusal control (row 72). Row 73 runs `BoolPick`
+through `run`: the MIR gate reads it in the fragment, the CPS gate verifies it,
+and the logos reference gate is `equivalent` (`rust_front` now lowers `bool`
+parameters and return, and the Austral parser reads the statement `if`).
+Row 74 admits a Bool literal on a bool place in the MIR reader
+(`BoolLit.rs` reads as `cmp_gte, if, bool_const`), naming `const true` and
+`const false` instead of refusing them as an unknown operation.
+The CoreIR
+lowering is not widened: `coreir` still refuses a loop and names the keyword
+(row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
+recorded as not covered and the Rust side read by `rust-cps` as the reference
+gate; row 58 pins the verified run, row 59 a changed loop body refused, and
+row 60 a disagreeing loop reference pair refused before generation.
 
 ## The CPS pair (G12.9)
 
@@ -173,11 +320,20 @@ different — `IfSwapped.aum` is that case, and row 21 requires it to fail. Exit
 module did not lower or has no such function.
 
 `run` uses the same comparison, so an `if` candidate is compared and not
-refused. When the reference body is one `if`, the run selects the CPS gate, the
-closed-value gate is recorded as `not-covered`, and the net oracle is not
-needed at all — a host without `dnx-verify` still gets a verdict. Row 23 makes
-that run with an absent oracle named; row 24 is its control, the candidate
-`IfOther.aum` refused through `run` because the whole lowering differs.
+refused. When the reference body contains an `if`, the run selects the CPS
+gate, the closed-value gate is recorded as `not-covered`, and the net oracle is
+not needed at all — a host without `dnx-verify` still gets a verdict. Row 23
+makes that run with an absent oracle named; row 24 is its control, the
+candidate `IfOther.aum` refused through `run` because the whole lowering
+differs.
+
+That routing covers both `if` forms. `IfChoose.aum` writes the `if` inside the
+`return`, so it passed the `let`/`return` shape and the net oracle then refused
+the `if` inside the return (`expected )` at byte 59) — the run stopped as a gap
+there. The `if` test now comes first, so `IfChoose.aum` goes to the CPS gate
+and the reference pair agrees through logos (`reference_gate` says
+`equivalent`); row 34 pins that run, and row 35 pins the swapped-arms control
+refused by the CPS gate.
 
 ## The trap pair (G12.5)
 
@@ -206,7 +362,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: twenty-four rows over the fixtures, no model involved
+# the whole selftest: seventy-four rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -218,6 +374,12 @@ two executables and needs `rustc` and `austral`.
   --generator 'my-model-cli --temperature 0' \
   --record /tmp/run.json
 
+# compare both sides on an explicit bounded input set
+./scripts/llm-translate behaviour \
+  --rust examples/rust-translate/AddPair.rs \
+  --austral examples/rust-translate/AddPair.aum \
+  --function add_pair --inputs "0 0;1 2;3 4"
+
 # extract the compared body from a module
 ./scripts/llm-translate body examples/rust-translate/AddPair.aum add_pair
 ```
@@ -228,9 +390,15 @@ record), 2 means the run could not be made — no generator, no `dnx-verify`, no
 `[gap]` lines are not passes.
 
 `--record` writes the bounds with the verdict: `attempts`, `max_retries`,
-`inputs`, `step_bound`, and `behavioural_gate`. That last field reads
-`not covered`, and it is not modesty: an Austral entrypoint returns `ExitCode`,
-which is success or failure and carries no value, so a sampled-input comparison
-has nothing to read (G12.8). Selftest row 19 measures both halves of that
-reason. The trap pair is the only executed comparison today, and it compares a
-stop and a message, not a value.
+`inputs`, `step_bound`, and `behavioural_gate`. Without `--inputs` that last
+field reads `not covered — no --inputs given`, because no sample set was named;
+with `--inputs` it reads `agreed on inputs: ...` and `inputs` holds the set.
+The output channel is Pervasive `printLn` to stdout (G12.8): selftest rows 47–50
+pin an agreeing input set, a differing one, both sides stopping, and the record
+fields through `run`. Rows 54–56 do the same for M3's loops: the Rust `for`
+and the bounded `while` agree with the Austral `for` on `0;1;4;-3`, and a
+reference one iteration short is refused with `input 1: rust 10, austral 9`.
+Rows 58–60 cover the loop pair through `run`: verified at the CPS lowering
+with the MIR gate not covered, a changed loop body refused, and a disagreeing
+loop reference pair refused before generation.
+The trap pair also compares a stop and a message, not a value.
