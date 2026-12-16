@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# One hundred and seventeen rows, each a property of the loop rather than of a model: a missing
+# One hundred and twenty rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1776,6 +1776,8 @@ cmd_selftest() {
     local loop_start_ref="$fixtures/LoopStart.aum"
     local loop_while_if_rust="$fixtures/LoopWhileIf.rs"
     local loop_while_if_ref="$fixtures/LoopWhileIf.aum"
+    local loop_if_let_rust="$fixtures/LoopIfLet.rs"
+    local loop_if_let_ref="$fixtures/LoopIfLet.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1844,6 +1846,8 @@ cmd_selftest() {
     [ -r "$loop_start_ref" ] || die 2 "missing fixture: $loop_start_ref"
     [ -r "$loop_while_if_rust" ] || die 2 "missing fixture: $loop_while_if_rust"
     [ -r "$loop_while_if_ref" ] || die 2 "missing fixture: $loop_while_if_ref"
+    [ -r "$loop_if_let_rust" ] || die 2 "missing fixture: $loop_if_let_rust"
+    [ -r "$loop_if_let_ref" ] || die 2 "missing fixture: $loop_if_let_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -2847,6 +2851,19 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 120. M3 behavioural gate for a `let` local inside an `if` arm inside
+        #      a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_if_let_rust" --austral "$loop_if_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLet.rs: sum_to agrees on 2 input(s): 0 => 4; 4 => 12;'; then
+            st_ok "behaviour: a let local inside an if arm inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIfLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 81. M3 behavioural gate with both arms of the `if` inside the loop.
         out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
             --inputs "0;4" 2>&1)
@@ -3018,9 +3035,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113 and 115-116 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116 and 118-119 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113 and 115-116 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116 and 118-119 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -3542,6 +3559,32 @@ RS_EOF
                     printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 4) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 118. M3 `rust-cps`: a `let` local inside an `if` arm inside
+                #      a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_if_let_rust" --austral "$loop_if_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLet.rs: sum_to lowers to the same CPS body as .*LoopIfLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7 } else { let v6 = 0; v6 = 1; let v8 = (v1 + v6); skip; v1 = v8 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside an if arm inside a counted loop lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-if-let shape for LoopIfLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 119. The loop-if-let control: a changed condition (`i > 2`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 1 then/if i > 2 then/' "$loop_if_let_ref" > "$tmp/loop-if-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_if_let_rust" --austral "$tmp/loop-if-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopIfLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 2)'; then
+                    st_ok "rust-cps control: a changed condition in an if arm inside a counted loop is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 2) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
