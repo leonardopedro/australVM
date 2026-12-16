@@ -503,6 +503,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1500,13 +1501,13 @@ Done (elevated, 2026-12-05):
   `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
   `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms, the SVE
-  load/store forms, the non-memory SVE scalar forms, the non-memory SVE
+  load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`),
+  the non-memory SVE scalar forms, the non-memory SVE
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
-  the SVE vector/predicate forms, most SIMD/FP non-memory forms, the
-  conditional compares, the flag-manipulation forms, the exception-generation
-  forms and the system-encoded
+  the SVE vector/predicate forms, most SIMD/FP non-memory forms,   the conditional compares, the flag-manipulation forms, the exception-generation
+  forms, the SME ZA memory forms and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
   scalar forms, the add/subtract-with-carry forms, the authenticated loads into
@@ -2127,6 +2128,24 @@ Done (elevated, 2026-12-05):
   `lfi-verify --selftest` holds **138 cases (32 admitted, 106 refused)**, and
   `scripts/lfi-aarch64-crosscheck` reads **compared=135 clean=33 forbidden=100
   leaves=2 skipped=3 mismatched=0** (102 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4   shape check pins the mask and the two fixture names.
+- **L4 (SME ZA memory no longer clears a copy, 2026-12-16):** the SME ZA
+  memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`/`st1h`/`st1w`/`st1d`
+  into a ZA tile slice) were undecoded in the copy pass, so a word such as
+  `ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1]` cleared the whole state and admitted
+  a branch through a copy of x21. They have fixed bits `word &
+  0xFF00_0010 == 0xE000_0000` (size in bits 23:22, store bit 21); a sample of
+  50,000 class words disassembles only to those eight forms, with bit 21
+  matching the store mnemonic, and none writes a general-purpose register.
+  The class is decoded as writing no GPR, with a store dropping the tracked
+  slots. The fixtures `branch-through-a-copy-after-a-za-tile-load` and
+  `branch-through-a-copy-after-a-za-tile-store` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds all eight encodings. The
+  crosscheck needed no rule: its SVE load/store patterns already match these
+  mnemonics and its base parsing ignores the ZA destination. `lfi-verify
+  --selftest` holds **140 cases (32 admitted, 108 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=137 clean=33 forbidden=102
+  leaves=2 skipped=3 mismatched=0** (104 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the mask and the two
   fixture names.
 Blocked:
@@ -2158,7 +2177,8 @@ Blocked:
   and the tag loads `ldg`/`ldgm` as writing Rt only,   and the authenticated
   loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
   the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
-  exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel` as
+  exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`, and
+  the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` as
   writing no general-purpose register;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block

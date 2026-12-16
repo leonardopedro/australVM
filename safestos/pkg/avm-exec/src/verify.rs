@@ -1236,6 +1236,18 @@ fn effect(word: u32) -> Option<Effect> {
             store: word & 0x6000_0000 == 0x6000_0000,
         });
     }
+    // SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`/`st1h`/
+    // `st1w`/`st1d` into a ZA tile slice): fixed bits 31:24 = 0xE0 and bit 4
+    // clear, with the size in bits 23:22 and the store bit 21 (a sample of
+    // 50,000 class words disassembles only to these eight forms, with the
+    // store bit matching each mnemonic). They write ZA or memory and no
+    // general-purpose register; a store drops the tracked slots.
+    if word & 0xFF00_0010 == 0xE000_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x0020_0000 != 0,
+        });
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
@@ -2563,6 +2575,14 @@ mod tests {
             0xE400_E020,    // st1b {z0.b}, p0, [x1]
             0xA540_A000,    // ld1w {z0.s}, p0/z, [x0]
             0xE5E0_E020,    // st1d {z0.d}, p0, [x1]
+            0xE001_0000,    // ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1]
+            0xE041_0000,    // ld1h {za0h.h[w12, 0]}, p0/z, [x0, x1, lsl #1]
+            0xE081_0000,    // ld1w {za0h.s[w12, 0]}, p0/z, [x0, x1, lsl #2]
+            0xE0C1_0000,    // ld1d {za0h.d[w12, 0]}, p0/z, [x0, x1, lsl #3]
+            0xE021_0000,    // st1b {za0h.b[w12, 0]}, p0, [x0, x1]
+            0xE061_0000,    // st1h {za0h.h[w12, 0]}, p0, [x0, x1, lsl #1]
+            0xE0A1_0000,    // st1w {za0h.s[w12, 0]}, p0, [x0, x1, lsl #2]
+            0xE0E1_0000,    // st1d {za0h.d[w12, 0]}, p0, [x0, x1, lsl #3]
             0xA410_A000,    // ldnf1b {z0.b}, p0/z, [x0]
             0xA41F_6000,    // ldff1b {z0.b}, p0/z, [x0]
             0x8501_4000,    // ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]

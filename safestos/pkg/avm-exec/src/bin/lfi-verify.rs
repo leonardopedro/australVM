@@ -754,6 +754,26 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-za-tile-load",
+            "aarch64",
+            // mov x5, x21; ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1]; br x5
+            // (an SME ZA load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE001_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-tile-store",
+            "aarch64",
+            // mov x5, x21; st1b {za0h.b[w12, 0]}, p0, [x0, x1]; br x5
+            // (an SME ZA store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE021_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-vector-load",
             "aarch64",
             // mov x5, x21; ldr z0, [x0]; br x5
