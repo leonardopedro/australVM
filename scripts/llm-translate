@@ -2821,9 +2821,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46 and 75 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46 and 75-79 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46 and 75 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46 and 75-79 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
