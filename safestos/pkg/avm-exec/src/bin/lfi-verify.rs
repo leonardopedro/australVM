@@ -709,6 +709,51 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x0]; br x5 (a vector load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x3DC0_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-store",
+            "aarch64",
+            // mov x5, x21; str q0, [x1]; br x5 (a vector store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x3D80_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-pair-load",
+            "aarch64",
+            // mov x5, x21; ldp q0, q1, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xAD40_0400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_04A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-store-write",
+            "aarch64",
+            // mov x5, x21; str q0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3C81_04A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-exclusive-load",
             "aarch64",
             // mov x5, x21; ldxr x6, [x0]; br x5

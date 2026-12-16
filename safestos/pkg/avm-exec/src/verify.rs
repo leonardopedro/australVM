@@ -976,6 +976,43 @@ fn effect(word: u32) -> Option<Effect> {
     {
         return Some(Effect::Inert);
     }
+    // SIMD/FP load/store forms (the V bit, 26, separates them from the
+    // integer classes above and below). They access vector registers and
+    // write no general-purpose register, except that the pre/post-index
+    // forms write their base back and the pair forms are counted as writing
+    // their base, as the integer pair decode does. Bit 22 is the load bit:
+    // set means load, clear means store, and a store drops the tracked slots
+    // like any other store.
+    // Unsigned offset: no base write-back.
+    if word & 0x3F00_0000 == 0x3D00_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x0040_0000 == 0,
+        });
+    }
+    // Register forms (unscaled, post-index, pre-index, register offset):
+    // bit 10 is set only for the pre/post-index forms that write the base.
+    if word & 0x3F00_0400 == 0x3C00_0000 {
+        return Some(Effect::Registers {
+            mask: if word & 0x0400 != 0 { 1 << rn } else { 0 },
+            store: word & 0x0040_0000 == 0,
+        });
+    }
+    // Pair forms: the base is counted as written, as the integer pair decode
+    // does. The load class is 0x2C40 and the store class 0x2C00.
+    if word & 0x3E40_0000 == 0x2C40_0000 || word & 0x3E40_0000 == 0x2C00_0000 {
+        return Some(Effect::Registers {
+            mask: 1 << rn,
+            store: word & 0x3E40_0000 == 0x2C00_0000,
+        });
+    }
+    // SIMD/FP literal load: no base register and no general register write.
+    if word & 0x3F00_0000 == 0x1C00_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: false,
+        });
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
@@ -2217,11 +2254,12 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `ldr q0, [x0]`; `br x5`: the vector load is a word
-        // the pass does not decode, so the whole state is dropped and the
-        // branch is admitted. The scalar load/store forms the pass decodes
-        // are covered by `a_copy_survives_an_unrelated_load_or_store`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0x3DC0_0000, 0xD61F_00A0];
+        // `mov x5, x21`; `ld1b z0.b, p0/z, [x0]` (an SVE load, still
+        // undecoded); `br x5`: the word is not decoded, so the whole state is
+        // dropped and the branch is admitted. The scalar and SIMD load/store
+        // forms the pass decodes are covered by
+        // `a_copy_survives_an_unrelated_load_or_store`.
+        let words = vec![BTI_C, 0xAA15_03E5, 0xA400_A000, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -2286,6 +2324,17 @@ mod tests {
             0xF826_B028,    // st64bv x6, x8, [x1]: status writes x6
             0xF826_A028,    // st64bv0 x6, x8, [x1]: status writes x6
             0xF83F_D006,    // ld64b x6, [x0]
+            0x3DC0_0000,    // ldr q0, [x0]
+            0x3D80_0020,    // str q0, [x1]
+            0xFD40_0000,    // ldr d0, [x0]
+            0xFD00_0020,    // str d0, [x1]
+            0x3CC0_8000,    // ldur q0, [x0, #8]
+            0x3C80_8020,    // stur q0, [x1, #8]
+            0x3CE1_6800,    // ldr q0, [x0, x1]
+            0x3CA2_6820,    // str q0, [x1, x2]
+            0x9C00_01A0,    // ldr q0, <literal>
+            0xAD40_0400,    // ldp q0, q1, [x0]
+            0xAD00_0420,    // stp q0, q1, [x1]
             0xC85F_7C06,    // ldxr x6, [x0]
             0x885F_7C06,    // ldxr w6, [x0]
             0xC85F_FC06,    // ldaxr x6, [x0]
@@ -2356,6 +2405,10 @@ mod tests {
             0xF820_8025,    // swp x0, x5, [x1]: Rt writes x5
             0xC8A5_7C26,    // cas x5, x6, [x1]: Ws writes x5
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
+            0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
+            0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
+            0xACC1_04A0,    // ldp q0, q1, [x5], #32: base counted as written
+            0xAD81_04A0,    // stp q0, q1, [x5, #32]!: base counted as written
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(

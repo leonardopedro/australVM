@@ -492,6 +492,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the memory-tag loads (`ldg`/`ldgm`) as writing Rt only | done in this revision (§L4) |
 | host | L4: decode the unprivileged acquire/release forms (`ldapur`/`ldapurb`/`ldapurh`/`ldapursb`/`ldapursh`/`ldapursw`, `stlur`/`stlurb`/`stlurh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the 64-byte block forms (`ld64b`, `st64b`/`st64bv`/`st64bv0`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SIMD/FP load/store forms (`ldr`/`str`/`ldur`/`stur`/`ldp`/`stp`, every addressing form and the literal load) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1489,8 +1490,8 @@ Done (elevated, 2026-12-05):
   general registers they write, so an unrelated load or store no longer clears
   the state. What stays outside the pass: a value passed through an
   instruction the pass still does not decode (which clears the state, pinned
-  by `a_copy_chain_ends_at_an_undecoded_word`, now a vector load `ldr q0,
-  [x0]`) and a base loaded from the cell's own data, where a branch through a
+  by `a_copy_chain_ends_at_an_undecoded_word`, now an SVE load `ld1b z0.b,
+  p0/z, [x0]`) and a base loaded from the cell's own data, where a branch through a
   register whose origin the decode cannot name is admitted. The pass refuses only what the
   graph proves about *registers and the slots it models*; it is not a memory
   model, so a value it cannot attribute at all is not connected to a later
@@ -1839,6 +1840,31 @@ Done (elevated, 2026-12-05):
   **compared=85 clean=19 forbidden=64 leaves=2 skipped=3 mismatched=0**
   (66 fixtures blinded) with the four aarch64 real cells still clean. The same
   L4 shape check pins the load class and the four fixture names.
+- **L4 (a SIMD/FP load or store keeps a copy alive, 2026-12-16):** the
+  SIMD/FP load/store forms were undecoded in the copy pass, so `mov x5, x21;
+  ldr q0, [x0]; br x5` dropped the whole state and admitted the branch. The
+  class is the V bit (26) set: unsigned offset (`0x3D00_0000`), the register
+  forms (unscaled, post-index, pre-index and register offset, `0x3C00_0000`
+  with the mode bit 10 marking the pre/post-index write-back), the pair forms
+  (`0x2C40_0000` load and `0x2C00_0000` store) and the literal load
+  (`0x1C00_0000`). These forms touch vector registers, so a load writes no
+  general-purpose register; a store writes no general-purpose register and
+  drops the tracked slots; a pre/post-index or pair form counts its base as
+  written (as the integer pair decode does), so a write-back through the
+  copied register ends the copy. `lfi-verify --selftest` holds **93 cases (20
+  admitted, 73 refused)**, with `branch-through-a-copy-after-a-vector-load`,
+  `branch-through-a-copy-after-a-vector-store` and
+  `branch-through-a-copy-after-a-vector-pair-load` refused and
+  `branch-through-a-copy-after-a-vector-load-write` and
+  `branch-through-a-copy-after-a-vector-store-write` admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the vector load/store
+  encodings to its surviving words and the vector write-backs and pairs to the
+  writes that end the copy; `a_copy_chain_ends_at_an_undecoded_word` now uses
+  an SVE load (`ld1b z0.b, p0/z, [x0]`, still undecoded) and stays admitted.
+  `scripts/lfi-aarch64-crosscheck` reads **compared=90 clean=21 forbidden=67
+  leaves=2 skipped=3 mismatched=0** (69 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the four masks and
+  the five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1851,9 +1877,9 @@ Blocked:
   above), so the two named registers cannot reach memory by a store it can
   name or by a GPR-to-vector move it names. What is
   left is the general case: a value the pass never attributed (loaded from
-  the cell's own data), a store form the decode does not name (the SIMD/SVE
-  stores read vector registers, which the move rule above does not cover when
-  the value arrived by a load from memory; the tag-only stores
+  the cell's own data), a store form the decode does not name (the SIMD/FP
+  loads and stores are now decoded as writing no general-purpose register,
+  but the SVE vector loads/stores stay undecoded; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
