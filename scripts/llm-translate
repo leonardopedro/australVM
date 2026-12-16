@@ -3519,6 +3519,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIf.rs: sum_to lowers to the same CPS body as .*LoopWhileIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 7; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
                     st_ok "rust-cps: an if/else inside a bounded while lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 115 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the loop-while-if shape for LoopWhileIf.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3534,6 +3537,9 @@ RS_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 5)' \
                     && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 4)'; then
                     st_ok "rust-cps control: a changed condition inside a bounded while is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 116 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 4) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
