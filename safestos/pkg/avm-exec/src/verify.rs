@@ -1006,6 +1006,20 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // Acquire loads (`ldapr`/`ldaprb`/`ldaprh`, FEAT_LRCPC2): a load with no
+    // write-back and no store. The class fixes bits 31:30 (size), 29:14 and
+    // 11:10; Rn is bits 9:5 and Rt bits 4:0. A load writes Rt (31 is the zero
+    // register) and leaves the tracked slots live.
+    if word & 0x3FFF_FC00 == 0x38BF_C000 {
+        return Some(if rt == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << rt,
+                store: false,
+            }
+        });
+    }
     // Memory-tag stores (`stzgm`, `stgm`, `stg`, `stzg`, `st2g`, `stz2g`):
     // they write a tag, not the register's value, so a copy stays live across
     // them. A post- or pre-index form writes its base back, so that base is
@@ -2572,6 +2586,9 @@ mod tests {
             0xD50B_7746,    // gcsss1 x6 (stores to the guarded stack)
             0xF820_0406,    // ldraa x6, [x0] (writes x6, not x5)
             0xF8A0_1426,    // ldrab x6, [x1, #8] (writes x6, not x5)
+            0xF8BF_C006,    // ldapr x6, [x0] (writes x6, not x5)
+            0x38BF_C006,    // ldaprb w6, [x0] (writes w6, not x5)
+            0x78BF_C006,    // ldaprh w6, [x0] (writes w6, not x5)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2669,6 +2686,9 @@ mod tests {
             0xF825_B028,    // st64bv x5, x8, [x1]: status writes the copy's register
             0xF825_A028,    // st64bv0 x5, x8, [x1]: status writes the copy's register
             0xF83F_D005,    // ld64b x5, [x0]: writes the copy's register
+            0xF8BF_C005,    // ldapr x5, [x0]: writes the copy's register
+            0x38BF_C005,    // ldaprb w5, [x0]: writes the copy's register
+            0x78BF_C005,    // ldaprh w5, [x0]: writes the copy's register
             0xC805_7C20,    // stxr w5, x0, [x1]: status register writes x5
             0xC825_1C20,    // stxp w5, x0, x7, [x1]: status register writes x5
             0xC85F_7C05,    // ldxr x5, [x0]: writes the copy's register
