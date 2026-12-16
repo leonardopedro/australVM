@@ -36,7 +36,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
 | `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
-| `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run` and the behavioural gate (`true`/`false` input tokens) |
+| `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
 | `BoolParam.rs` | the G12.7 `bool`-parameter check: the reader counts it as a bool parameter instead of dropping it |
@@ -243,16 +243,19 @@ that body with the compiler's `CPS_DEBUG` body for the Austral reference:
 
 The conventions are the compiler's, measured on its `CPS_DEBUG` output: a
 local is declared zeroed and assigned (`let s = 0; s = (x + y);`), an expression
-`if` is `__if_expr(cond, yes, no)`, the returned pair is
-`__union_new(24, 0, a, b)` (two fields, first case), and linearity's
-`Clone`/`Drop` nodes are erased because CPS variables are not linear. The two
-bodies are compared literally after renaming the locals bound by `let`, since
-the Rust lowering picks its own names (`__x__1` for the `&mut` pair) while the
-compiler prints the Austral source's names; parameters must match by name.
-Rows 41–45 pin the straight-line body, expression-if, `let`, tuple return and
-`&mut i64` pair, and row 46 changes `x + y` to `x - y` in the reference and
-expects the refusal with both bodies shown. A `rust-cps` comparison needs both
-`logos` and `austral`; a missing either is exit 2, `[gap]`.
+`if` is `__if_expr(cond, yes, no)`, a statement `if` whose two arms each
+`return` is the compiler's `if` statement
+(`let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) }`), the
+returned pair is `__union_new(24, 0, a, b)` (two fields, first case), and
+linearity's `Clone`/`Drop` nodes are erased because CPS variables are not
+linear. The two bodies are compared literally after renaming the locals bound
+by `let`, since the Rust lowering picks its own names (`__x__1` for the `&mut`
+pair) while the compiler prints the Austral source's names; parameters must
+match by name. Rows 41–45 pin the straight-line body, expression-if, `let`,
+tuple return and `&mut i64` pair, row 46 changes `x + y` to `x - y` in the
+reference and expects the refusal with both bodies shown, and row 75 pins the
+statement `if` shape on `BoolPick.rs`/`BoolPick.aum`. A `rust-cps` comparison
+needs both `logos` and `austral`; a missing either is exit 2, `[gap]`.
 
 M3 adds the finite-range loop (rows 51–53, 58–62 and 64–68): a counted Rust
 `for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard
@@ -280,7 +283,10 @@ and the logos reference gate is `equivalent` (`rust_front` now lowers `bool`
 parameters and return, and the Austral parser reads the statement `if`).
 Row 74 admits a Bool literal on a bool place in the MIR reader
 (`BoolLit.rs` reads as `cmp_gte, if, bool_const`), naming `const true` and
-`const false` instead of refusing them as an unknown operation.
+`const false` instead of refusing them as an unknown operation. Row 75 lowers
+`BoolPick.rs`'s statement `if` to the compiler's `if` statement in CPS
+(`let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) }`), not
+`__if_expr`.
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -362,7 +368,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: seventy-four rows over the fixtures, no model involved
+# the whole selftest: seventy-five rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
