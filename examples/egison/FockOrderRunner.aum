@@ -12,6 +12,8 @@
 -- rule rather than trusted.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Unsafe_Module;
+
 import Egison.Core (
     Target,
     Pair,
@@ -31,6 +33,7 @@ import Egison.Rules.ListPairs (
     start,
     startWith,
     rewind,
+    rewindFrom,
     advance,
     advanceRow,
     rowLeft,
@@ -39,6 +42,12 @@ import Egison.Rules.ListPairs (
 );
 
 module body Example.EgisonFockOrderRunner is
+    --- A scan position is a non-negative cell index below the target's count,
+    --- so converting it is a no-op cast (same helper as `BenchDedup`).
+    function asIndex(value: Int64): Index is
+        return @embed(Index, "$1", value);
+    end;
+
     """
     The order-sensitive fold every event stream in this runner uses:
     `h*131 + value` modulo 1000000007.
@@ -58,6 +67,41 @@ module body Example.EgisonFockOrderRunner is
         else
             skip;
         end if;
+        return total;
+    end;
+
+    """
+    Fold four events with one division. `131^4` is 294499921; `acc` is below
+    the modulus, so `acc * 294499921 + weighted` (weighted under 150000000)
+    fits in an `Int64`, while a fifth event would overflow.
+    """
+    function foldFour(
+        acc: Int64,
+        v1: Int64,
+        v2: Int64,
+        v3: Int64,
+        v4: Int64
+    ): Int64 is
+        let modulus: Int64 := 1000000007;
+        let weighted: Int64 := (((((v1 * 131) + v2) * 131) + v3) * 131) + v4;
+        var total: Int64 := (acc * 294499921) + weighted;
+        total := total - ((total / modulus) * modulus);
+        return total;
+    end;
+
+    function foldThree(acc: Int64, v1: Int64, v2: Int64, v3: Int64): Int64 is
+        let modulus: Int64 := 1000000007;
+        let weighted: Int64 := (((v1 * 131) + v2) * 131) + v3;
+        var total: Int64 := (acc * 2248091) + weighted;
+        total := total - ((total / modulus) * modulus);
+        return total;
+    end;
+
+    function foldTwo(acc: Int64, v1: Int64, v2: Int64): Int64 is
+        let modulus: Int64 := 1000000007;
+        let weighted: Int64 := (v1 * 131) + v2;
+        var total: Int64 := (acc * 17161) + weighted;
+        total := total - ((total / modulus) * modulus);
         return total;
     end;
 
@@ -101,51 +145,74 @@ module body Example.EgisonFockOrderRunner is
     non-adjacent row.
     """
     generic [R: Region]
-    function firstViolation(cursor: &![Cursor, R], count: Index): Int64 is
+    function firstViolation(
+        cursor: &![Cursor, R],
+        count: Index,
+        fromIndex: Index,
+        fromPos: Int64
+    ): Int64 is
         if count < 2 then
             return 0 - 1;
         else
             skip;
         end if;
-        rewind(&~cursor, count, BreadthFirst());
+        if fromIndex >= (count - 1) then
+            return 0 - 1;
+        else
+            skip;
+        end if;
+        rewindFrom(&~cursor, count, BreadthFirst(), fromIndex);
         var answer: Int64 := 0 - 1;
         var running: Bool := true;
         --- A string of `count` cells has `count - 1` adjacent pairs. Once the
-        --- scan has read all of them and none is a violation, no later row can
-        --- be adjacent, so the answer is -1 and the rest of the traversal (the
-        --- wider pairs) is not read. If the rule ever yields the adjacent rows
-        --- in another order this count is not reached and the scan simply runs
-        --- to `Done`, as it did before: a lost speedup, not a wrong answer.
-        let lastAdjacent: Index := count - 1;
+        --- scan has read all of them from `start` and none is a violation, no
+        --- later row can be adjacent, so the answer is -1 and the rest of the
+        --- traversal (the wider pairs) is not read. If the rule ever yields the
+        --- adjacent rows in another order this count is not reached and the
+        --- scan simply runs to `Done`, as it did before: a lost speedup, not a
+        --- wrong answer.
+        let remainingAdjacent: Index := (count - 1) - fromIndex;
         var seenAdjacent: Index := 0;
+        var pos: Int64 := fromPos;
         while running do
             --- `advanceRow` tests the row and leaves it in the cursor; `advance`
             --- builds a `Found` value instead, which is one allocation per row.
             if advanceRow(&~cursor) then
                 let left: Int64 := rowLeft(&~cursor);
                 let right: Int64 := rowRight(&~cursor);
-                let leftPos: Int64 := left / 64;
-                let rightPos: Int64 := right / 64;
-                --- `and` lowers to opcode 0x16, which reads both sides, so the
-                --- code test would run on every row the cursor yields. Nested
-                --- `if`s run it only on the rows that are adjacent.
-                if rightPos = (leftPos + 1) then
-                    seenAdjacent := seenAdjacent + 1;
-                    var hit: Bool := false;
-                    if opOf(left) = 0 then
-                        if opOf(right) = 1 then
-                            hit := true;
+                --- The adjacent row at position `seenAdjacent` has its left
+                --- cell in `[pos*64, pos*64+63]` and its right cell one
+                --- position up. The position comes from the count, so no
+                --- division decodes it; the range checks still tighten the
+                --- test to an adjacent row at that position.
+                let rowPos: Int64 := pos;
+                let base: Int64 := rowPos * 64;
+                if (left >= base) and (left < (base + 64)) then
+                    if (right >= (base + 64)) and (right < (base + 128)) then
+                        seenAdjacent := seenAdjacent + 1;
+                        pos := pos + 1;
+                        let leftCode: Int64 := left - base;
+                        let rightCode: Int64 := right - (base + 64);
+                        let leftMode: Int64 := leftCode / 2;
+                        let rightMode: Int64 := rightCode / 2;
+                        var hit: Bool := false;
+                        if (leftCode - (leftMode * 2)) = 0 then
+                            if (rightCode - (rightMode * 2)) = 1 then
+                                hit := true;
+                            else
+                                skip;
+                            end if;
                         else
                             skip;
                         end if;
-                    else
-                        skip;
-                    end if;
-                    if hit then
-                        answer := ((leftPos * 100) + (modeOf(left) * 10)) + modeOf(right);
-                        running := false;
-                    else if seenAdjacent = lastAdjacent then
-                        running := false;
+                        if hit then
+                            answer := ((rowPos * 100) + (leftMode * 10)) + rightMode;
+                            running := false;
+                        else if seenAdjacent = remainingAdjacent then
+                            running := false;
+                        else
+                            skip;
+                        end if;
                     else
                         skip;
                     end if;
@@ -239,24 +306,16 @@ module body Example.EgisonFockOrderRunner is
     Only the two cells of the pair change, so the pass stops once the second one
     is written instead of walking the whole list.
     """
-    function swapPair(cells: Target, count: Index, pos: Int64): Int64 is
+    function swapPair(cells: Target, pos: Int64): Int64 is
         var i: Index := 0;
         var seen: Int64 := 0;
-        var kept: Int64 := 0;
-        var done: Bool := false;
-        while (i < count) and (not done) do
-            if seen = pos then
-                kept := get(cells, i);
-                put(cells, i, get(cells, i + 1) - 64);
-            else if seen = (pos + 1) then
-                put(cells, i, kept + 64);
-                done := true;
-            else
-                skip;
-            end if;
+        while seen < pos do
             seen := seen + 1;
             i := i + 1;
         end while;
+        let kept: Int64 := get(cells, i);
+        put(cells, i, get(cells, i + 1) - 64);
+        put(cells, i + 1, kept + 64);
         return kept;
     end;
 
@@ -267,28 +326,88 @@ module body Example.EgisonFockOrderRunner is
     """
     function unswapPair(
         cells: Target,
-        count: Index,
         pos: Int64,
         kept: Int64
     ): Unit is
         var i: Index := 0;
         var seen: Int64 := 0;
-        var moved: Int64 := 0;
-        var done: Bool := false;
-        while (i < count) and (not done) do
-            if seen = pos then
-                moved := get(cells, i) + 64;
-                put(cells, i, kept);
-            else if seen = (pos + 1) then
-                put(cells, i, moved);
-                done := true;
-            else
-                skip;
-            end if;
+        while seen < pos do
             seen := seen + 1;
             i := i + 1;
         end while;
+        let moved: Int64 := get(cells, i) + 64;
+        put(cells, i, kept);
+        put(cells, i + 1, moved);
         return nil;
+    end;
+
+    """
+    Fold one terminal term: its coefficient, its codes in position order and
+    the 100 separator. Events are batched four per division, including the
+    coefficient in the first batch and the separator in the tail. A cell's
+    position is its index, so `cell - index * 64` is the code: a subtraction
+    per cell instead of a division.
+    """
+    function foldTerminal(acc: Int64, cells: Target, count: Index): Int64 is
+        var out: Int64 := acc;
+        var i: Index := 0;
+        var seen: Int64 := 0;
+        if count >= 3 then
+            out := foldFour(
+                out,
+                1,
+                get(cells, 0),
+                get(cells, 1) - 64,
+                get(cells, 2) - 128
+            );
+            i := 3 : Index;
+            seen := 3 : Int64;
+        else if count = 2 then
+            out := foldThree(out, 1, get(cells, 0), get(cells, 1) - 64);
+            i := 2 : Index;
+            seen := 2 : Int64;
+        else if count = 1 then
+            out := foldTwo(out, 1, get(cells, 0));
+            i := 1 : Index;
+            seen := 1 : Int64;
+        else
+            out := foldEvent(out, 1);
+        end if;
+        while (i + 4) <= count do
+            let base: Int64 := seen * 64;
+            out := foldFour(
+                out,
+                get(cells, i) - base,
+                get(cells, i + 1) - (base + 64),
+                get(cells, i + 2) - (base + 128),
+                get(cells, i + 3) - (base + 192)
+            );
+            seen := seen + 4;
+            i := i + 4;
+        end while;
+        let tail: Int64 := seen * 64;
+        let remaining: Index := count - i;
+        if remaining = 0 then
+            out := foldEvent(out, 100);
+        else if remaining = 1 then
+            out := foldTwo(out, get(cells, i) - tail, 100);
+        else if remaining = 2 then
+            out := foldThree(
+                out,
+                get(cells, i) - tail,
+                get(cells, i + 1) - (tail + 64),
+                100
+            );
+        else
+            out := foldFour(
+                out,
+                get(cells, i) - tail,
+                get(cells, i + 1) - (tail + 64),
+                get(cells, i + 2) - (tail + 128),
+                100
+            );
+        end if;
+        return out;
     end;
 
     """
@@ -298,21 +417,17 @@ module body Example.EgisonFockOrderRunner is
     separator.
     """
     generic [R: Region]
-    function normalFold(cursor: &![Cursor, R], cells: Target, count: Index, acc: Int64): Int64 is
-        let violation: Int64 := firstViolation(&~cursor, count);
+    function normalFold(
+        cursor: &![Cursor, R],
+        cells: Target,
+        count: Index,
+        acc: Int64,
+        fromIndex: Index,
+        fromPos: Int64
+    ): Int64 is
+        let violation: Int64 := firstViolation(&~cursor, count, fromIndex, fromPos);
         if violation < 0 then
-            var out: Int64 := foldEvent(acc, 1);
-            var i: Index := 0;
-            --- A terminal term folds its codes in position order, and a cell's
-            --- position is its index, so `cell - index * 64` is the code: a
-            --- subtraction per cell instead of a division.
-            var seen: Int64 := 0;
-            while i < count do
-                out := foldEvent(out, get(cells, i) - (seen * 64));
-                seen := seen + 1;
-                i := i + 1;
-            end while;
-            return foldEvent(out, 100);
+            return foldTerminal(acc, cells, count);
         else
             skip;
         end if;
@@ -320,19 +435,30 @@ module body Example.EgisonFockOrderRunner is
         let rest: Int64 := violation - (pos * 100);
         let m1: Int64 := rest / 10;
         let m2: Int64 := rest - (m1 * 10);
+        --- A child changes the string only at `pos` and after it, so its first
+        --- violation cannot be before `pos - 1`; the prefix already read is
+        --- known to be violation-free.
+        let rawStart: Int64 := pos - 1;
+        var nextStartPos: Int64 := rawStart;
+        if rawStart < 0 then
+            nextStartPos := 0 : Int64;
+        else
+            skip;
+        end if;
+        let nextFrom: Index := asIndex(nextStartPos);
         --- Both children are built inside the caller's own cells and undone
         --- after the recursion, so no node allocates a buffer.
         var next: Int64 := acc;
         if m1 = m2 then
             let dropped: Int64 := dropPair(cells, count, pos);
-            next := normalFold(&~cursor, cells, count - 2, next);
+            next := normalFold(&~cursor, cells, count - 2, next, nextFrom, nextStartPos);
             restorePair(cells, count, pos, dropped);
         else
             skip;
         end if;
-        let kept: Int64 := swapPair(cells, count, pos);
-        let answer: Int64 := normalFold(&~cursor, cells, count, next);
-        unswapPair(cells, count, pos, kept);
+        let kept: Int64 := swapPair(cells, pos);
+        let answer: Int64 := normalFold(&~cursor, cells, count, next, nextFrom, nextStartPos);
+        unswapPair(cells, pos, kept);
         return answer;
     end;
 
@@ -347,7 +473,7 @@ module body Example.EgisonFockOrderRunner is
         put(target, 2, 132 : Int64);
         put(target, 3, 197 : Int64);
         var cursor: Cursor := startWith(target, 4, BreadthFirst());
-        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -362,7 +488,7 @@ module body Example.EgisonFockOrderRunner is
         put(target, 0, 2 : Int64);
         put(target, 1, 69 : Int64);
         var cursor: Cursor := startWith(target, 2, BreadthFirst());
-        let answer: Int64 := normalFold(&!cursor, target, 2, 0);
+        let answer: Int64 := normalFold(&!cursor, target, 2, 0, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -379,7 +505,7 @@ module body Example.EgisonFockOrderRunner is
         put(target, 2, 134 : Int64);
         put(target, 3, 199 : Int64);
         var cursor: Cursor := startWith(target, 4, BreadthFirst());
-        let answer: Int64 := normalFold(&!cursor, target, 4, 0);
+        let answer: Int64 := normalFold(&!cursor, target, 4, 0, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -391,7 +517,7 @@ module body Example.EgisonFockOrderRunner is
     function fo_empty(): Int64 is
         var target: Target := allocate(1);
         var cursor: Cursor := startWith(target, 0, BreadthFirst());
-        let answer: Int64 := normalFold(&!cursor, target, 0, 0);
+        let answer: Int64 := normalFold(&!cursor, target, 0, 0, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -413,7 +539,7 @@ module body Example.EgisonFockOrderRunner is
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
-        let answer: Int64 := normalFold(&!cursor, target, 8, 0);
+        let answer: Int64 := normalFold(&!cursor, target, 8, 0, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -434,7 +560,7 @@ module body Example.EgisonFockOrderRunner is
         put(target, 6, 392 : Int64);
         put(target, 7, 457 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
-        let answer: Int64 := firstViolation(&!cursor, 8);
+        let answer: Int64 := firstViolation(&!cursor, 8, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -462,7 +588,7 @@ module body Example.EgisonFockOrderRunner is
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            total := total + firstViolation(&!cursor, 8);
+            total := total + firstViolation(&!cursor, 8, 0 : Index, 0 : Int64);
             k := k + 1;
         end while;
         let kept: Target := finishKeeping(cursor);
@@ -490,7 +616,7 @@ module body Example.EgisonFockOrderRunner is
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            total := total + normalFold(&!cursor, target, 8, 0);
+            total := total + normalFold(&!cursor, target, 8, 0, 0 : Index, 0 : Int64);
             k := k + 1;
         end while;
         let kept: Target := finishKeeping(cursor);
@@ -568,8 +694,8 @@ module body Example.EgisonFockOrderRunner is
     end;
 
     """
-    E5: the terminal branch's checksum fold alone (8 `foldEvent` calls plus the
-    coefficient and the separator), 512 times.
+    E5: the terminal branch's checksum fold alone (coefficient, 8 codes,
+    separator), 512 times. It calls the same `foldTerminal` `normalFold` uses.
     """
     function fo_bench_fold_batch(): Int64 is
         var target: Target := allocate(8);
@@ -585,13 +711,7 @@ module body Example.EgisonFockOrderRunner is
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            var out: Int64 := foldEvent(0, 1);
-            var i: Index := 0;
-            while i < 8 do
-                out := foldEvent(out, codeOf(get(target, i)));
-                i := i + 1;
-            end while;
-            total := total + foldEvent(out, 100);
+            total := total + foldTerminal(0, target, 8);
             k := k + 1;
         end while;
         release(target);

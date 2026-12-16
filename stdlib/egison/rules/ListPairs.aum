@@ -151,6 +151,22 @@ module body Egison.Rules.ListPairs is
         return nil;
     end;
 
+    generic [R: Region]
+    function rewindFrom(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy, offset: Index): Unit is
+        cursor->count := count;
+        cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
+        cursor->left := 0 : Int64;
+        cursor->right := 0 : Int64;
+        cursor->position := offset;
+        if cursor->breadth then
+            cursor->inner := 1 : Index;
+        else
+            cursor->inner := offset + 1;
+        end if;
+        return nil;
+    end;
+
     function finish(cursor: Cursor): Unit is
         let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
         release(target);

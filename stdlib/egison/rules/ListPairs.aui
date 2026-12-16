@@ -112,6 +112,15 @@ module Egison.Rules.ListPairs is
     function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit;
 
     """
+    Reset the cursor like `rewind`, but start the search at cell `start` so a
+    caller that knows the prefix is valid does not step over it. The first
+    row is `(start, start + 1)` under breadth-first order, or the first row
+    whose left index is `start` under depth-first order.
+    """
+    generic [R: Region]
+    function rewindFrom(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy, offset: Index): Unit;
+
+    """
     The first row, or `None` for an empty search. Consumes the target.
     """
     function firstRow(target: Target, count: Index): Option[Pair];
