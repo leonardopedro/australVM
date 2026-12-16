@@ -23,7 +23,7 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
 - **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
   Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, one-hundred-and-twenty-six-row
+  shipped the loop and its gates for one fragment (`§12.1b`, one-hundred-and-twenty-nine-row
   selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
   exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
   changed the design — the net layer's closed comparison is a value check, and
@@ -3381,7 +3381,7 @@ same-architecture Linux kernel instead of a device.
 **Status (2026-12-15): the loop and its gates are shipped for one
 fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
 `scripts/llm-translate` and
-`examples/rust-translate/` implement §12.3's loop and pass a one-hundred-and-twenty-six-row
+`examples/rust-translate/` implement §12.3's loop and pass a one-hundred-and-twenty-nine-row
 selftest, and the runs settled one design question that the generic sketch got
 wrong for this tree: the net layer's *closed* comparison is a value check, so
 it needs an open-body comparison beside it (§12.1b). The Rust side is read from
@@ -3488,10 +3488,10 @@ The gates, in order:
   through Pervasive `printLn`, and both sides stopping on an input counts as
   equal.
 
-`scripts/llm-translate selftest` — one hundred and twenty-six rows, all `[pass]` on this host
-(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67, 68, 75–79, 88–89, 91–92, 94–95, 97–98, 100–101, 103–104, 106–107, 109–110, 112–113, 115–116, 118–119, 121–122 and 124–125 need the `../unfer` `logos`
-binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austral`; rows 82–86, 88–89, 91–92, 94–95, 97–98, 100–101, 103–104, 106–107, 109–110, 112–113, 115–116, 118–119, 121–122 and 124–125 need `logos` and `austral`; rows 47–49, 54–56, 63,
-65, 68, 69, 73, 74, 80, 81, 87, 90, 93, 96, 99, 102, 105, 108, 111, 114, 117, 120, 123 and 126 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
+`scripts/llm-translate selftest` — one hundred and twenty-nine rows, all `[pass]` on this host
+(rows 27–31, 34–35, 38–46, 51–53, 57, 58–62, 64, 67, 68, 75–79, 88–89, 91–92, 94–95, 97–98, 100–101, 103–104, 106–107, 109–110, 112–113, 115–116, 118–119, 121–122, 124–125 and 127–128 need the `../unfer` `logos`
+binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austral`; rows 82–86, 88–89, 91–92, 94–95, 97–98, 100–101, 103–104, 106–107, 109–110, 112–113, 115–116, 118–119, 121–122, 124–125 and 127–128 need `logos` and `austral`; rows 47–49, 54–56, 63,
+65, 68, 69, 73, 74, 80, 81, 87, 90, 93, 96, 99, 102, 105, 108, 111, 114, 117, 120, 123, 126 and 129 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
 needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
 on a host without them, and rows 32–33 name an absent one on purpose); with
 the 2026-12-16 `../unfer` main, rows 75–79, 82–86, 94–95, 97–98, 100–101, 106–107, 109–110, 115–116, 118–119, 121–122 and 124–125 report `[gap]` because
@@ -3626,6 +3626,9 @@ the 2026-12-16 `../unfer` main, rows 75–79, 82–86, 94–95, 97–98, 100–1
 | 124 | M3 `rust-cps`: a `let` local inside an `else` arm inside a counted loop (`LoopElseLet.rs`/`LoopElseLet.aum`) lowers to the compiler's body |
 | 125 | M3 `rust-cps` control: a changed condition (`i > 2`) inside the counted loop is reported different, with both bodies shown |
 | 126 | M3 behavioural gate: a `let` local inside an `else` arm inside a counted loop (`LoopElseLet.rs`/`LoopElseLet.aum`) agrees on `0;4` (`2, 18`) |
+| 127 | M3 `rust-cps`: a second `let` local that uses the first inside a counted loop (`LoopTwoLet.rs`/`LoopTwoLet.aum`) lowers to the compiler's body |
+| 128 | M3 `rust-cps` control: a changed bound (`0 to 2`) is reported different, with both bodies shown |
+| 129 | M3 behavioural gate: a second `let` local that uses the first inside a counted loop (`LoopTwoLet.rs`/`LoopTwoLet.aum`) agrees on `0;4` (`4, 36`) |
 
 Row 4 is the measurement that shaped the loop, and it corrects the sketch.
 `((x - y) + 8)` returns the reference's `7` on `main`'s fixed call, and
@@ -3738,12 +3741,13 @@ loop whose start is not zero lowers to the compiler's body (rows 112–113), an 
 inside a bounded `while` loop lowers to the compiler's body (rows 115–116), a `let` local
 inside an `if` arm inside a counted loop lowers to the compiler's body (rows 118–119), a `let` local
 inside a one-armed `if` inside a counted loop lowers to the compiler's body (rows 121–122), a `let` local
-inside an `else` arm inside a counted loop lowers to the compiler's body (rows 124–125), Bool `&&`/`||`/`!`
+inside an `else` arm inside a counted loop lowers to the compiler's body (rows 124–125), a second `let` local
+that uses the first inside a counted loop lowers to the compiler's body (rows 127–128), Bool `&&`/`||`/`!`
 are `(a && b)`/`(a || b)`/`!a` (rows 82–86), the returned pair is
 `__union_new(24, 0, a, b)`, and linearity's
 `Clone`/`Drop` are erased in CPS. The compiler-valid references are
 `IfExpr.aum`, `LetSum.aum`, `TuplePairCps.aum`, `BumpMutCps.aum`,
-`BoolPick.aum`, `LoopIf.aum`, `LoopIfElse.aum`, `NestedLoop.aum`, `SequentialLoop.aum`, `NestedLoopIf.aum`, `LoopInIf.aum`, `LoopBoolIf.aum`, `LoopLet.aum`, `LoopInElse.aum`, `LoopTwoIf.aum`, `LoopStart.aum`, `LoopWhileIf.aum`, `LoopIfLet.aum`, `LoopIfLetArm.aum` and `LoopElseLet.aum`; row 46 changes an operator
+`BoolPick.aum`, `LoopIf.aum`, `LoopIfElse.aum`, `NestedLoop.aum`, `SequentialLoop.aum`, `NestedLoopIf.aum`, `LoopInIf.aum`, `LoopBoolIf.aum`, `LoopLet.aum`, `LoopInElse.aum`, `LoopTwoIf.aum`, `LoopStart.aum`, `LoopWhileIf.aum`, `LoopIfLet.aum`, `LoopIfLetArm.aum`, `LoopElseLet.aum` and `LoopTwoLet.aum`; row 46 changes an operator
 and requires both bodies shown. The
 loop's own body gate still compares a human-written candidate module, not this
 lowering.
