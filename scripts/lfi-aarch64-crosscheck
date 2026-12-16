@@ -565,6 +565,10 @@ disassemble() {
             # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
             # stays live across them.
             if (m == "ccmp" || m == "ccmn" || m == "rmif" || m == "setf8" || m == "setf16") tracked = 1
+            # Exception generation (`brk`, `hlt`, `dcps1`-`dcps3`, `tenter`,
+            # `tcancel`): reads no general register and writes none, so the
+            # scan decodes it as inert and keeps the copy map across it.
+            if (m == "brk" || m == "hlt" || m == "dcps1" || m == "dcps2" || m == "dcps3" || m == "tenter" || m == "tcancel") tracked = 1
             # System-encoded forms that write a general register: `chkfeat x16`
             # writes x16, `gcspopm`/`gcsss2` write their operand register, and
             # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked

@@ -962,6 +962,13 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Exception generation: `svc`/`hvc`/`smc` are refused by the scan, and
+    // every other word of this class (`brk`, `hlt`, `dcps1`-`dcps3`,
+    // `tenter`, `tcancel` and the undefined encodings between them) writes no
+    // general-purpose register, so a copy stays live across it.
+    if word & 0xFF00_0000 == 0xD400_0000 {
+        return Some(Effect::Inert);
+    }
     // `bl` and `blr` write the link register; the other branches write none.
     if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
         return Some(Effect::Writes { dst: 30 });
@@ -2589,6 +2596,9 @@ mod tests {
             0xF8BF_C006,    // ldapr x6, [x0] (writes x6, not x5)
             0x38BF_C006,    // ldaprb w6, [x0] (writes w6, not x5)
             0x78BF_C006,    // ldaprh w6, [x0] (writes w6, not x5)
+            0xD420_0000,    // brk #0 (writes no GPR)
+            0xD440_0000,    // hlt #0 (writes no GPR)
+            0xD4A0_0003,    // dcps3 (writes no GPR)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1

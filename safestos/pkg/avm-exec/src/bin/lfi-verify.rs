@@ -1105,6 +1105,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-break",
+            "aarch64",
+            // mov x5, x21; brk #0; br x5 (a trap writes no general register)
+            &[BTI_C, 0xAA15_03E5, 0xD420_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-halt",
+            "aarch64",
+            // mov x5, x21; hlt #0; br x5 (a monitor call writes no general register)
+            &[BTI_C, 0xAA15_03E5, 0xD440_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

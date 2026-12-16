@@ -502,6 +502,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
 | host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1496,14 +1497,16 @@ Done (elevated, 2026-12-05):
   load into a register that held a copy is not read as a store of that copy.
   Since 2026-12-16 the plain integer loads and stores (every addressing form),
   the authenticated loads (`ldraa`/`ldrab`), the acquire loads (`ldapr`/`ldaprb`/
-  `ldaprh`), the literal loads, the pair forms,
+  `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
+  `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms, the SVE
   load/store forms, the non-memory SVE scalar forms, the non-memory SVE
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
   the SVE vector/predicate forms, most SIMD/FP non-memory forms, the
-  conditional compares, the flag-manipulation forms and the system-encoded
+  conditional compares, the flag-manipulation forms, the exception-generation
+  forms and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
   scalar forms, the add/subtract-with-carry forms, the authenticated loads into
@@ -2110,6 +2113,22 @@ Done (elevated, 2026-12-05):
   reads **compared=133 clean=33 forbidden=98 leaves=2 skipped=3 mismatched=0**
   (100 fixtures blinded) with the four aarch64 real cells still clean. The L4
   shape check pins the mask and the two fixture names.
+- **L4 (exception generation no longer clears a copy, 2026-12-16):** the
+  exception-generation group (bits 31:24 = 0xD4: `brk`, `hlt`, `dcps1`-
+  `dcps3`, the TME forms `tenter`/`tcancel`, and undefined encodings between
+  them) was undecoded in the copy pass, so `mov x5, x21; brk #0; br x5`
+  cleared the whole state and admitted the branch. `svc`/`hvc`/`smc` are
+  refused by the scan; every other word of the class writes no general-purpose
+  register, so the class is decoded as Inert. A sample across the group's
+  `opc`/`op2`/`LL` fields disassembles only to those forms and `.inst`. The
+  fixtures `branch-through-a-copy-after-a-break` and
+  `branch-through-a-copy-after-a-halt` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds `brk`, `hlt` and `dcps3`.
+  `lfi-verify --selftest` holds **138 cases (32 admitted, 106 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=135 clean=33 forbidden=100
+  leaves=2 skipped=3 mismatched=0** (102 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the mask and the two
+  fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2138,7 +2157,9 @@ Blocked:
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only,   and the authenticated
   loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
-  the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only;
+  the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
+  exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel` as
+  writing no general-purpose register;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block
   forms are decoded in the copy pass), and a value assembled
