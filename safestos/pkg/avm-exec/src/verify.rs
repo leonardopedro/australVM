@@ -935,6 +935,33 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
+    // System-encoding forms that write a general register, which the system
+    // group rule below would otherwise treat as inert. `chkfeat x16` is the
+    // hint-space word `0xd503251f` and replaces x16 with the feature status.
+    // `gcspopm Xt` and `gcsss2 Xt` are SYS aliases (`sys #3, C7, C7, #1/#3`)
+    // that write the popped or switched guarded-stack address into Xt.
+    // `gcspushm Xt` and `gcsss1 Xt` store to the guarded stack (the input
+    // register is only read), so they drop the tracked slots like a store.
+    if word == 0xD503_251F {
+        return Some(Effect::Writes { dst: 16 });
+    }
+    let sys_rt = word & 0xFFFF_FFE0;
+    if sys_rt == 0xD50B_7720 || sys_rt == 0xD50B_7760 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << dst,
+                store: false,
+            }
+        });
+    }
+    if sys_rt == 0xD50B_7700 || sys_rt == 0xD50B_7740 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: true,
+        });
+    }
     // `bl` and `blr` write the link register; the other branches write none.
     if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
         return Some(Effect::Writes { dst: 30 });
@@ -2519,6 +2546,11 @@ mod tests {
             0xBA02_04C0,    // rmif x6, #4, #0
             0x3A00_08CD,    // setf8 w6
             0x3A00_48CD,    // setf16 w6
+            0xD503_251F,    // chkfeat x16 (writes x16, not x5)
+            0xD50B_7726,    // gcspopm x6 (writes x6)
+            0xD50B_7766,    // gcsss2 x6 (writes x6)
+            0xD50B_7706,    // gcspushm x6 (stores to the guarded stack)
+            0xD50B_7746,    // gcsss1 x6 (stores to the guarded stack)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2656,6 +2688,8 @@ mod tests {
             0x9E58_E025,    // fcvtzs x5, d1, #8
             0x9A02_0025,    // adc x5, x1, x2
             0xDA02_0025,    // sbc x5, x1, x2
+            0xD50B_7725,    // gcspopm x5: writes the copy's register
+            0xD50B_7765,    // gcsss2 x5: writes the copy's register
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(

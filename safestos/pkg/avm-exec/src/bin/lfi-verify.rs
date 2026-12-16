@@ -988,6 +988,69 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-chkfeat",
+            "aarch64",
+            // mov x5, x21; chkfeat x16; br x5 (writes x16, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xD503_251F, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-chkfeat-write",
+            "aarch64",
+            // mov x16, x21; chkfeat x16 (the status replaces the copy); br x16
+            &[BTI_C, 0xAA15_03F0, 0xD503_251F, 0xD61F_0200],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-pop",
+            "aarch64",
+            // mov x5, x21; gcspopm x6 (writes x6); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7726, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-pop-write",
+            "aarch64",
+            // mov x5, x21; gcspopm x5 (the pop overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7725, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-switch",
+            "aarch64",
+            // mov x5, x21; gcsss2 x6 (writes x6); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7766, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-switch-write",
+            "aarch64",
+            // mov x5, x21; gcsss2 x5 (the switch overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7765, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-push",
+            "aarch64",
+            // mov x5, x21; gcspushm x6 (stores to the guarded stack, writes no GPR); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7706, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

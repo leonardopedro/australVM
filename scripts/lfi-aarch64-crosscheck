@@ -180,7 +180,10 @@ disassemble() {
                 # iallu` is EL1-only and the scan refuses it. Classify by the
                 # operand: `ivau` is admitted, anything else under `ic` is not.
                 if (m == "ic" && $(k + 1) == "ivau,") next
-                bad = 1
+                # `sys #3, C7, ...` is the prefix the scan allows (its 0xD50B7
+                # word prefix). Its GCS aliases are decoded below, and the
+                # rest of that prefix writes no general register.
+                if (!(m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7,")) bad = 1
             }
             # `msr daifset, #2` and `msr spsel, #1` are the immediate form the
             # executor uses; the register form writes a named system register
@@ -560,6 +563,31 @@ disassemble() {
             # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
             # stays live across them.
             if (m == "ccmp" || m == "ccmn" || m == "rmif" || m == "setf8" || m == "setf16") tracked = 1
+            # System-encoded forms that write a general register: `chkfeat x16`
+            # writes x16, `gcspopm`/`gcsss2` write their operand register, and
+            # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked
+            # spills). Older objdump spells the pop and switch forms as
+            # `sys #3, C7, C7, #1/#3, xN`; the other `sys #3, C7, ...` words
+            # write no general register and keep the copy map.
+            if (m == "chkfeat") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            if (m == "gcspopm" || m == "gcsss2" ||
+                (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7," && $(k + 3) == "C7," &&
+                 ($(k + 4) == "#1," || $(k + 4) == "#3,"))) {
+                dest = (m == "sys") ? $(k + 5) : $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            if (m == "gcspushm" || m == "gcsss1" ||
+                (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7," && $(k + 3) == "C7," &&
+                 ($(k + 4) == "#0," || $(k + 4) == "#2,"))) {
+                for (s in spill) delete spill[s]
+                tracked = 1
+            }
+            if (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7,") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.

@@ -499,6 +499,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SIMD/FP non-memory forms (the vector/scalar moves and FP conversions that write a general-purpose register, and the rest as writing no general-purpose register) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the add/subtract-with-carry and conditional-compare forms (`adc`/`adcs`/`sbc`/`sbcs`, `ccmp`/`ccmn`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the flag-manipulation forms (`rmif`/`setf8`/`setf16`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1498,7 +1499,8 @@ Done (elevated, 2026-12-05):
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
   the SVE vector/predicate forms, most SIMD/FP non-memory forms, the
-  conditional compares and the flag-manipulation forms; bits 4:0
+  conditional compares, the flag-manipulation forms and the system-encoded
+  forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
   scalar forms, the add/subtract-with-carry forms, or a copy
   of Rn for a zero-immediate address add), so an unrelated load, store or
@@ -2043,6 +2045,30 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (93 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the three masks and
   the two fixture names.
+- **L4 (system-encoded general-register writes no longer launder a copy,
+  2026-12-16):** the system-group rule treated every `0xD5` word as inert, but
+  three admitted system encodings write a general register. `chkfeat x16` is
+  the hint-space word `0xD503251F` and replaces x16 with the feature status;
+  `gcspopm Xt` (`0xD50B7720 | Rt`) and `gcsss2 Xt` (`0xD50B7760 | Rt`) are
+  SYS aliases (`sys #3, C7, C7, #1/#3`) that write the popped or switched
+  guarded-stack address into Xt. So `mov x16, x21; chkfeat x16; br x16`,
+  `mov x5, x21; gcspopm x5; br x5` and `mov x5, x21; gcsss2 x5; br x5` were
+  admitted. The guarded-stack stores `gcspushm` (`0xD50B7700 | Rt`) and
+  `gcsss1` (`0xD50B7740 | Rt`) read their operand and write memory, so they
+  are decoded as stores that drop the tracked `sp` slots. A full enumeration
+  of the four allowed system 12-bit prefixes (16,384 words) shows these are
+  the only general-register or memory writes among the admitted system words;
+  the other `sys #3, C7, …` words and the prediction-restriction aliases only
+  read their register. The fixtures
+  `branch-through-a-copy-after-a-chkfeat`/`-gcs-pop`/`-gcs-switch`/`-gcs-push`
+  are refused and the three `-write` fixtures are admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the five encodings to its
+  surviving words and the two register-writing forms to its overwriting words.
+  `lfi-verify --selftest` holds **130 cases (29 admitted, 101 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=127 clean=30 forbidden=95
+  leaves=2 skipped=3 mismatched=0** (97 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the seven fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2063,7 +2089,9 @@ Blocked:
   add/subtract-with-carry forms are decoded as writing bits 4:0, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
-  register for the rest, conditional compares and the flag-manipulation forms
+  register for the rest, conditional compares, the flag-manipulation forms and
+  the non-writing system-encoded forms (`chkfeat` writes x16, `gcspopm`/
+  `gcsss2` write their operand, and the guarded-stack stores drop the slots)
   as writing no general-purpose
   register; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
