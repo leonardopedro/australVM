@@ -36,6 +36,8 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopExclusive.rs` | the M3 exclusive-range fixture: `for i in 0..10`, ten iterations, the same fold as `to 9` |
 | `LoopExclusiveVar.rs` | the M3 control: `for i in 0..n`, refused because a variable end cannot be folded |
 | `LoopBound.rs` / `LoopBound.aum` | the M3 variable-bound pair: `for i in 0..=m` lowers and runs like the Austral `for i from 0 to m` with `m: Index` |
+| `LoopIf.rs` / `LoopIf.aum` | the M3 loop-`if` pair: an `if` with no `else` inside a counted `for` lowers to the compiler's `if` statement (`else { skip }`) |
+| `LoopIfElse.rs` / `LoopIfElse.aum` | the M3 loop-`if`/`else` pair: both arms inside a counted `for` lower to the compiler's `if`/`else` statement |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `LoopSum.aum` | the Austral `for` reference for the M3 `rust-cps` and behavioural rows |
@@ -286,7 +288,13 @@ Row 74 admits a Bool literal on a bool place in the MIR reader
 `const false` instead of refusing them as an unknown operation. Row 75 lowers
 `BoolPick.rs`'s statement `if` to the compiler's `if` statement in CPS
 (`let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) }`), not
-`__if_expr`.
+`__if_expr`. Rows 76–79 extend the loop fragment with an `if` inside a counted
+loop body: an `if` (no `else`) lowers to `let v5 = (v4 > 5); skip; if v5 { … } else { skip }`
+(row 76), an `if`/`else` lowers to both arms (row 77), a changed comparison in
+the reference is reported different with both bodies shown (row 78), and an
+`else if` inside a loop body is refused by name (row 79). Rows 80–81 run both
+pairs through the behavioural gate (`0;4` gives `0, 16` for `LoopIf` and `6,
+22` for `LoopIfElse`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -368,7 +376,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: seventy-five rows over the fixtures, no model involved
+# the whole selftest: eighty-one rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
