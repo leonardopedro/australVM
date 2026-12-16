@@ -533,6 +533,46 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("contains a `insr (SVE)` of x21"),
         ),
+        // A plain load or store that writes another register no longer clears
+        // the copy provenance: `ldr x6, [x0]` writes x6 only, and a store writes
+        // no general register but may alias a tracked slot, so an unrelated
+        // load or store between the copy and the branch does not launder it.
+        single(
+            "branch-through-a-copy-after-an-unrelated-load",
+            "aarch64",
+            // mov x5, x21; ldr x6, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF940_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-post-index-load",
+            "aarch64",
+            // mov x5, x21; ldr x6, [x0], #8; br x5 (writes x6 and x0, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF840_8406, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unrelated-store",
+            "aarch64",
+            // mov x5, x21; str x0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF900_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pair-load",
+            "aarch64",
+            // mov x5, x21; ldp x6, x7, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xA940_1C06, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
         single(
             "branch-through-copied-other-register",
             "aarch64",

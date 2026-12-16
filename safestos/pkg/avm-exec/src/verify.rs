@@ -640,6 +640,19 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 _ => None,
             };
         }
+        Some(Effect::Registers { mask, store }) => {
+            for register in 0..32 {
+                if mask & (1 << register) != 0 {
+                    state.regs[register] = None;
+                }
+            }
+            // Bit 31 is `sp`: a write to it (a load/store write-back through
+            // sp) moves the base every slot was named against. A store
+            // through any base may also alias a tracked slot.
+            if store || mask & (1 << 31) != 0 {
+                state.stack = [None; STACK_SLOTS];
+            }
+        }
         Some(Effect::Inert) => {}
         None => state = State::empty(),
     }
@@ -654,6 +667,12 @@ enum Effect {
     Copy { dst: usize, src: usize },
     /// A decoded write to `dst`, which ends any copy that lived there.
     Writes { dst: usize },
+    /// A decoded load or store that writes the general registers named by
+    /// `mask` (bit N is xN). A load writes its destination (and its base when
+    /// it writes back), so an unrelated copy stays live across it; a store
+    /// writes only its write-back base, and `store` drops the tracked `sp`
+    /// slots because a store through an unknown base can alias them.
+    Registers { mask: u32, store: bool },
     /// `str Xt, [sp, #imm]` — that `sp`-relative slot now holds what `src`
     /// held here.
     StoreStack { offset: i64, src: usize },
@@ -669,18 +688,13 @@ enum Effect {
 fn effect(word: u32) -> Option<Effect> {
     // The spill/fill pair: a `str`/`ldr` of a 64-bit register through `sp`, in
     // the unsigned-offset (`imm12 * 8`) or the unscaled `stur`/`ldur` form
-    // (`simm9`). These are the only loads and stores the pass attributes: any
-    // other base could name the stack by an address this decode cannot follow,
-    // so those two forms are reported undecoded on purpose, which clears the
-    // state — including every slot — instead of keeping a spill alive.
+    // (`simm9`). Only a base of `sp` names a slot the pass follows; the same
+    // forms with another base fall through to the general load/store decode
+    // below, which names the registers they write without attributing a slot.
     for (store, load) in [(0xF900_0000u32, 0xF940_0000u32), (0xF800_0000u32, 0xF840_0000u32)] {
         let mask = if store == 0xF900_0000 { 0xFFC0_0000 } else { 0xFFE0_0C00 };
         let class = word & mask;
-        if class == store || class == load {
-            // `Rn` = 31 is `sp`; any other base is not a slot this pass models.
-            if (word >> 5) & 0x1F != 31 {
-                return None;
-            }
+        if (class == store || class == load) && (word >> 5) & 0x1F == 31 {
             let rt = (word & 0x1F) as usize;
             let offset = if store == 0xF900_0000 {
                 i64::from((word >> 10) & 0xFFF) * 8
@@ -909,6 +923,98 @@ fn effect(word: u32) -> Option<Effect> {
         || word & 0xFF00_0000 == 0xD500_0000
     {
         return Some(Effect::Inert);
+    }
+    // Loads and stores that write general registers without being a copy. An
+    // ordinary load or store used to fall through to `None`, which cleared the
+    // whole state and so laundered every copy made before it. These are the
+    // plain integer loads and stores (every size and addressing form), the
+    // literal loads and the pair forms. A load writes its destination (and its
+    // base when the addressing mode writes back); a store writes only its
+    // write-back base, and because a store through a base other than `sp` can
+    // still alias a tracked slot, every store drops the slot table.
+    let rn = (word >> 5) & 0x1F;
+    let rt = (word & 0x1F) as usize;
+    let rt2 = ((word >> 10) & 0x1F) as usize;
+    // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
+    // write-back. The class covers every size; the signed-load classes
+    // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
+    // size-11 spelling of the 0x3980 class and is left undecoded.
+    if word & 0x3FC0_0000 == 0x3900_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: true,
+        });
+    }
+    let unsigned_load = word & 0x3FC0_0000 == 0x3940_0000
+        || (matches!(word & 0x3FC0_0000, 0x3980_0000 | 0x39C0_0000) && word >> 30 != 3);
+    if unsigned_load {
+        return Some(if rt == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << rt,
+                store: false,
+            }
+        });
+    }
+    // Integer load/store, unscaled, post-index, pre-index, unprivileged and
+    // register offset. Bit 10 is set in the post- and pre-index forms, the
+    // only two that write the base back.
+    let writeback = word & 0x0400 != 0;
+    if matches!(
+        word & 0x3FE0_0C00,
+        0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800
+    ) {
+        let mut mask = 0u32;
+        if rt != 31 {
+            mask |= 1 << rt;
+        }
+        if writeback {
+            mask |= 1 << rn;
+        }
+        return Some(Effect::Registers { mask, store: false });
+    }
+    if matches!(
+        word & 0x3FE0_0C00,
+        0x3800_0000 | 0x3800_0400 | 0x3800_0C00 | 0x3800_0800 | 0x3820_0800
+    ) {
+        return Some(Effect::Registers {
+            mask: if writeback { 1 << rn } else { 0 },
+            store: true,
+        });
+    }
+    // Loads (literal, PC-relative): no base register, so they write only the
+    // destination. PRFM (bits 31:30 = 11) writes no register; it and the
+    // reserved size stay undecoded.
+    if word & 0x3F00_0000 == 0x1800_0000 && word >> 30 != 3 {
+        return Some(if rt == 31 {
+            Effect::Inert
+        } else {
+            Effect::Registers {
+                mask: 1 << rt,
+                store: false,
+            }
+        });
+    }
+    // Load/store pair (signed offset, pre-index, post-index and no-allocate).
+    // A pair load writes both registers; the base is conservatively counted
+    // as written too, because the addressing mode is not decoded here, which
+    // can only drop a fact.
+    if word & 0x3E40_0000 == 0x2840_0000 {
+        let mut mask = 1 << rn;
+        if rt != 31 {
+            mask |= 1 << rt;
+        }
+        if rt2 != 31 {
+            mask |= 1 << rt2;
+        }
+        return Some(Effect::Registers { mask, store: false });
+    }
+    if word & 0x3E40_0000 == 0x2800_0000 {
+        return Some(Effect::Registers {
+            mask: 1 << rn,
+            store: true,
+        });
     }
     let writes_rd = word & 0x1F80_0000 == 0x1100_0000 // add/sub (immediate)
         || word & 0x1F20_0000 == 0x0B00_0000 // add/sub (shifted register)
@@ -1932,8 +2038,11 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `ldr x5, [x0]`; `br x5`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0xF940_0005, 0xD61F_00A0];
+        // `mov x5, x21`; `ldr q0, [x0]`; `br x5`: the vector load is a word
+        // the pass does not decode, so the whole state is dropped and the
+        // branch is admitted. The scalar load/store forms the pass decodes
+        // are covered by `a_copy_survives_an_unrelated_load_or_store`.
+        let words = vec![BTI_C, 0xAA15_03E5, 0x3DC0_0000, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -1945,6 +2054,68 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("an undecoded word is not a proof about what the register holds");
+    }
+
+    /// An ordinary load or store that writes another register no longer ends
+    /// a copy: the pass decodes the plain load/store forms far enough to name
+    /// the general registers they write, so an unrelated load, a store, a
+    /// write-back form or a pair load between `mov x5, x21` and `br x5` does
+    /// not launder the copy. A load that writes the copy itself, or a
+    /// write-back that overwrites the copy's register, still ends it.
+    #[test]
+    fn a_copy_survives_an_unrelated_load_or_store() {
+        for word in [
+            0xF940_0006u32, // ldr x6, [x0]
+            0xB940_0006,    // ldr w6, [x0]
+            0x3940_0006,    // ldrb w6, [x0]
+            0xB980_0006,    // ldrsw x6, [x0]
+            0xF840_8406,    // ldr x6, [x0], #8 (post-index)
+            0xF840_8C06,    // ldr x6, [x0, #8]! (pre-index)
+            0xF861_6806,    // ldr x6, [x0, x1]
+            0x5800_01A6,    // ldr x6, <literal>
+            0xA940_1C06,    // ldp x6, x7, [x0]
+            0xF900_0020,    // str x0, [x1]
+            0xB900_0020,    // str w0, [x1]
+            0xF800_8420,    // str x0, [x1], #8
+            0xA900_0440,    // stp x0, x1, [x2]
+        ] {
+            let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{word:#010x}: an unrelated load or store must not launder a copy"),
+                Err(refused) => refused,
+            };
+            assert!(
+                refused.contains("`br x5`") && refused.contains("copied from x21"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        for word in [
+            0xF940_0005u32, // ldr x5, [x0]: writes the copy's register
+            0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
+            0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
+        ] {
+            let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect("a word that overwrites the copied register ends the copy");
+        }
     }
 
     /// The pass follows a copy across a branch target, because provenance is a

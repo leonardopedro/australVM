@@ -287,14 +287,19 @@ disassemble() {
             # A spill is the other way a copied value outlives its register, and
             # the scan follows it: `str` writes the `sp`-relative slot at that
             # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair
-            # too). Only a base that prints as `sp` names a slot; any other store
-            # or load is untracked below, which ends what this side knew.
+            # too). Only a base that prints as `sp` and a 64-bit register names a
+            # slot; other load/store forms are handled below, where they remove
+            # only the registers they write.
             # The scan only follows the offset addressing forms (`[sp, #imm]`,
             # `[sp]`); a write-back form (`[sp, #imm]!`) is not a slot there, so
             # it is not one here either.
-            slot_base = ($(k + 2) == "[sp," || $(k + 2) == "[sp]") &&
+            slot_reg = $(k + 1); sub(/,/, "", slot_reg)
+            slot_base = slot_reg ~ /^x[0-9]+$/ &&
+                ($(k + 2) == "[sp," || $(k + 2) == "[sp]") &&
                 !($(k + 2) == "[sp," && $(k + 3) ~ /\]!$/)
+            slot_handled = 0
             if ((m == "str" || m == "stur" || m == "ldr" || m == "ldur") && slot_base) {
+                slot_handled = 1
                 reg = $(k + 1); sub(/,/, "", reg)
                 off = ($(k + 2) == "[sp]") ? "0" : $(k + 3)
                 sub(/\]/, "", off)
@@ -368,6 +373,53 @@ disassemble() {
                         if (r == "x21" || r == "x18" || (r in copy)) bad = 1
                     }
                 }
+            }
+            # Loads and stores the scan decodes keep the copy map: the scan
+            # now names the general registers they write, so an unrelated
+            # load or store between a copy and a branch no longer launders
+            # it. A load writes its destination (and its base when the form
+            # writes back or is a pair); a store writes its write-back base
+            # and drops every tracked spill, because a store through another
+            # base can alias a slot. The mnemonics below are the classes the
+            # scan decode matches.
+            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh)$/)
+            mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh)$/)
+            mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
+            mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
+            if (!slot_handled && (mem_load || mem_store || mem_pair_load || mem_pair_store)) {
+                writeback = 0
+                base = ""
+                for (j = k + 1; j <= NF; j++) {
+                    if ($j ~ /^\[/) {
+                        b = $j
+                        sub(/^\[/, "", b)
+                        sub(/,/, "", b)
+                        sub(/\]!$/, "", b)
+                        sub(/\]$/, "", b)
+                        if (b ~ /^[xw][0-9]+$/) base = regof(b)
+                        else if (b == "sp") base = "sp"
+                    }
+                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                }
+                if (mem_store || mem_pair_store) {
+                    for (s in spill) delete spill[s]
+                    if (base != "" && (mem_pair_store || writeback)) {
+                        if (base == "sp") { for (s in spill) delete spill[s] }
+                        else delete copy[base]
+                    }
+                } else {
+                    dest = $(k + 1); sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    if (mem_pair_load) {
+                        dest2 = $(k + 2); sub(/,/, "", dest2)
+                        if (dest2 ~ /^[xw][0-9]+$/) delete copy[regof(dest2)]
+                    }
+                    if (base != "" && (mem_pair_load || writeback)) {
+                        if (base == "sp") { for (s in spill) delete spill[s] }
+                        else delete copy[base]
+                    }
+                }
+                tracked = 1
             }
             # A direct branch prints its target as a bare hex operand
             # (`b 0x44`, `cbz x0, 0x8c`, `b.eq 0x84  // b.none`). The first

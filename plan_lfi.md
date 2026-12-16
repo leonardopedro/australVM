@@ -484,6 +484,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | Queue | Unit | State |
 | --- | --- | --- |
 | host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
+| host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1475,11 +1476,15 @@ Done (elevated, 2026-12-05):
   stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
   `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
   twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
-  load into a register that held a copy is not read as a store of that copy. What stays outside the pass: a value passed through
-  an instruction the pass does not decode (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
-  own data, where a branch through a register whose origin the decode cannot
-  name is admitted. The pass refuses only what the
+  load into a register that held a copy is not read as a store of that copy.
+  Since 2026-12-16 the plain integer loads and stores (every addressing form),
+  the literal loads and the pair forms are decoded far enough to name the
+  general registers they write, so an unrelated load or store no longer clears
+  the state. What stays outside the pass: a value passed through an
+  instruction the pass still does not decode (which clears the state, pinned
+  by `a_copy_chain_ends_at_an_undecoded_word`, now a vector load `ldr q0,
+  [x0]`) and a base loaded from the cell's own data, where a branch through a
+  register whose origin the decode cannot name is admitted. The pass refuses only what the
   graph proves about *registers and the slots it models*; it is not a memory
   model, so a value it cannot attribute at all is not connected to a later
   load. What
@@ -1644,6 +1649,35 @@ Done (elevated, 2026-12-05):
   same L4 shape check pins the new masks, the function name and the four
   fixture names. A value loaded into a vector register from memory stays in the
   general gap below: the pass has no memory model for it.
+- **L4 (a copy survives an unrelated load or store, 2026-12-16):** the copy pass
+  cleared the whole state on every word it did not decode, so an ordinary load
+  or store between a copy and a branch laundered it: `mov x5, x21; ldr x6,
+  [x0]; br x5` was admitted because the load wiped x5's provenance. `effect`
+  now decodes the plain load/store forms just far enough to name the general
+  registers they write: the integer loads and stores in every size and
+  addressing form (unsigned offset, unscaled, post/pre-index, unprivileged and
+  register offset), the literal loads, and the pair loads/stores. A load
+  writes its destination (and its base when the addressing mode writes back,
+  or for a pair), so a load into another register leaves the copy live; a
+  store writes only its write-back base and drops the tracked `sp` slots,
+  because a store through an unknown base can alias them. The `prfm` and
+  vector-load spellings stay undecoded, and the five-class address masks live
+  in the L4 shape check. Measured: `a_copy_survives_an_unrelated_load_or_store`
+  refuses `br x5` after thirteen unrelated load/store words (including
+  post/pre-index, register-offset, literal and pair forms) and admits a load
+  or write-back that overwrites x5 itself; `a_copy_chain_ends_at_an_undecoded_word`
+  now uses `ldr q0, [x0]` (a vector load, still undecoded) and stays admitted;
+  `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify --selftest` holds
+  **63 cases (10 admitted, 53 refused)** with four new fixtures
+  (`branch-through-a-copy-after-an-unrelated-load`,
+  `branch-through-a-copy-after-a-post-index-load`,
+  `branch-through-a-copy-after-an-unrelated-store`,
+  `branch-through-a-copy-after-a-pair-load`), and the crosscheck's own decoder
+  follows the same register-write rule, so `scripts/lfi-aarch64-crosscheck`
+  reads **compared=60 clean=11 forbidden=47 leaves=2 skipped=3 mismatched=0**
+  (49 fixtures blinded) with the four aarch64 real cells still clean. The
+  same L4 shape check pins `Registers { mask: u32, store: bool }`, the new
+  test name, the new masks and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree

@@ -5171,6 +5171,16 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'word & 0xBFE0_FC00 == 0x0E00_0C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFF3F_FC00 == 0x0520_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFF3F_FC00 == 0x0524_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_survives_an_unrelated_load_or_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Registers { mask: u32, store: bool }' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let unsigned_load = word & 0x3FC0_0000 == 0x3940_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x3800_0000 | 0x3800_0400 | 0x3800_0C00 | 0x3800_0800 | 0x3820_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3E40_0000 == 0x2840_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unrelated-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unrelated-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x7FE0_0C00 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3FE0_0800 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
