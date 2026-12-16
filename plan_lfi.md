@@ -2014,21 +2014,25 @@ arena, the seal count and the SIGKILL are unaffected by that.
 
 Two live sandboxes in one app instance were not possible on the build that
 produced the `Bad file descriptor` note above. The current build came further,
-but that half is not settled either:
+and the exec half is now measured too (2026-12-16, the same Waydroid device
+with this tree's `arm64-v8a` build reinstalled; the device had another
+`com.termux` build, versionCode 13200, whose signature did not match):
 
 ```
 create two-a -> state "spawning"   create two-b -> state "spawning"
 both ready after 1s
 list         -> two-a "ready", two-b "ready", different sessions
+exec two-a   -> {"data":"from-two-a\n","stream":"stdout"} {"code":0,"stream":"exit"}
+exec two-b   -> {"data":"from-two-b\n","stream":"stdout"} {"code":0,"stream":"exit"}
+list         -> two-a "ready", two-b "ready", both still live
 ```
 
 No second handoff failed, so the earlier "one sandbox per app instance" reading
-was a property of that build, not of the design. The exec half of the probe was
-mis-scripted — its name→session parse sent both commands to one session — and
-the run after it lost the device to another session's install (versionCode
-13200) at 11:42, so *two live workers each answering its own command* is not
-measured yet. The probe is `/data/local/tmp/l7-two.sh` on the device; it takes
-each session from `list` and re-runs as it stands.
+was a property of that build, not of the design. The earlier exec half lost the
+device to another session's install (versionCode 13200) at 11:42; re-running
+`/data/local/tmp/l7-two.sh` after reinstalling this build measured both workers
+answering their own commands (`from-two-a` and `from-two-b`, each exit 0) and
+both still `ready` afterwards.
 
 Two defects were left by that run and are now fixed, both in `../termux-app`
 (uncommitted there). They were found by instrumenting the path instead of
