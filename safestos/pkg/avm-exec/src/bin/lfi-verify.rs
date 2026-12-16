@@ -774,6 +774,46 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-za-multi-vector-load",
+            "aarch64",
+            // mov x5, x21; ld1q {za10v.q[w15, 0]}, p4/z, [x11, x24, lsl #4]; br x5
+            // (an SME ZA multi-vector load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE1D8_F16A, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-multi-vector-store",
+            "aarch64",
+            // mov x5, x21; st1q {za12v.q[w13, 0]}, p4, [x3, x4, lsl #4]; br x5
+            // (an SME ZA multi-vector store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE1E4_B06C, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-load",
+            "aarch64",
+            // mov x5, x21; ldr za[w15, 12], [x10, #12, mul vl]; br x5
+            // (an SME ZA array load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE100_614C, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-store",
+            "aarch64",
+            // mov x5, x21; str za[w12, 1], [x9, #1, mul vl]; br x5
+            // (an SME ZA array store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE120_0121, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-vector-load",
             "aarch64",
             // mov x5, x21; ldr z0, [x0]; br x5

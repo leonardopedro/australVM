@@ -1248,6 +1248,19 @@ fn effect(word: u32) -> Option<Effect> {
             store: word & 0x0020_0000 != 0,
         });
     }
+    // SME ZA array and multi-vector memory forms (`ldr za[...]`/`str za[...]`
+    // and `ld1q`/`st1q`): the array class has fixed bits 0xFFDF_9C10 ==
+    // 0xE100_0000, and the multi-vector class fixed bits 0xFFC0_0010 ==
+    // 0xE1C0_0000, both with the store bit 21. A sample of 60,000 class words
+    // disassembles only to these forms, with bit 21 matching the store
+    // mnemonic, and none writes a general-purpose register or a base back;
+    // a store drops the tracked slots.
+    if word & 0xFFDF_9C10 == 0xE100_0000 || word & 0xFFC0_0010 == 0xE1C0_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x0020_0000 != 0,
+        });
+    }
     // Integer load/store, unsigned offset (`[base, #imm]`): scaled, no
     // write-back. The class covers every size; the signed-load classes
     // (`ldrsb`/`ldrsh`/`ldrsw`) are the 0x3980/0x39c0 spellings. PRFM is the
@@ -2583,6 +2596,10 @@ mod tests {
             0xE061_0000,    // st1h {za0h.h[w12, 0]}, p0, [x0, x1, lsl #1]
             0xE0A1_0000,    // st1w {za0h.s[w12, 0]}, p0, [x0, x1, lsl #2]
             0xE0E1_0000,    // st1d {za0h.d[w12, 0]}, p0, [x0, x1, lsl #3]
+            0xE1D8_F16A,    // ld1q {za10v.q[w15, 0]}, p4/z, [x11, x24, lsl #4]
+            0xE1E4_B06C,    // st1q {za12v.q[w13, 0]}, p4, [x3, x4, lsl #4]
+            0xE100_614C,    // ldr za[w15, 12], [x10, #12, mul vl]
+            0xE120_0121,    // str za[w12, 1], [x9, #1, mul vl]
             0xA410_A000,    // ldnf1b {z0.b}, p0/z, [x0]
             0xA41F_6000,    // ldff1b {z0.b}, p0/z, [x0]
             0x8501_4000,    // ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]

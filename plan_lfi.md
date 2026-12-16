@@ -504,6 +504,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1501,7 +1502,8 @@ Done (elevated, 2026-12-05):
   `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
   `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms, the SVE
-  load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`),
+  load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
+  `ldr`/`str za[...]` and `ld1q`/`st1q`),
   the non-memory SVE scalar forms, the non-memory SVE
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
@@ -2148,6 +2150,28 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (104 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the mask and the two
   fixture names.
+- **L4 (SME ZA array and multi-vector memory no longer clears a copy,
+  2026-12-16):** the SME ZA array forms (`ldr za[...]`/`str za[...]`) and the
+  multi-vector forms (`ld1q`/`st1q`) were undecoded in the copy pass, so a word
+  such as `ld1q {za10v.q[w15, 0]}, p4/z, [x11, x24, lsl #4]` cleared the whole
+  state and admitted a branch through a copy of x21. The array class has fixed
+  bits `word & 0xFFDF_9C10 == 0xE100_0000` and the multi-vector class fixed
+  bits `word & 0xFFC0_0010 == 0xE1C0_0000`; both use bit 21 as the store bit,
+  write ZA or memory and no general-purpose register, and have no base
+  write-back. A sample of 60,000 class words disassembles only to these four
+  forms, with bit 21 matching the store mnemonic. The fixtures
+  `branch-through-a-copy-after-a-za-multi-vector-load`,
+  `branch-through-a-copy-after-a-za-multi-vector-store`,
+  `branch-through-a-copy-after-a-za-array-load` and
+  `branch-through-a-copy-after-a-za-array-store` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds all four encodings. The
+  crosscheck extends its SVE load/store patterns with the `q` suffix for
+  `ld1q`/`st1q`; its `ldr`/`str` patterns already cover the array forms and
+  its base parsing ignores the ZA destination. `lfi-verify --selftest` holds
+  **144 cases (32 admitted, 112 refused)**, and `scripts/lfi-aarch64-crosscheck`
+  reads **compared=141 clean=33 forbidden=106 leaves=2 skipped=3
+  mismatched=0** (108 fixtures blinded) with the four aarch64 real cells still
+  clean. The L4 shape check pins the two masks and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2178,7 +2202,8 @@ Blocked:
   loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
   the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
   exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`, and
-  the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` as
+  the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` and the ZA array and
+  multi-vector forms `ldr`/`str za[...]`/`ld1q`/`st1q` as
   writing no general-purpose register;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block
