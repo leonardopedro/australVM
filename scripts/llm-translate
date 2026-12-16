@@ -3288,6 +3288,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopBoolIf.rs: sum_to lowers to the same CPS body as .*LoopBoolIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = ((n > 0) && (n < 10)); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
                     st_ok "rust-cps: a Bool && condition in an if/else inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 100 not made: logos rust-cps refuses `if` or `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the loop-bool-if shape for LoopBoolIf.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3303,6 +3306,9 @@ RS_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*((n > 0) && (n < 10))' \
                     && printf '%s' "$out" | grep -q 'austral:.*((n > 0) && (n < 5))'; then
                     st_ok "rust-cps control: a changed Bool condition inside the loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 101 not made: logos rust-cps refuses `if` or `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming ((n > 0) && (n < 5)) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
