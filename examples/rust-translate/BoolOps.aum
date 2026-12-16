@@ -1,0 +1,21 @@
+module body BoolOps is
+    function both(a: Bool, b: Bool): Bool is
+        return (a and b);
+    end;
+
+    function either(a: Bool, b: Bool): Bool is
+        return (a or b);
+    end;
+
+    function flip(a: Bool): Bool is
+        return not a;
+    end;
+
+    function mixed(a: Bool, b: Bool, c: Bool): Bool is
+        return (((not a) or b) and (not c));
+    end;
+
+    function main(): Bool is
+        return both(true, false);
+    end;
+end module body.
