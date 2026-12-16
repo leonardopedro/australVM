@@ -7,21 +7,35 @@
 #   <prefix>/bin/austral                        the CPS front-end
 #   <prefix>/lib/libaustral_cranelift_bridge.so the library the front-end links
 #   <prefix>/lib/libavm_adapter_rt.rlib         the adapter runtime wrappers build against
+#   <prefix>/bin/cps_worker                     optional LFI cell worker
+#   <prefix>/bin/cps2cell                       optional CPS-to-cell converter
+#   <prefix>/share/umbrella/rscrate             optional default provider crate
+#   <prefix>/share/umbrella/cells/<name>.avm     optional signed `.avm` cells
 #
 # umbrella resolves the front-end from its own executable (`<prefix>/bin/austral`)
 # and `umbrella doctor` resolves the bridge from the prefix's `lib/`, so the
-# staged tree keeps working after it is moved. Nothing is compiled here and no
-# path is recorded: the copy is the product.
+# staged tree keeps working after it is moved. The default provider crate is
+# staged from `umbrella/modules/rscrate` (or `--rscrate`) under
+# `share/umbrella/rscrate`, the path the driver resolves when a project has no
+# sibling `rscrate`, so a moved prefix needs no copy beside the project. Each
+# `--cell FILE` (repeatable) is checked for the `AVMC` magic and staged at
+# `share/umbrella/cells/<basename>`; a named cell that is missing or not an
+# `.avm` cell exits 3. The two cell helpers are copied when present (or named
+# with `--cps-worker`/`--cps2cell`); they, the provider crate and the cells
+# are optional pieces, so their absence is a warning, not a failed install.
+# Nothing is compiled here and no path is recorded: the copy is the product.
 #
 # Usage:
 #   scripts/install-umbrella --prefix DIR [--umbrella BIN] [--austral BIN]
 #                            [--bridge SO] [--adapter-rt RLIB]
+#                            [--cps-worker BIN] [--cps2cell BIN]
+#                            [--rscrate DIR] [--cell FILE]...
 #
 # Exit: 0 installed, 2 usage, 3 a required piece is missing.
 set -euo pipefail
 
 usage() {
-  sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -30,6 +44,10 @@ umbrella=""
 austral=""
 bridge=""
 adapter_rt=""
+cps_worker=""
+cps2cell=""
+rscrate=""
+cells=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,6 +66,18 @@ while [ $# -gt 0 ]; do
     --adapter-rt)
       [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
       adapter_rt=$2; shift 2 ;;
+    --cps-worker)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      cps_worker=$2; shift 2 ;;
+    --cps2cell)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      cps2cell=$2; shift 2 ;;
+    --rscrate)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      rscrate=$2; shift 2 ;;
+    --cell)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      cells+=("$2"); shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     --*)
@@ -106,6 +136,22 @@ if [ -z "$adapter_rt" ]; then
   fi
 fi
 
+if [ -z "$cps_worker" ]; then
+  cps_worker=$(first_file \
+    "$root/safestos/cranelift/target/release/cps_worker" \
+    "$root/safestos/cranelift/target/debug/cps_worker" \
+    "$root/cps_worker") || cps_worker=""
+fi
+if [ -z "$cps2cell" ]; then
+  cps2cell=$(first_file \
+    "$root/safestos/cranelift/target/release/cps2cell" \
+    "$root/safestos/cranelift/target/debug/cps2cell" \
+    "$root/cps2cell") || cps2cell=""
+fi
+if [ -z "$rscrate" ] && [ -f "$root/umbrella/modules/rscrate/Cargo.toml" ]; then
+  rscrate=$root/umbrella/modules/rscrate
+fi
+
 for piece in "$umbrella:umbrella" "$austral:austral front-end" "$bridge:bridge" "$adapter_rt:adapter runtime"; do
   path=${piece%%:*}
   name=${piece#*:}
@@ -115,13 +161,69 @@ for piece in "$umbrella:umbrella" "$austral:austral front-end" "$bridge:bridge" 
   fi
 done
 
+# An explicitly named helper must exist (a typo is refused); auto-discovered
+# helpers are optional pieces, so absence leaves them out of the prefix.
+for piece in "${cps_worker:+$cps_worker:cps_worker}" "${cps2cell:+$cps2cell:cps2cell}"; do
+  [ -n "$piece" ] || continue
+  path=${piece%%:*}
+  name=${piece#*:}
+  if [ ! -f "$path" ]; then
+    echo "install-umbrella: named $name is missing: $path" >&2
+    exit 3
+  fi
+done
+if [ -n "$rscrate" ] && [ ! -f "$rscrate/Cargo.toml" ]; then
+  echo "install-umbrella: named provider crate is missing: $rscrate/Cargo.toml" >&2
+  exit 3
+fi
+for cell in "${cells[@]+"${cells[@]}"}"; do
+  [ -n "$cell" ] || continue
+  if [ ! -f "$cell" ]; then
+    echo "install-umbrella: named cell is missing: $cell" >&2
+    exit 3
+  fi
+  magic=$(head -c 4 "$cell" | od -An -tx1 | tr -d ' \n')
+  if [ "$magic" != "41564d43" ]; then
+    echo "install-umbrella: named cell is not an AVMC .avm cell: $cell" >&2
+    exit 3
+  fi
+done
+
 install -D -m 755 "$umbrella" "$prefix/bin/umbrella"
 install -D -m 755 "$austral" "$prefix/bin/austral"
 install -D -m 755 "$bridge" "$prefix/lib/libaustral_cranelift_bridge.so"
 install -D -m 644 "$adapter_rt" "$prefix/lib/libavm_adapter_rt.rlib"
+if [ -n "$cps_worker" ]; then
+  install -D -m 755 "$cps_worker" "$prefix/bin/cps_worker"
+fi
+if [ -n "$cps2cell" ]; then
+  install -D -m 755 "$cps2cell" "$prefix/bin/cps2cell"
+fi
+if [ -n "$rscrate" ]; then
+  mkdir -p "$prefix/share/umbrella/rscrate"
+  tar -C "$rscrate" --exclude=./target --exclude=target -cf - . \
+    | tar -C "$prefix/share/umbrella/rscrate" -xf -
+fi
+for cell in "${cells[@]+"${cells[@]}"}"; do
+  [ -n "$cell" ] || continue
+  install -D -m 644 "$cell" "$prefix/share/umbrella/cells/$(basename "$cell")"
+done
 
 echo "install-umbrella: installed prefix $prefix"
 echo "  front-end       $prefix/bin/austral"
 echo "  driver          $prefix/bin/umbrella"
 echo "  bridge          $prefix/lib/libaustral_cranelift_bridge.so"
 echo "  adapter runtime $prefix/lib/libavm_adapter_rt.rlib"
+if [ -n "$cps_worker" ]; then
+  echo "  cps_worker      $prefix/bin/cps_worker"
+fi
+if [ -n "$cps2cell" ]; then
+  echo "  cps2cell        $prefix/bin/cps2cell"
+fi
+if [ -n "$rscrate" ]; then
+  echo "  rscrate         $prefix/share/umbrella/rscrate"
+fi
+for cell in "${cells[@]+"${cells[@]}"}"; do
+  [ -n "$cell" ] || continue
+  echo "  cell            $prefix/share/umbrella/cells/$(basename "$cell")"
+ done

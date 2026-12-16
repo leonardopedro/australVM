@@ -54,6 +54,20 @@ fn event(value: serde_json::Value) {
     }
 }
 
+/// Decode 64 hex digits into a 32-byte key seed.
+fn decode_hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in text.as_bytes().chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 fn die(msg: impl std::fmt::Display) -> ! {
     die_with_code(msg, 1)
 }
@@ -140,6 +154,7 @@ fn run_supervised(
     manifest: Option<&PathBuf>,
     project: Option<&PathBuf>,
     provider: Option<&PathBuf>,
+    provider_sha256: Option<&str>,
     adapter: Option<&(PathBuf, Vec<String>)>,
 ) -> Result<i64, String> {
     let program = worker_program();
@@ -191,6 +206,7 @@ fn run_supervised(
     // The adapter crate is built here and mapped there; its exports travel with
     // it so the worker binds the generation's imports to exact addresses rather
     // than to whichever mapped library global scope resolves first.
+    let mut adapter_sha256 = Vec::new();
     if let Some((path, exports)) = adapter {
         args.push(std::ffi::OsString::from("--adapter"));
         args.push(path.as_os_str().to_owned());
@@ -198,11 +214,24 @@ fn run_supervised(
             args.push(std::ffi::OsString::from("--adapter-exports"));
             args.push(std::ffi::OsString::from(exports.join(",")));
         }
+        adapter_sha256.push(trust::sha256_file(path)?);
     }
+    // U23: the identity the driver admitted is part of the request. The worker
+    // compares it with the generation it loaded (entry, CPS digest, provider
+    // digest, adapter digests) and refuses a mismatch before entering native
+    // code, so the parent never runs bytes it did not admit.
+    let identity = worker::generation_identity(
+        entry,
+        &worker::cps_fingerprint(cps),
+        provider_sha256,
+        &adapter_sha256,
+    );
+    eprintln!("umbrella: worker generation identity {identity}");
+    let request = worker::invoke_if_request(&identity);
     let limits = worker::Limits {
         address_space_bytes: memory_bytes,
     };
-    let reply = worker::call_bounded(&program, instance, &args, b"invoke", deadline, limits);
+    let reply = worker::call_bounded(&program, instance, &args, &request, deadline, limits);
     let _ = std::fs::remove_dir_all(&dir);
     let frame = reply.map_err(|e| e.to_string())?;
     let text = String::from_utf8(frame.payload)
@@ -216,13 +245,13 @@ fn run_supervised(
 /// optional.
 fn with_defaults(cli: umbrella::cli::Cli) -> umbrella::cli::Cli {
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umbrella"));
     let mut cli = cli;
     if cli.austral.is_none() {
         // U25: an installed prefix must not depend on where umbrella was
         // compiled. The front-end is resolved from the running executable
         // first (`<prefix>/bin/austral`), and only then from the checkout's
         // compile-time path.
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("umbrella"));
         cli.austral = Some(layout::front_end(
             None,
             std::env::var_os("AUSTRAL_BIN").as_deref(),
@@ -232,7 +261,22 @@ fn with_defaults(cli: umbrella::cli::Cli) -> umbrella::cli::Cli {
         ));
     }
     if cli.crate_dir.is_none() {
-        cli.crate_dir = Some(here.join("modules/rscrate"));
+        // U25: the default provider follows the project document (or the
+        // installed prefix's `share/umbrella/rscrate`) before the checkout.
+        let project_dir = cli.project.as_ref().map(|project| {
+            project
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
+        });
+        cli.crate_dir = Some(layout::crate_dir(
+            None,
+            project_dir.as_deref(),
+            &exe,
+            &here,
+            |path| path.is_dir(),
+        ));
     }
     // A relative `--cratedir` means "relative to this process", the way cargo
     // reads it, but `cargo metadata` reports absolute manifest paths and the
@@ -1154,6 +1198,12 @@ fn main() {
     } else {
         None
     };
+    // The provider digest the driver admitted travels with the path: the
+    // worker's generation identity names it, and `invoke-if` refuses if the
+    // bytes the worker mapped hash differently.
+    let supervised_provider_sha = supervised_provider
+        .as_ref()
+        .map(|_| artifact_identity.sha256.clone());
 
     // A denied call is a separate decision: build and load already ran, and
     // the report above says so instead of claiming containment.
@@ -1301,6 +1351,14 @@ fn main() {
                 path.display()
             ));
         };
+        // PKG03: record each source relative to the project document's
+        // directory, so two builds of the same tree in two roots emit the same
+        // claim identity instead of embedding the absolute path it was read
+        // from.
+        let project_path = cli
+            .project
+            .as_ref()
+            .expect("`--emit-bundle-manifest` requires `--project`");
         let mut sources: Vec<(String, String)> = Vec::new();
         for artifact in &artifacts {
             for module in &artifact.modules {
@@ -1308,7 +1366,7 @@ fn main() {
                     Ok(digest) => digest,
                     Err(e) => die(format!("cannot identify a bundle source: {e}")),
                 };
-                sources.push((module.display().to_string(), digest));
+                sources.push((trust::source_identity(project_path, module), digest));
             }
         }
         let grants: Vec<String> = doc.grants.iter().map(|g| g.symbol.clone()).collect();
@@ -1336,6 +1394,37 @@ fn main() {
                 "cannot write the bundle manifest {}: {e}",
                 path.display()
             ));
+        }
+        if let Some(claim_path) = &cli.claim_out {
+            let seed_hex = cli.claim_seed.as_deref().expect("validated by the parser");
+            let seed = decode_hex32(seed_hex)
+                .unwrap_or_else(|| die("`--claim-seed` is not 64 hex digits"));
+            let key = avm_manifest::claim::signing_key_from_seed(&seed)
+                .unwrap_or_else(|e| die(format!("bad `--claim-seed`: {e}")));
+            let epoch = cli.claim_epoch.expect("validated by the parser");
+            let issued = cli.claim_issued_unix.unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0)
+            });
+            let frame = avm_manifest::claim::sign_claim(&bytes, epoch, issued, &key);
+            if let Err(e) = std::fs::write(claim_path, &frame) {
+                die(format!(
+                    "cannot write claim envelope {}: {e}",
+                    claim_path.display()
+                ));
+            }
+            let pubkey = avm_manifest::claim::verifying_key_bytes(&key)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            eprintln!(
+                "umbrella: wrote claim envelope {} (ML-DSA-65 pubkey {pubkey}, epoch {epoch}, \
+                 issued {issued}, payload sha256 {})",
+                claim_path.display(),
+                trust::sha256_bytes(&bytes)
+            );
         }
         eprintln!(
             "umbrella: wrote bundle manifest {} (sha256 {})",
@@ -1513,6 +1602,7 @@ fn main() {
             cli.manifest.as_ref(),
             cli.project.as_ref(),
             supervised_provider.as_ref(),
+            supervised_provider_sha.as_deref(),
             worker_adapter.as_ref(),
         ) {
             Ok(result) => result,

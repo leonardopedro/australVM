@@ -39,7 +39,10 @@ publish = false
 # hash seed makes libFuzzer's instrumented counters wobble between runs on the
 # same input (see `fuzz/README.md`). The default profile still names both.
 default = ["full-bridge", "cedar"]
-full-bridge = ["austral_cranelift_bridge/unfer-kernel"]
+# U25: the default profile includes the bridge's cap-std-backed capability
+# module, because `--project` fs/net grants go through that module. A
+# `--no-default-features` build (the fuzz targets) still leaves it out.
+full-bridge = ["austral_cranelift_bridge/unfer-kernel", "austral_cranelift_bridge/capstd"]
 cedar = ["austral_cranelift_bridge/cedar"]
 
 [dependencies]
@@ -53,6 +56,10 @@ serde = { version = "1", features = ["derive"] }
 # D09: a trusted build is pinned by digests, so the umbrella needs the same
 # hasher the bridge already links (in the lock at 0.10.9, so `--offline` works).
 sha2 = "0.10"
+# U25/D24: the shared ML-DSA-65 claim envelope and ML-DSA-65 signing, the one
+# signature layer `safestos/pkg/avm-manifest` owns. Path dep in-tree, like the
+# bridge; `--offline` resolution uses the cached registry graph.
+avm-manifest = { path = "../safestos/pkg/avm-manifest" }
 # U18: the provider cache key parses the crate's manifests (path dependencies,
 # workspace inheritance, build-script `rerun-if-changed` inputs). Already in the
 # lock through the bridge's dependency on it, so `--offline` works.

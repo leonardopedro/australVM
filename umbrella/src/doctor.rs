@@ -42,6 +42,9 @@
 //! not exist, and the check says freshness is not comparable instead of
 //! claiming it.
 
+//! A staged `.avm` cell is reported the same way: `doctor` reads only the
+//! file's `AVMC` magic and version, never maps or executes it.
+
 use std::path::{Path, PathBuf};
 
 use crate::elf;
@@ -401,6 +404,9 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
     if let Some(path) = std::env::var_os("AVM_CPS2CELL") {
         cps2cell.push(PathBuf::from(path));
     }
+    if let Some(bin) = austral.parent() {
+        cps2cell.push(bin.join("cps2cell"));
+    }
     if let Some(path) = on_path("cps2cell") {
         cps2cell.push(path);
     }
@@ -412,6 +418,7 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
         cps2cell,
         "set AVM_CPS2CELL or run make bridge",
     ));
+    checks.push(staged_cells_check(austral));
 
     let abi_agrees = ADAPTER_ABI_VERSION == RUNTIME_SCALAR_ABI_VERSION;
     checks.push(Check {
@@ -452,6 +459,78 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
     checks.push(on_disk_abi_check(&artifacts));
 
     Report { checks }
+}
+
+/// The `AVMC` cells staged under `<prefix>/share/umbrella/cells` when the
+/// front-end lives at `<prefix>/bin/austral`. Only the header is read: a cell
+/// is signed and executed elsewhere, so `doctor` checks its shape and stops.
+fn staged_cells_check(austral: &Path) -> Check {
+    let empty = || Check {
+        name: "cells",
+        required: false,
+        ok: true,
+        detail: "no `.avm` cells staged".to_string(),
+    };
+    let prefix = austral
+        .parent()
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("bin"))
+        .and_then(Path::parent);
+    let Some(dir) = prefix.map(|prefix| prefix.join("share/umbrella/cells")) else {
+        return empty();
+    };
+    if !dir.is_dir() {
+        return empty();
+    }
+    let mut cells: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("avm"))
+                .collect()
+        })
+        .unwrap_or_default();
+    cells.sort();
+    if cells.is_empty() {
+        return empty();
+    }
+    let mut problems = Vec::new();
+    let mut names = Vec::new();
+    for cell in &cells {
+        match std::fs::read(cell) {
+            Ok(bytes) if bytes.len() >= 6 && &bytes[0..4] == b"AVMC" => {
+                let version = u16::from_le_bytes([bytes[4], bytes[5]]);
+                if version == 2 || version == 3 {
+                    names.push(format!("{} (v{version})", cell.display()));
+                } else {
+                    problems.push(format!(
+                        "{} names AVMC version {version} (known: 2, 3)",
+                        cell.display()
+                    ));
+                }
+            }
+            Ok(bytes) if bytes.len() >= 4 && &bytes[0..4] != b"AVMC" => {
+                problems.push(format!("{} has no AVMC magic", cell.display()));
+            }
+            Ok(_) => problems.push(format!("{} is too short for an AVMC header", cell.display())),
+            Err(reason) => problems.push(format!("{}: {reason}", cell.display())),
+        }
+    }
+    if problems.is_empty() {
+        Check {
+            name: "cells",
+            required: true,
+            ok: true,
+            detail: names.join(", "),
+        }
+    } else {
+        Check {
+            name: "cells",
+            required: true,
+            ok: false,
+            detail: format!("staged cell refused: {}", problems.join("; ")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -519,6 +598,7 @@ mod tests {
                 "adapter-freshness",
                 "cps-worker",
                 "cps2cell",
+                "cells",
                 "abi",
                 "abi-on-disk"
             ]
@@ -801,6 +881,32 @@ mod tests {
             .unwrap();
         assert!(!check.ok);
         assert!(check.detail.contains("--build-wrappers"));
+    }
+
+    #[test]
+    fn a_staged_avmc_cell_is_reported_and_a_bad_one_decides_the_status() {
+        let scratch = Scratch::new();
+        let austral = scratch.dir.join("bin/austral");
+        std::fs::create_dir_all(austral.parent().unwrap()).unwrap();
+        std::fs::write(&austral, "#!/bin/sh\nexit 0\n").unwrap();
+        let cells = scratch.dir.join("share/umbrella/cells");
+        // No cells staged yet: the check is an optional absence, not a failure.
+        let absent = staged_cells_check(&austral);
+        assert!(absent.ok && !absent.required, "{absent:?}");
+        assert!(absent.detail.contains("no `.avm` cells staged"));
+
+        std::fs::create_dir_all(&cells).unwrap();
+        let good = cells.join("constant.avm");
+        std::fs::write(&good, b"AVMC\x03\x00rest").unwrap();
+        let staged = staged_cells_check(&austral);
+        assert!(staged.ok && staged.required, "{staged:?}");
+        assert!(staged.detail.contains("constant.avm (v3)"), "{}", staged.detail);
+        assert!(staged.detail.contains(&scratch.dir.display().to_string()));
+
+        std::fs::write(cells.join("broken.avm"), b"NOPE\x03\x00").unwrap();
+        let broken = staged_cells_check(&austral);
+        assert!(broken.required && !broken.ok, "{broken:?}");
+        assert!(broken.detail.contains("broken.avm has no AVMC magic"), "{}", broken.detail);
     }
 
     #[test]

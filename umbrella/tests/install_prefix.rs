@@ -2,12 +2,15 @@
 //! item 2).
 //!
 //! `scripts/install-umbrella` stages `bin/umbrella`, `bin/austral`,
-//! `lib/libaustral_cranelift_bridge.so` and `lib/libavm_adapter_rt.rlib`. The
-//! driver used to default its front-end to the compile-time checkout
-//! (`CARGO_MANIFEST_DIR/../austral`), so a copied prefix still pointed at the
-//! build machine. These tests package a prefix, *move* it, and run the moved
-//! driver with no `AUSTRAL_BIN`/`UMBRELLA_ADAPTER_RT_RLIB` in the environment:
-//! `doctor` must find every piece under the new location and exit 0.
+//! `lib/libaustral_cranelift_bridge.so`, `lib/libavm_adapter_rt.rlib`, the
+//! optional cell helpers `bin/cps_worker` and `bin/cps2cell`, the default
+//! provider crate `share/umbrella/rscrate`, and any `--cell` `.avm` cells when
+//! they are available. The driver used to default its front-end to the compile-time
+//! checkout (`CARGO_MANIFEST_DIR/../austral`), so a copied prefix still pointed
+//! at the build machine. These tests package a prefix, *move* it, and run the
+//! moved driver with no `AUSTRAL_BIN`/`UMBRELLA_ADAPTER_RT_RLIB` in the
+//! environment: `doctor` must find every piece under the new location and exit
+//! 0.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,6 +52,39 @@ impl Scratch {
         std::fs::write(&rlib, b"a staged adapter runtime").unwrap();
         (austral, bridge, rlib)
     }
+
+    /// The optional cell helpers, staged in a separate directory.
+    fn helpers(&self) -> (PathBuf, PathBuf) {
+        let src = self.dir.join("helpers");
+        std::fs::create_dir_all(&src).unwrap();
+        let worker = src.join("cps_worker");
+        std::fs::write(&worker, "#!/bin/sh\nexit 0\n").unwrap();
+        let cps2cell = src.join("cps2cell");
+        std::fs::write(&cps2cell, "#!/bin/sh\nexit 0\n").unwrap();
+        (worker, cps2cell)
+    }
+
+    /// A minimal `.avm` cell fixture (only its `AVMC` header is read by doctor
+    /// and the installer) to stage under `share/umbrella/cells`.
+    fn cell(&self) -> PathBuf {
+        let src = self.dir.join("cells");
+        std::fs::create_dir_all(&src).unwrap();
+        let cell = src.join("constant.avm");
+        std::fs::write(&cell, b"AVMC\x03\x00fixture").unwrap();
+        cell
+    }
+
+    /// A provider crate to stage under `share/umbrella/rscrate`, with a build
+    /// directory that must not be copied.
+    fn rscrate(&self) -> PathBuf {
+        let src = self.dir.join("rscrate");
+        std::fs::create_dir_all(src.join("src")).unwrap();
+        std::fs::create_dir_all(src.join("target/debug")).unwrap();
+        std::fs::write(src.join("Cargo.toml"), "[package]\nname = \"rscrate\"\n").unwrap();
+        std::fs::write(src.join("src/lib.rs"), "").unwrap();
+        std::fs::write(src.join("target/debug/junk"), b"junk").unwrap();
+        src
+    }
 }
 
 impl Drop for Scratch {
@@ -66,6 +102,9 @@ fn installer() -> PathBuf {
 
 fn install(prefix: &Path, scratch: &Scratch) -> std::process::Output {
     let (austral, bridge, rlib) = scratch.sources();
+    let (worker, cps2cell) = scratch.helpers();
+    let rscrate = scratch.rscrate();
+    let cell = scratch.cell();
     Command::new("bash")
         .arg(installer())
         .arg("--prefix")
@@ -78,6 +117,14 @@ fn install(prefix: &Path, scratch: &Scratch) -> std::process::Output {
         .arg(&bridge)
         .arg("--adapter-rt")
         .arg(&rlib)
+        .arg("--cps-worker")
+        .arg(&worker)
+        .arg("--cps2cell")
+        .arg(&cps2cell)
+        .arg("--rscrate")
+        .arg(&rscrate)
+        .arg("--cell")
+        .arg(&cell)
         .output()
         .expect("run the installer")
 }
@@ -118,9 +165,18 @@ fn a_moved_prefix_finds_every_piece_under_its_new_location() {
         "bin/austral",
         "lib/libaustral_cranelift_bridge.so",
         "lib/libavm_adapter_rt.rlib",
+        "bin/cps_worker",
+        "bin/cps2cell",
+        "share/umbrella/rscrate/Cargo.toml",
+        "share/umbrella/rscrate/src/lib.rs",
+        "share/umbrella/cells/constant.avm",
     ] {
         assert!(staged.join(relative).is_file(), "missing {relative}");
     }
+    assert!(
+        !staged.join("share/umbrella/rscrate/target").exists(),
+        "the provider crate's build directory was staged"
+    );
 
     let moved = scratch.dir.join("relocated/elsewhere");
     std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
@@ -144,6 +200,22 @@ fn a_moved_prefix_finds_every_piece_under_its_new_location() {
     assert_eq!(
         check(&event, "adapter-runtime")["detail"],
         moved.join("lib/libavm_adapter_rt.rlib").display().to_string()
+    );
+    assert_eq!(
+        check(&event, "cps-worker")["detail"],
+        moved.join("bin/cps_worker").display().to_string()
+    );
+    assert_eq!(
+        check(&event, "cps2cell")["detail"],
+        moved.join("bin/cps2cell").display().to_string()
+    );
+    let cells = check(&event, "cells")["detail"].as_str().unwrap();
+    assert!(
+        cells.contains(&format!(
+            "{} (v3)",
+            moved.join("share/umbrella/cells/constant.avm").display()
+        )),
+        "cells detail: {cells}"
     );
 
     // Relocatable means no reference to where it was staged survives, in the
@@ -178,6 +250,35 @@ fn the_installer_refuses_a_missing_front_end_by_name() {
     assert_eq!(out.status.code(), Some(3));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("austral front-end"), "{stderr}");
+    assert!(!prefix.join("bin/umbrella").exists(), "a refused install wrote nothing");
+}
+
+#[test]
+fn the_installer_refuses_a_cell_without_the_avmc_magic() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let cell = scratch.dir.join("broken.avm");
+    std::fs::write(&cell, b"NOPE").unwrap();
+    let prefix = scratch.dir.join("broken-cell");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell")
+        .arg(&cell)
+        .output()
+        .expect("run the installer");
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not an AVMC .avm cell"), "{stderr}");
     assert!(!prefix.join("bin/umbrella").exists(), "a refused install wrote nothing");
 }
 

@@ -5202,3 +5202,195 @@ or `serial half:` — two rows per run, and the two-row shape is what the table'
 `scripts/nightly-record --run <id> --write` can append the same two rows from a
 checkout with no token, then `git diff`/commit them. `make test-drift` still
 runs both halves, in order, for a local sweep.
+
+## U25 — relocatable cell helpers in the prefix (2026-12-15)
+
+The relocatable prefix staged `bin/umbrella`, `bin/austral` and the two native
+libraries, but left the optional cell toolchain (`cps_worker` from `plan_lfi.md`
+L7 and `cps2cell` from `PLAN_avm_pkg.md`) behind in the checkout. The installer
+now stages both helpers under `<prefix>/bin` when they exist (bridge release
+dir, bridge debug dir, or checkout root, or `--cps-worker`/`--cps2cell`; an
+explicitly named missing path exits 3, an absent auto-discovered one is simply
+skipped because both are optional). `doctor` now also checks the front-end's
+own directory for `cps2cell`, so in a prefix it finds `<prefix>/bin/cps2cell`
+the same way it already found `<prefix>/bin/cps_worker` there.
+
+Measured: `bash -n scripts/install-umbrella`; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --test install_prefix` → 3 passed (the
+moved-prefix test stages both helpers and asserts `doctor` reports
+`<moved>/bin/cps_worker` and `<moved>/bin/cps2cell` after the move);
+`cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib
+doctor::` → 12 passed. **Limit:** the prefix still carries no `avm-manifest`
+signature or `.avm` cell; that remains open in U25.
+
+## U25/U30 — cell helpers in the release-gate package check (2026-12-15)
+
+The package verifier now measures the helpers staged in the previous entry:
+`scripts/umbrella-release-gate --package` finds `cps_worker`/`cps2cell` when
+built, passes them to `scripts/install-umbrella`, and `verify_package` requires
+the moved prefix's `doctor` JSON to report each staged helper at its
+`<moved>/bin/<name>` path. The selftest gained the positive (both helpers
+reported) and negative (a staged helper missing from doctor) checks and now
+reports 18/18.
+
+Measured: `python3 scripts/umbrella-release-gate --selftest` → 18 checks, all
+hold; `python3 scripts/umbrella-release-gate --package` → `[pass]` (moved-prefix
+Demo result `-1781872834555808882`). **Limit:** the helpers remain optional, so
+a build without them passes through the helper assertions unexercised; the
+prefix still carries no `avm-manifest` signature or `.avm` cell.
+
+## U25 — cap-std in the default umbrella feature set (2026-12-15)
+
+`umbrella/Cargo.toml`'s `full-bridge` feature now enables
+`austral_cranelift_bridge/capstd`, so the default umbrella binary compiles the
+real cap-std-backed capability module; `--no-default-features` builds (fuzz
+targets) still leave it out. `umbrella/Cargo.lock` gained the bridge's cap-std
+dependency graph offline (96 added lines).
+
+Measured: `cargo check --locked --offline --manifest-path umbrella/Cargo.toml`
+→ exit 0 (9m44s, host aarch64); `bash scripts/check-lockfiles` → 4/4 `[pass]`;
+`cargo test --locked --offline --manifest-path umbrella/Cargo.toml --test
+install_prefix` → 3 passed (4m18s, rebuilt with the new default);
+`python3 scripts/umbrella-release-gate --package` → `[pass]`. **Limit:** the
+full default umbrella suite was not re-run, and the bridge's `SUITE_CAPSTD`
+still passes its explicit `--features test-stubs,capstd` selection.
+
+## U25 — relocatable `--cratedir` default (2026-12-15)
+
+`umbrella/src/layout.rs::crate_dir` resolves the default provider crate without
+`--cratedir` from the project document's sibling `rscrate`, then
+`<prefix>/share/umbrella/rscrate`, then the checkout's `modules/rscrate`;
+`with_defaults` passes the project directory. `scripts/umbrella-release-gate
+--package` dropped `--cratedir rscrate` from its moved-prefix Demo and
+missing-entry runs, so the package check now exercises that default.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--lib layout::` → 10 passed (four new resolver cases); `cargo build --locked
+--offline --manifest-path umbrella/Cargo.toml --bin umbrella` → exit 0;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** at this landing no prefix shipped a
+`share/umbrella/rscrate` (closed by the next entry); the prefix still carries
+no `avm-manifest` signature or `.avm` cell.
+
+## U25 — provider crate staged in the prefix (2026-12-15)
+
+`scripts/install-umbrella` now stages `umbrella/modules/rscrate` (or
+`--rscrate DIR`, excluding `target/`) under `<prefix>/share/umbrella/rscrate`,
+so the default `layout::crate_dir` fallback exists in a moved prefix. An
+explicitly named crate without `Cargo.toml` exits 3; an absent auto-discovered
+one is skipped. The release-gate package check no longer copies `rscrate`
+beside the project: it requires the moved prefix's
+`share/umbrella/rscrate/Cargo.toml`, runs Demo with only that copy, and its
+selftest gained the missing-crate refusal and now reports 19/19.
+
+Measured: `bash -n scripts/install-umbrella`; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --test install_prefix` → 3 passed (the
+moved-prefix test asserts the staged provider crate and that `target/` is not
+copied); `python3 scripts/umbrella-release-gate --selftest` → 19/19;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** at this landing the prefix carried no
+signed `.avm` cell (closed by the next entry); the bundle manifest itself is
+still unsigned.
+
+## U25 — staged `.avm` cells in the prefix (2026-12-15)
+
+`scripts/install-umbrella --cell FILE` (repeatable) checks the `AVMC` magic and
+stages each cell at `<prefix>/share/umbrella/cells/<basename>`; a missing or
+non-`AVMC` cell exits 3. `doctor` reports a `cells` check by reading only each
+staged cell's `AVMC` header (magic and version 2/3) without mapping or
+executing it, and a bad cell decides the status. The release-gate package
+check builds a real signed cell with the checkout's `avm-pkg`/`austral`/
+`cps2cell` when `avm-pkg` is built, stages it, and requires the moved prefix's
+`doctor` to report it; the selftest gained the positive and missing-cell cases
+and now reports 21/21.
+
+Measured: `bash -n scripts/install-umbrella`; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --test install_prefix` → 4 passed;
+`--lib -- doctor::` → 13 passed; `python3 scripts/umbrella-release-gate
+--selftest` → 21/21; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** `doctor` checks cell
+shape, not the ML-DSA-65 signature; the signed bundle manifest itself is still
+not produced by umbrella.
+
+## U25 — PKG02 on-disk ABI refusal in the package check (2026-12-15)
+
+`scripts/umbrella-release-gate --package` now builds a second prefix whose
+adapter runtime rlib is a same-length byte rewrite of the real one with
+`au_scalar_abi_v1` → `au_scalar_abi_v9`, and requires `doctor` to exit non-zero
+with `ok: false` and the `abi-on-disk` check naming `exports scalar ABI 9`.
+The selftest gained the exit-0 and unnamed-mismatch refusals and now reports
+23/23.
+
+Measured: `python3 scripts/umbrella-release-gate --selftest` → 23/23;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`, wrong-ABI prefix refused). **Limit:** the control
+covers the adapter runtime's on-disk marker; the signed bundle manifest itself
+is still not produced by umbrella.
+
+## U25/D24 — signed bundle claim envelope via `avm-manifest` (2026-12-15)
+
+umbrella now depends on the in-tree `avm-manifest` crate (the one ML-DSA-65
+signing layer) and `--emit-bundle-manifest <json>` accepts `--claim-out <file>
+--claim-seed <hex32> --claim-epoch <n> [--claim-issued-unix <n>]`. After
+writing the canonical `umbrella-bundle/2` bytes, umbrella signs those exact
+bytes with `avm_manifest::claim::sign_claim` into a D24 ML-DSA-65 envelope and
+prints the verifying key; missing or partial claim flags, or claim flags
+without `--emit-bundle-manifest`, are usage errors (exit 2).
+`umbrella/Cargo.lock` and `fuzz/Cargo.lock` gained the offline ML-DSA-65/blake3
+graph.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--lib -- cli:: trust::` → 36 passed; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --test entry --
+the_emitted_bundle_manifest_signs_into_a_d24_claim` → 1 passed (a full CLI run
+signs the emitted payload and verifies it against the seed's key); `--test cli`
+→ 13 passed; `bash scripts/check-lockfiles` → 4/4 `[pass]`; `python3
+scripts/umbrella-release-gate --selftest` → 23/23. **Limit:** the envelope is
+verified in the Rust test with `verify_claim`, not by invoking the `avm-pkg
+claim verify` CLI; the `.avm` cell is still staged as a separate tool-built
+artifact, not built by umbrella.
+
+## U25/D24 — cross-tool claim verification in the package check (2026-12-15)
+
+`scripts/umbrella-release-gate --package` now runs the moved prefix a second
+time from a generated project document: the Demo run leaves its provider pinned
+in a cache directory, so the project pins that provider's sha256 and traced
+exports (with the staged rscrate `Cargo.lock` digest) and only authorizes load.
+The run must emit the bundle manifest and sign it into a D24 claim with
+`--emit-bundle-manifest`/`--claim-*`. When the checkout's `avm-pkg` is built,
+the gate calls `avm-pkg claim sign` on the same manifest for the seed's
+verifying key, then `avm-pkg claim verify --claim … --trust … --now … --epoch 3
+--max-age 60 --payload-out …`, and requires exit 0, a `verified` report and the
+extracted payload bytes equal to the emitted manifest; an absent `avm-pkg`
+leaves that half unmeasured, like the cell build.
+
+Measured: `python3 scripts/umbrella-release-gate --selftest` → **28/28**;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`, umbrella claim accepted by `avm-pkg claim verify`); a
+wrapper `AVM_PKG_BIN` that exits 3 on `claim verify` made the package check exit
+1 with `the avm-pkg claim verify CLI refused the umbrella claim (exit 3)`, so
+the new check is live. **Limit:** the `.avm` cell is still staged as a separate
+tool-built artifact, not built by umbrella.
+
+## U25 — PKG03 normalized bundle identity (2026-12-16)
+
+The bundle manifest recorded each source with its caller-supplied path, so
+naming the same project by an absolute path in another root changed the claim
+identity. `trust::source_identity` now records a source inside the project
+document's directory relative to that directory with `/` separators (resolving
+`.`/`..` and symlinks when the paths exist); a source outside the project keeps
+its lexically normalized path. The release-gate package check copies the claim
+project into a second root, names the project and source absolutely from
+another working directory, and requires the emitted bundle bytes to equal the
+first run's; the selftest gained the failed second run and differing-identity
+cases and now reports **30/30**.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--lib -- trust::` → **13 passed**; `--test entry --
+the_bundle_identity_is_normalized_across_project_roots` → **1 passed**;
+`python3 scripts/umbrella-release-gate --selftest` → **30/30**; `python3
+scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** the normalization covers sources inside the
+project tree; a source outside it is outside the scope the manifest claims and
+keeps its absolute path. The `.avm` cell is still staged as a separate
+tool-built artifact, not built by umbrella.

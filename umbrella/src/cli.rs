@@ -29,6 +29,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--profile dev|release] [--features <list>]... [--locked] [--offline]\n\
        \x20            [--deny-build-overrides] [--liquid-required]\n\
        \x20            [--emit-trust-record <json>] [--emit-bundle-manifest <json>]\n\
+       \x20            [--claim-out <file> --claim-seed <hex32> --claim-epoch <n>\n\
+       \x20             [--claim-issued-unix <n>]]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -74,6 +76,15 @@ pub struct Cli {
     /// the only signature layer, so this file is the payload an `.avm` cell
     /// carries rather than a second signed format.
     pub emit_bundle_manifest: Option<PathBuf>,
+    /// U25/D24: sign the emitted bundle payload into an `avm-manifest`
+    /// ML-DSA-65 claim envelope (the one signing layer, not a second format).
+    pub claim_out: Option<PathBuf>,
+    /// The 32-byte FIPS 204 seed, as 64 hex digits.
+    pub claim_seed: Option<String>,
+    /// The policy epoch inside the signed message.
+    pub claim_epoch: Option<u64>,
+    /// Issue time inside the signed message; defaults to now.
+    pub claim_issued_unix: Option<u64>,
     /// U18: where the run's derived artifacts live. Left unset, a project
     /// document defaults it to `<project dir>/.umbrella-cache`; a run with no
     /// project document keeps the cache off. The key is derived from every
@@ -422,6 +433,45 @@ where
                     "emit-bundle-manifest",
                 )?);
             }
+            "claim-out" => {
+                once(&mut seen, "claim-out")?;
+                cli.claim_out = Some(path_value(take_value("claim-out", false)?, "claim-out")?);
+            }
+            "claim-seed" => {
+                once(&mut seen, "claim-seed")?;
+                let raw = take_value("claim-seed", false)?;
+                let text = raw
+                    .to_str()
+                    .ok_or_else(|| UsageError::new("`--claim-seed` must be valid UTF-8"))?;
+                if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(UsageError::new(
+                        "`--claim-seed` wants 32 bytes as 64 hex digits",
+                    ));
+                }
+                cli.claim_seed = Some(text.to_string());
+            }
+            "claim-epoch" => {
+                once(&mut seen, "claim-epoch")?;
+                let raw = take_value("claim-epoch", false)?;
+                let text = raw
+                    .to_str()
+                    .ok_or_else(|| UsageError::new("`--claim-epoch` must be valid UTF-8"))?;
+                cli.claim_epoch = Some(text.parse::<u64>().map_err(|_| {
+                    UsageError::new(format!("`--claim-epoch` wants a u64, got `{text}`"))
+                })?);
+            }
+            "claim-issued-unix" => {
+                once(&mut seen, "claim-issued-unix")?;
+                let raw = take_value("claim-issued-unix", false)?;
+                let text = raw.to_str().ok_or_else(|| {
+                    UsageError::new("`--claim-issued-unix` must be valid UTF-8")
+                })?;
+                cli.claim_issued_unix = Some(text.parse::<u64>().map_err(|_| {
+                    UsageError::new(format!(
+                        "`--claim-issued-unix` wants a u64, got `{text}`"
+                    ))
+                })?);
+            }
             "cache-dir" => {
                 once(&mut seen, "cache-dir")?;
                 cli.cache_dir = Some(path_value(take_value("cache-dir", false)?, "cache-dir")?);
@@ -536,6 +586,29 @@ where
         return Err(UsageError::new(
             "`--project` and `--manifest` are different policy sources; pass one",
         ));
+    }
+    if cli.claim_out.is_some()
+        || cli.claim_seed.is_some()
+        || cli.claim_epoch.is_some()
+        || cli.claim_issued_unix.is_some()
+    {
+        if cli.emit_bundle_manifest.is_none() {
+            return Err(UsageError::new(
+                "`--claim-*` signs the payload of `--emit-bundle-manifest <json>`; \
+                 pass `--emit-bundle-manifest` in the same run",
+            ));
+        }
+        if cli.claim_out.is_none() {
+            return Err(UsageError::new(
+                "`--claim-seed`/`--claim-epoch` need `--claim-out <file>` for the signed \
+                 envelope",
+            ));
+        }
+        if cli.claim_seed.is_none() || cli.claim_epoch.is_none() {
+            return Err(UsageError::new(
+                "`--claim-out` needs `--claim-seed <hex32>` and `--claim-epoch <n>`",
+            ));
+        }
     }
 
     Ok(Parsed {
@@ -1007,5 +1080,65 @@ mod tests {
             .unwrap_err()
             .0
             .contains("only meaningful with `--build-wrappers`"));
+    }
+
+    #[test]
+    fn claim_options_need_the_bundle_manifest_and_a_full_envelope() {
+        let seed = "42".repeat(32);
+        let cli = run(&[
+            "--project",
+            "project.json",
+            "--emit-bundle-manifest",
+            "bundle.json",
+            "--claim-out",
+            "bundle.claim",
+            "--claim-seed",
+            &seed,
+            "--claim-epoch",
+            "7",
+            "--claim-issued-unix",
+            "1000",
+        ]);
+        assert_eq!(cli.claim_out, Some(PathBuf::from("bundle.claim")));
+        assert_eq!(cli.claim_seed.as_deref(), Some(seed.as_str()));
+        assert_eq!(cli.claim_epoch, Some(7));
+        assert_eq!(cli.claim_issued_unix, Some(1000));
+
+        assert!(p(&[
+            "--claim-out",
+            "bundle.claim",
+            "--claim-seed",
+            &seed,
+            "--claim-epoch",
+            "7",
+            "D.aum",
+        ])
+        .unwrap_err()
+        .0
+        .contains("pass `--emit-bundle-manifest`"));
+        assert!(p(&[
+            "--emit-bundle-manifest",
+            "bundle.json",
+            "--claim-out",
+            "bundle.claim",
+            "D.aum",
+        ])
+        .unwrap_err()
+        .0
+        .contains("needs `--claim-seed <hex32>` and `--claim-epoch <n>`"));
+        assert!(p(&[
+            "--emit-bundle-manifest",
+            "bundle.json",
+            "--claim-out",
+            "bundle.claim",
+            "--claim-seed",
+            "nothex",
+            "--claim-epoch",
+            "7",
+            "D.aum",
+        ])
+        .unwrap_err()
+        .0
+        .contains("64 hex digits"));
     }
 }

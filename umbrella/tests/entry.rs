@@ -191,6 +191,123 @@ fn stages(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("stages.log")).unwrap_or_default()
 }
 
+/// U25/D24: `--emit-bundle-manifest` plus `--claim-*` signs the exact emitted
+/// bytes into the shared `avm-manifest` ML-DSA-65 envelope.
+#[test]
+fn the_emitted_bundle_manifest_signs_into_a_d24_claim() {
+    let dir = scratch("bundle-claim");
+    let so = build_stageprobe(&dir);
+    let project = project_with_provider(&dir, &so);
+    let austral = fake_front_end(&dir, &cps("compute", 0, 0x01));
+    let bundle = dir.join("bundle.json");
+    let claim = dir.join("bundle.claim");
+    let seed = "44".repeat(32);
+    std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--project")
+        .arg(&project)
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--expect")
+        .arg("7")
+        .arg("--emit-bundle-manifest")
+        .arg(&bundle)
+        .arg("--claim-out")
+        .arg(&claim)
+        .arg("--claim-seed")
+        .arg(&seed)
+        .arg("--claim-epoch")
+        .arg("7")
+        .arg("--claim-issued-unix")
+        .arg("1000")
+        .arg("--")
+        .arg(dir.join("M.aum"))
+        .output()
+        .expect("run umbrella");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let payload = std::fs::read(&bundle).expect("bundle manifest");
+    let frame = std::fs::read(&claim).expect("claim envelope");
+    let key = avm_manifest::claim::signing_key_from_seed(&[0x44u8; 32]).unwrap();
+    let trusted = vec![avm_manifest::claim::verifying_key_bytes(&key)];
+    let verified = avm_manifest::claim::verify_claim(
+        &frame,
+        &avm_manifest::claim::ClaimRequirements {
+            trusted_keys: &trusted,
+            required_epoch: Some(7),
+            max_age_secs: Some(100),
+            now_unix: 1050,
+            clock_skew_secs: 0,
+        },
+    )
+    .expect("the emitted claim verifies");
+    assert_eq!(verified.payload, payload.as_slice());
+    assert_eq!(verified.epoch, 7);
+    assert_eq!(verified.issued_unix, 1000);
+    assert!(
+        stderr(&out).contains("wrote claim envelope"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stderr(&out).contains("ML-DSA-65 pubkey"), "{}", stderr(&out));
+}
+
+/// U25/PKG03: the same project tree in two roots emits the same bundle
+/// identity, even when one run names its project and source relatively and the
+/// other names them absolutely from another working directory.
+#[test]
+fn the_bundle_identity_is_normalized_across_project_roots() {
+    let base = scratch("bundle-roots");
+    let a = base.join("one");
+    let b = base.join("other/deeper/two");
+    std::fs::create_dir_all(&a).expect("root a");
+    std::fs::create_dir_all(&b).expect("root b");
+    let so = build_stageprobe(&a);
+    let austral = fake_front_end(&a, &cps("compute", 0, 0x01));
+    std::fs::write(a.join("M.aum"), "module Entry;\n").expect("source a");
+    std::fs::copy(a.join("M.aum"), b.join("M.aum")).expect("source b");
+    project_with_provider(&a, &so);
+    let project_b = project_with_provider(&b, &so);
+    let run = |cwd: &Path, project: &Path, module: &Path, bundle: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_umbrella"))
+            .current_dir(cwd)
+            .arg("--project")
+            .arg(project)
+            .arg("--austral")
+            .arg(&austral)
+            .arg("--entry")
+            .arg("compute")
+            .arg("--expect")
+            .arg("7")
+            .arg("--emit-bundle-manifest")
+            .arg(bundle)
+            .arg("--")
+            .arg(module)
+            .output()
+            .expect("run umbrella")
+    };
+    let bundle_a = a.join("bundle.json");
+    let bundle_b = b.join("bundle.json");
+    let out_a = run(&a, Path::new("project.json"), Path::new("M.aum"), &bundle_a);
+    assert_eq!(out_a.status.code(), Some(0), "{}", stderr(&out_a));
+    let out_b = run(&base, &project_b, &b.join("M.aum"), &bundle_b);
+    assert_eq!(out_b.status.code(), Some(0), "{}", stderr(&out_b));
+    let bytes_a = std::fs::read(&bundle_a).expect("bundle a");
+    let bytes_b = std::fs::read(&bundle_b).expect("bundle b");
+    assert_eq!(
+        bytes_a, bytes_b,
+        "two roots must emit the same normalized bundle identity"
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes_a).expect("JSON");
+    assert_eq!(parsed["sources"][0]["path"], "M.aum");
+    let text = String::from_utf8_lossy(&bytes_a);
+    assert!(
+        !text.contains(base.to_string_lossy().as_ref()),
+        "the bundle identity must not embed the project root: {text}"
+    );
+}
+
 #[test]
 fn two_provider_libraries_are_refused_before_mapping() {
     let dir = scratch("two-providers");
