@@ -987,6 +987,25 @@ fn effect(word: u32) -> Option<Effect> {
     let rn = (word >> 5) & 0x1F;
     let rt = (word & 0x1F) as usize;
     let rt2 = ((word >> 10) & 0x1F) as usize;
+    // Authenticated loads (`ldraa`/`ldrab`, FEAT_PAuth): a load reads a signed
+    // address from memory and writes Rt (bits 4:0; 31 is the zero register),
+    // and the pre-index form (bit 11 set) also writes its base Rn (bits 9:5;
+    // 31 is `sp`). The signed-offset form writes Rt only, and bit 23 selects
+    // LDRAA or LDRAB. A load does not write memory, so the tracked `sp` slots
+    // survive except for a write-back to `sp`, which the register mask drops.
+    if word & 0xFF60_0400 == 0xF820_0400 {
+        let mut mask = 0u32;
+        if rt != 31 {
+            mask |= 1 << rt;
+        }
+        if word & 0x0800 != 0 {
+            mask |= 1 << rn;
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: false,
+        });
+    }
     // Memory-tag stores (`stzgm`, `stgm`, `stg`, `stzg`, `st2g`, `stz2g`):
     // they write a tag, not the register's value, so a copy stays live across
     // them. A post- or pre-index form writes its base back, so that base is
@@ -2551,6 +2570,8 @@ mod tests {
             0xD50B_7766,    // gcsss2 x6 (writes x6)
             0xD50B_7706,    // gcspushm x6 (stores to the guarded stack)
             0xD50B_7746,    // gcsss1 x6 (stores to the guarded stack)
+            0xF820_0406,    // ldraa x6, [x0] (writes x6, not x5)
+            0xF8A0_1426,    // ldrab x6, [x1, #8] (writes x6, not x5)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2690,6 +2711,8 @@ mod tests {
             0xDA02_0025,    // sbc x5, x1, x2
             0xD50B_7725,    // gcspopm x5: writes the copy's register
             0xD50B_7765,    // gcsss2 x5: writes the copy's register
+            0xF820_0405,    // ldraa x5, [x0]: writes the copy's register
+            0xF8A0_1CA6,    // ldrab x6, [x5, #8]!: write-back overwrites x5
         ] {
             let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
             let doc = avce(

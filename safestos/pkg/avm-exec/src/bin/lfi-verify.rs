@@ -1051,6 +1051,42 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-authenticated-load",
+            "aarch64",
+            // mov x5, x21; ldraa x6, [x0]; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0406, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-write",
+            "aarch64",
+            // mov x5, x21; ldraa x5, [x0] (the load overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xF820_0405, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-b",
+            "aarch64",
+            // mov x5, x21; ldrab x6, [x1, #8]; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF8A0_1426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-writeback",
+            "aarch64",
+            // mov x5, x21; ldrab x6, [x5, #8]! (write-back overwrites x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0xF8A0_1CA6, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

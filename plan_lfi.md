@@ -500,6 +500,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the add/subtract-with-carry and conditional-compare forms (`adc`/`adcs`/`sbc`/`sbcs`, `ccmp`/`ccmn`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the flag-manipulation forms (`rmif`/`setf8`/`setf16`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
+| host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1493,7 +1494,8 @@ Done (elevated, 2026-12-05):
   twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
   load into a register that held a copy is not read as a store of that copy.
   Since 2026-12-16 the plain integer loads and stores (every addressing form),
-  the literal loads, the pair forms, the SIMD/FP load/store forms, the SVE
+  the authenticated loads (`ldraa`/`ldrab`), the literal loads, the pair forms,
+  the SIMD/FP load/store forms, the SVE
   load/store forms, the non-memory SVE scalar forms, the non-memory SVE
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
@@ -1502,8 +1504,10 @@ Done (elevated, 2026-12-05):
   conditional compares, the flag-manipulation forms and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
-  scalar forms, the add/subtract-with-carry forms, or a copy
-  of Rn for a zero-immediate address add), so an unrelated load, store or
+  scalar forms, the add/subtract-with-carry forms, the authenticated loads into
+  Rt, or a copy
+  of Rn for a zero-immediate address add; the pre-index authenticated load
+  writes its base back as well), so an unrelated load, store or
   SIMD/FP or SVE
   instruction no
   longer clears the state. What stays outside the pass: a value passed through an
@@ -2069,6 +2073,25 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (97 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the two masks and
   the seven fixture names.
+- **L4 (authenticated loads no longer clear a copy, 2026-12-16):** the
+  authenticated loads `ldraa`/`ldrab` (FEAT_PAuth) were undecoded in the copy
+  pass, so `mov x5, x21; ldraa x6, [x0]; br x5` cleared the whole state and
+  admitted the branch. They have fixed bits 0xFF60_0400 == 0xF820_0400 (bit 23
+  selects LDRAA or LDRAB, bit 11 selects the pre-index write-back, imm9 is in
+  bits 20:12, Rn in bits 9:5 and Rt in bits 4:0). They load from memory and
+  write Rt (31 is the zero register), and the pre-index form also writes its
+  base Rn (31 is `sp`, which drops the tracked slots). `objdump` over every
+  word of the class (2,097,152) shows only `ldraa` and `ldrab` (1,048,576
+  each). The fixtures `branch-through-a-copy-after-an-authenticated-load` and
+  `branch-through-a-copy-after-an-authenticated-load-b` are refused, and
+  `branch-through-a-copy-after-an-authenticated-load-write` and
+  `branch-through-a-copy-after-an-authenticated-load-writeback` are admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the two surviving encodings
+  and the two overwriting encodings. `lfi-verify --selftest` holds **134 cases
+  (31 admitted, 103 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
+  **compared=131 clean=32 forbidden=97 leaves=2 skipped=3 mismatched=0** (99
+  fixtures blinded) with the four aarch64 real cells still clean. The L4 shape
+  check pins the mask and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2095,7 +2118,8 @@ Blocked:
   as writing no general-purpose
   register; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
-  and the tag loads `ldg`/`ldgm` as writing Rt only;
+  and the tag loads `ldg`/`ldgm` as writing Rt only, and the authenticated
+  loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
   and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block
   forms are decoded in the copy pass), and a value assembled

@@ -396,7 +396,9 @@ disassemble() {
             # tracked spills like any other store). `ldr`/`str` already cover
             # the SVE vector and predicate forms; the contiguous, multi-vector,
             # non-temporal, first-fault and no-fault families are named here.
-            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw|ld(1|2|3|4)(b|h|w|d|sb|sh|sw|rb|rh|rw|rd|rq[bwhd]|ro[bwhd]|rs[bwh])|ld(nt1|nf1|ff1)[bwhdsw]+)$/)
+            # The authenticated loads (`ldraa`/`ldrab`) write their first
+            # operand and, in the pre-index form, their base back as well.
+            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw|ldraa|ldrab|ld(1|2|3|4)(b|h|w|d|sb|sh|sw|rb|rh|rw|rd|rq[bwhd]|ro[bwhd]|rs[bwh])|ld(nt1|nf1|ff1)[bwhdsw]+)$/)
             mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm|stlur|stlurb|stlurh|st(1|2|3|4)(b|h|w|d)|stnt1[bwhd])$/)
             mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
             mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
