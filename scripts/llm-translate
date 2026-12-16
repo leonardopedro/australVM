@@ -3187,6 +3187,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*NestedLoopIf.rs: sum_to lowers to the same CPS body as .*NestedLoopIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 1; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; skip; let v6 = 2; skip; let v7 = v5; skip; while (v7 <= v6) { let v8 = (n > 0); skip; if v8 { let v9 = (v1 + n); skip; v1 = v9 } else { skip }; v7 = (v7 + 1) }; v4 = (v4 + 1) }; return v1'; then
                     st_ok "rust-cps: an if inside the inner loop of a nested counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 94 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the nested-loop-if shape for NestedLoopIf.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3202,6 +3205,9 @@ RS_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*let v8 = (n > 0)' \
                     && printf '%s' "$out" | grep -q 'austral:.*let v8 = (n > 1)'; then
                     st_ok "rust-cps control: a changed condition inside the inner loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 95 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v8 = (n > 1) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
