@@ -526,6 +526,11 @@ disassemble() {
             # SVE compare-and-terminate reads two general registers and
             # writes only the flags, so a copy stays live across it.
             if (m == "ctermeq" || m == "ctermne") tracked = 1
+            # SVE non-memory vector and predicate forms write no general-
+            # purpose register; some read one as an operand (`whilelt`,
+            # `index`, `psel`). Their destination is a vector or predicate
+            # register (or the FFR for `setffr`), so the copy map stays live.
+            if ($(k + 1) ~ /^[zp][0-9]+/ || m == "setffr") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.

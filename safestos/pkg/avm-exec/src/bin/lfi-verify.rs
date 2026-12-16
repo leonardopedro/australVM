@@ -844,6 +844,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-sve-vector-arithmetic",
+            "aarch64",
+            // mov x5, x21; add z0.b, z0.b, z1.b; br x5 (SVE vector arithmetic writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x0421_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-predicate-form",
+            "aarch64",
+            // mov x5, x21; whilelt p0.s, x0, x1; br x5 (SVE predicate form writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x25A1_1400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-read",
+            "aarch64",
+            // mov x5, x21; index z0.d, x5, x1; br x5 (reads the copy, writes a vector)
+            &[BTI_C, 0xAA15_03E5, 0x04E1_4CA0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
             "branch-through-a-copy-after-an-sve-scalar-write",
             "aarch64",
             // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)

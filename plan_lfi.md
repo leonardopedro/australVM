@@ -495,6 +495,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SIMD/FP load/store forms (`ldr`/`str`/`ldur`/`stur`/`ldp`/`stp`, every addressing form and the literal load) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SVE load/store forms (the SVE memory space, including the vector/predicate `ldr`/`str`, contiguous, multi-vector, non-temporal, first-fault/no-fault, gather and prefetch forms) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the non-memory SVE scalar forms that write a general-purpose register (`cntb`…`cntd`, `inc`/`dec` and saturating families, `cntp`, `firstp`/`lastp`, scalar `lasta`/`lastb`/`clasta`/`clastb`, `rdvl`/`rdsvl`/`addvl`/`addpl`/`addsvl`/`addspl`, `ctermeq`/`ctermne`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the non-memory SVE vector and predicate forms (including the forms that read general-purpose operands such as `whilelt`, `index` and `psel`) as writing no general-purpose register in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1489,14 +1490,16 @@ Done (elevated, 2026-12-05):
   load into a register that held a copy is not read as a store of that copy.
   Since 2026-12-16 the plain integer loads and stores (every addressing form),
   the literal loads, the pair forms, the SIMD/FP load/store forms, the SVE
-  load/store forms and the non-memory SVE scalar forms are decoded far enough
-  to name the general registers they write (none, for SIMD/FP and SVE memory;
-  bits 4:0 for the SVE scalar forms, or a copy of Rn for a zero-immediate
-  address add), so an unrelated load, store or SVE scalar instruction no
+  load/store forms, the non-memory SVE scalar forms and the non-memory SVE
+  vector and predicate forms are decoded far enough
+  to name the general registers they write (none, for SIMD/FP and SVE memory
+  and SVE vector/predicate forms; bits 4:0 for the SVE scalar forms, or a copy
+  of Rn for a zero-immediate address add), so an unrelated load, store or SVE
+  instruction no
   longer clears the state. What stays outside the pass: a value passed through an
   instruction the pass still does not decode (which clears the state, pinned
-  by `a_copy_chain_ends_at_an_undecoded_word`, now the non-memory SVE vector
-  word `add z0.b, z0.b, z1.b`) and a base loaded from the cell's own data, where a branch through a
+  by `a_copy_chain_ends_at_an_undecoded_word`, now the SIMD/FP vector
+  arithmetic word `add v0.4s, v0.4s, v1.4s`) and a base loaded from the cell's own data, where a branch through a
   register whose origin the decode cannot name is admitted. The pass refuses only what the
   graph proves about *registers and the slots it models*; it is not a memory
   model, so a value it cannot attribute at all is not connected to a later
@@ -1911,7 +1914,8 @@ Done (elevated, 2026-12-05):
   identity and would otherwise launder the copy, while a nonzero immediate
   writes the destination (register 31 there is `sp`, so it drops the tracked
   slots). Each mask was checked against objdump over every word it matches. The
-  vector and predicate SVE arithmetic stays undecoded. `lfi-verify --selftest`
+  vector and predicate SVE arithmetic stayed undecoded in that revision (it is
+  decoded in the bullet below). `lfi-verify --selftest`
   holds **107 cases (22 admitted, 85 refused)**, with
   `branch-through-a-copy-after-an-sve-scalar-count`,
   `branch-through-a-copy-after-an-sve-predicate-count`,
@@ -1924,12 +1928,35 @@ Done (elevated, 2026-12-05):
   `a_copy_survives_an_unrelated_load_or_store` adds the new encodings to its
   surviving and overwriting words, the new unit test
   `an_sve_address_add_with_zero_immediate_copies` checks the zero-immediate
-  copy in both directions, and `a_copy_chain_ends_at_an_undecoded_word` now uses
-  the non-memory SVE vector word `add z0.b, z0.b, z1.b` (`0x0421_0000`).
+  copy in both directions, and `a_copy_chain_ends_at_an_undecoded_word` then
+  used the non-memory SVE vector word `add z0.b, z0.b, z1.b` (`0x0421_0000`),
+  replaced in the bullet below once that form was decoded.
   `scripts/lfi-aarch64-crosscheck` reads **compared=104 clean=23 forbidden=79
   leaves=2 skipped=3 mismatched=0** (81 fixtures blinded) with the four aarch64
   real cells still clean. The L4 shape check pins the family masks, the
   zero-immediate copy expression and the eight fixture names.
+- **L4 (the SVE vector and predicate forms keep a copy alive, 2026-12-16):**
+  the remaining non-memory SVE forms were undecoded in the copy pass, so `mov
+  x5, x21; add z0.b, z0.b, z1.b; br x5` dropped the whole state and admitted
+  the branch. The SVE group has bits 28..25 = 0010 and bit 31 clear for these
+  forms (mask `0x9E00_0000 == 0x0400_0000`), after the general-purpose-writing
+  scalar masks above match first. A sample of 1.2 million words in that space
+  disassembles only to these forms or to undefined encodings, and every
+  general-register operand in it (`whilelt`, `index`, `psel`, `mov`, ...) is a
+  read, so `effect` decodes them as writing no general-purpose register and a
+  copy stays live. The fixtures
+  `branch-through-a-copy-after-an-sve-vector-arithmetic`,
+  `branch-through-a-copy-after-an-sve-predicate-form` and
+  `branch-through-a-copy-after-an-sve-vector-read` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds the SVE vector and
+  predicate encodings to its surviving words, and
+  `a_copy_chain_ends_at_an_undecoded_word` now uses the SIMD/FP vector
+  arithmetic word `add v0.4s, v0.4s, v1.4s` (`0x4EA1_8400`), which stays
+  undecoded. `lfi-verify --selftest` holds **110 cases (22 admitted, 88
+  refused)**, and `scripts/lfi-aarch64-crosscheck` reads **compared=107
+  clean=23 forbidden=82 leaves=2 skipped=3 mismatched=0** (84 fixtures
+  blinded) with the four aarch64 real cells still clean. The L4 shape check
+  pins the mask and the three fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1944,9 +1971,10 @@ Blocked:
   left is the general case: a value the pass never attributed (loaded from
   the cell's own data), a store form the decode does not name (the SIMD/FP
   and SVE loads and stores are decoded as writing no general-purpose register,
-  and the non-memory SVE scalar forms are decoded as writing bits 4:0 or
-  copying a zero-immediate address source, while the non-memory SVE vector and
-  predicate forms stay undecoded; the tag-only stores
+  the non-memory SVE scalar forms are decoded as writing bits 4:0 or
+  copying a zero-immediate address source, and the non-memory SVE vector and
+  predicate forms are decoded as writing no general-purpose register, while
+  the SIMD/FP non-memory arithmetic forms stay undecoded; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only;
   `stset` is now read as the LSE bit-set store, whose Rs operand is a source,

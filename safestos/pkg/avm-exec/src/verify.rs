@@ -1019,8 +1019,8 @@ fn effect(word: u32) -> Option<Effect> {
     // address arithmetic. They write the destination in bits 4:0. In the count,
     // last-element and predicate forms register 31 is the zero register (no
     // write); in `addvl`/`addpl`/`addsvl`/`addspl` it is `sp`. The vector and
-    // predicate arithmetic in the same SVE space writes no general register and
-    // stays undecoded on purpose.
+    // predicate forms in the same SVE space write no general register and are
+    // decoded below.
     if word & 0xFF30_FC00 == 0x0420_E000
         || word & 0xFF30_FC00 == 0x0430_E000
         || word & 0xFF30_FC00 == 0x0430_E400
@@ -1077,6 +1077,19 @@ fn effect(word: u32) -> Option<Effect> {
     // registers and writes the condition flags only, so a copy stays live.
     if word & 0xFFA0_FC0F == 0x25A0_2000 {
         return Some(Effect::Inert);
+    }
+    // SVE non-memory vector and predicate forms: the same SVE group with bit
+    // 31 clear. Some read general-purpose registers as operands (`whilelt`,
+    // `index`, `psel`, ...), but they write only vector or predicate registers,
+    // so a copy stays live. The general-purpose-writing scalar forms above are
+    // matched first. A sample of 1.2 million words in this space disassembles
+    // only to these forms or to undefined encodings, and the only general-
+    // register operands are reads.
+    if word & 0x9E00_0000 == 0x0400_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: false,
+        });
     }
     // SVE loads and stores: the SVE group has bits 28..25 = 0010, and its
     // memory space is bits 31..29 = 100..111 (mask 0x9E00_0000 ==
@@ -2333,12 +2346,12 @@ mod tests {
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
     #[test]
     fn a_copy_chain_ends_at_an_undecoded_word() {
-        // `mov x5, x21`; `add z0.b, z0.b, z1.b` (a non-memory SVE vector
-        // word, still undecoded); `br x5`: the word is not decoded, so the
-        // whole state is dropped and the branch is admitted. The scalar, SIMD
-        // and SVE load/store forms the pass decodes are covered by
+        // `mov x5, x21`; `add v0.4s, v0.4s, v1.4s` (SIMD/FP vector
+        // arithmetic, still undecoded); `br x5`: the word is not decoded, so
+        // the whole state is dropped and the branch is admitted. The scalar,
+        // SIMD/FP load/store and SVE forms the pass decodes are covered by
         // `a_copy_survives_an_unrelated_load_or_store`.
-        let words = vec![BTI_C, 0xAA15_03E5, 0x0421_0000, 0xD61F_00A0];
+        let words = vec![BTI_C, 0xAA15_03E5, 0x4EA1_8400, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
             vec![AvceFn {
@@ -2429,6 +2442,10 @@ mod tests {
             0xA400_E000,    // ldnt1b {z0.b}, p0/z, [x0]
             0xE410_E020,    // stnt1b {z0.b}, p0, [x1]
             0x85C0_0000,    // prfb pldl1keep, p0, [x0]
+            0x0421_0000,    // add z0.b, z0.b, z1.b
+            0x25A1_1400,    // whilelt p0.s, x0, x1
+            0x04E1_4C00,    // index z0.d, x0, x1
+            0x05A1_C000,    // sel z0.s, p0, z0.s, z1.s
             0x0420_E3E6,    // cntb x6
             0x0460_E3E6,    // cnth x6
             0x04A2_E086,    // cntw x6, vl4, mul #3
