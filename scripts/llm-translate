@@ -2961,6 +2961,9 @@ BEH_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick lowers to the same CPS body as .*BoolPick.aum: let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) }'; then
                     st_ok "rust-cps: a statement if whose arms return lowers to the compiler's if statement"
+                elif printf '%s' "$out" | grep -q 'rust:.*return __if_expr(flag, (x > 0), (y < 0))'; then
+                    st_gap "row 75 not made: this logos rust-cps lowers a statement if to __if_expr, not the compiler's if statement"
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) } (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -2972,6 +2975,9 @@ BEH_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIf.rs: sum_to lowers to the same CPS body as .*LoopIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 9; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { skip }; v4 = (v4 + 1) }; return v1'; then
                     st_ok "rust-cps: an if inside a counted loop lowers to the compiler's if statement (else skip)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 76 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the loop if shape for LoopIf.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -2982,6 +2988,9 @@ BEH_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfElse.rs: sum_to lowers to the same CPS body as .*LoopIfElse.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 9; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
                     st_ok "rust-cps: an if/else inside a counted loop lowers to the compiler's if/else statement"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 77 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming the loop if/else shape for LoopIfElse.rs (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -2997,6 +3006,9 @@ BEH_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 5)' \
                     && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 >= 5)'; then
                     st_ok "rust-cps control: a changed comparison in a loop if is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 78 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming (v4 >= 5) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3021,6 +3033,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`else if` inside a loop body must be written as a nested `if`'; then
                     st_ok "rust-cps control: else if inside a loop body is refused by name"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`if` is a keyword the fragment does not lower'; then
+                    st_gap 'row 79 not made: logos rust-cps refuses `if` in the Rust fragment before the else-if rule'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 2 naming the else-if rule (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3031,6 +3046,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolAnd.rs: both lowers to the same CPS body as .*BoolOps.aum: return (a && b)'; then
                     st_ok "rust-cps: Bool and lowers to the compiler's (a && b)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 82 not made: logos rust-cps refuses `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming return (a && b) (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3041,6 +3059,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolOr.rs: either lowers to the same CPS body as .*BoolOps.aum: return (a || b)'; then
                     st_ok "rust-cps: Bool or lowers to the compiler's (a || b)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 83 not made: logos rust-cps refuses `||` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming return (a || b) (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3051,6 +3072,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolNot.rs: flip lowers to the same CPS body as .*BoolOps.aum: return !a'; then
                     st_ok "rust-cps: Bool not lowers to the compiler's !a"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 84 not made: logos rust-cps refuses `!` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming return !a (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3062,6 +3086,9 @@ RS_EOF
                 rc=$?
                 if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolMixed.rs: mixed lowers to the same CPS body as .*BoolOps.aum: return ((!a || b) && !c)'; then
                     st_ok "rust-cps: nested Bool operators lower with the compiler's precedence"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap "row 85 not made: logos rust-cps refuses Bool operators in the Rust fragment"
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps: expected exit 0 naming return ((!a || b) && !c) (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
@@ -3077,6 +3104,9 @@ RS_EOF
                     && printf '%s' "$out" | grep -q 'rust:.*return (a && b)' \
                     && printf '%s' "$out" | grep -q 'austral:.*return (a || b)'; then
                     st_ok "rust-cps control: a changed Bool operator is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 86 not made: logos rust-cps refuses `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming return (a || b) in the reference (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'

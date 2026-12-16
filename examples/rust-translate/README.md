@@ -261,7 +261,10 @@ match by name. Rows 41–45 pin the straight-line body, expression-if, `let`,
 tuple return and `&mut i64` pair, row 46 changes `x + y` to `x - y` in the
 reference and expects the refusal with both bodies shown, and row 75 pins the
 statement `if` shape on `BoolPick.rs`/`BoolPick.aum`. A `rust-cps` comparison
-needs both `logos` and `austral`; a missing either is exit 2, `[gap]`.
+needs both `logos` and `austral`; a missing either is exit 2, `[gap]`. With
+`../unfer` main on 2026-12-16, rows 75–79 and 82–86 report `[gap]`: logos
+`rust-cps` lowers a statement `if` to `__if_expr` and refuses `if`, `&&`, `||`
+and `!` in the Rust fragment.
 
 M3 adds the finite-range loop (rows 51–53, 58–62 and 64–68): a counted Rust
 `for i in 0..=9 { … }` and a bounded Rust `while` (a `let mut` counter, guard

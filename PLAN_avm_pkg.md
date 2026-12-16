@@ -3493,7 +3493,10 @@ The gates, in order:
 binary; rows 41–46, 51–53, 58–62, 67, 75–79 and 80–81 also need `austral`; rows 82–86, 88–89 and 91–92 need `logos` and `austral`; rows 47–49, 54–56, 63,
 65, 68, 69, 73, 74, 80, 81, 87, 90 and 93 need `rustc` and `austral`, rows 71–72 need `rustc`, row 50 also
 needs `dnx-verify`, rows 66 and 70 need neither binary (input validation); they are `[gap]`
-on a host without them, and rows 32–33 name an absent one on purpose):
+on a host without them, and rows 32–33 name an absent one on purpose); with
+the 2026-12-16 `../unfer` main, rows 75–79 and 82–86 report `[gap]` because
+`logos rust-cps` lowers a statement `if` to `__if_expr` and refuses `if`, `&&`,
+`||` and `!` in the Rust fragment:
 
 | row | what it pins |
 |---|---|
