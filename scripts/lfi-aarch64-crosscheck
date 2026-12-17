@@ -629,6 +629,15 @@ disassemble() {
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Checked pointer add/subtract (`addpt`/`subpt`, FEAT_CPA) write
+            # only their destination register; register 31 there is `sp`,
+            # which drops every tracked spill like another `sp` write.
+            if (m == "addpt" || m == "subpt") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
             # System-encoded forms that write a general register: `chkfeat x16`
             # writes x16, `gcspopm`/`gcsss2` write their operand register, and
             # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked

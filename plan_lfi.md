@@ -507,6 +507,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the compare-and-branch forms (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, immediate, `cbb*` and `cbh*`) as inert and as branch targets | done in this revision (§L4) |
 | host | L4: decode the data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`, `pac*`/`aut*`/`xpac*`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the min/max immediate forms (FEAT_CSSC `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) as writing Rd | done in this revision (§L4) |
+| host | L4: decode the checked pointer add/subtract forms (FEAT_CPA `addpt`/`subpt`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the signed 32-bit unprivileged acquire loads (`ldapursb`/`ldapursh` with a W destination) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
@@ -1528,7 +1529,8 @@ Done (elevated, 2026-12-05):
   vector and predicate forms, the SIMD/FP non-memory forms, the
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`,
   `pac*`/`aut*`/`xpac*`), the min/max immediate forms (FEAT_CSSC
-  `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) and the signed 32-bit
+  `smax`/`smin`/`umax`/`umin` with an 8-bit immediate), the checked pointer
+  add/subtract forms (FEAT_CPA `addpt`/`subpt`) and the signed 32-bit
   unprivileged acquire loads
   (`ldapursb`/`ldapursh` with a W destination) are decoded far
   enough
@@ -2490,6 +2492,27 @@ Done (elevated, 2026-12-05):
   forbidden=127 leaves=6 skipped=3 mismatched=0** (133 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the class
   mask and the four fixture names.
+- **L4 (checked pointer add/subtract forms are decoded as writing Rd,
+  2026-12-17):** the FEAT_CPA checked pointer forms (`addpt`/`subpt`, fixed
+  bits in mask `0xBFE0_E000 == 0x9A00_2000`, with bit 30 selecting subtract)
+  were undecoded, so `effect` cleared the whole copy state across them and
+  `mov x5, x21; addpt x6, x1, x2; br x5` was admitted. The rule now returns
+  `Effect::Writes` for Rd (bits 4:0). Register 31 in the destination is `sp`,
+  so a write to it drops the tracked slots as the other `sp` writes do. The
+  fixtures `branch-through-a-copy-after-a-checked-pointer-add` and
+  `branch-through-a-copy-after-a-checked-pointer-subtract` are refused, while
+  their `-write` forms overwrite the copy and are admitted.
+  `a_copy_survives_an_unrelated_load_or_store` adds five surviving encodings
+  (`addpt`/`subpt`, two shifted forms and `addpt sp`) and two overwriting ones.
+  The crosscheck treats those two mnemonics as clearing only their destination
+  register (and dropping the tracked spills when it is `sp`). A sample of
+  20,000 words in the class disassembles only to `addpt`/`subpt`, and every
+  form's printed destination matches bits 4:0 (`sp` when it is 31).
+  `lfi-verify --selftest` holds **189 cases (50 admitted, 139 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=186 clean=51
+  forbidden=129 leaves=6 skipped=3 mismatched=0** (135 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins the class
+  mask and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2515,10 +2538,12 @@ Blocked:
   writes no general-purpose register) and as `sp` in `irg`, and the
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`,
   `clz`/`cls`, `pac*`/`aut*`/`xpac*`) are decoded as writing bits 4:0 (no
-  general-purpose register when the destination is 31), the min/max
-  immediate forms (`smax`/`smin`/`umax`/`umin` with an 8-bit immediate) are
+  general-purpose register when the destination is 31),   the min/max immediate forms (`smax`/`smin`/`umax`/`umin` with an 8-bit
+  immediate) are
   decoded as writing bits 4:0 (no general-purpose register when the
-  destination is 31), and the
+  destination is 31), the checked pointer add/subtract forms (`addpt`/`subpt`)
+  are decoded as writing bits 4:0 (register 31 there is `sp`, so a write to it
+  drops the tracked slots), and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the compare-and-branch forms,
