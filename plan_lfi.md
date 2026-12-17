@@ -111,8 +111,9 @@ device), and reconciled with
     does not fail, because the toolchain is a shell input, not an artifact.
   - **L4 (branch destinations built 2026-12-07):** the cross-mapping branch is
     no longer open. `verify.rs`'s property 5 decodes every direct branch
-    immediate — `b`/`bl` (imm26), `b.cond`, `cbz`/`cbnz` (imm19) and
-    `tbz`/`tbnz` (imm14) — and refuses one whose target is outside this cell's
+    immediate — `b`/`bl` (imm26), `b.cond`, `cbz`/`cbnz` (imm19),
+    `tbz`/`tbnz` (imm14) and compare-and-branch (`cb*`/`cbb*`/`cbh*`, imm9) —
+    and refuses one whose target is outside this cell's
     text (`LFI-4003`, “a direct branch may not leave the cell”). A cross-cell
     call is the linker's `Arm64Call` relocation, whose word holds a zero
     immediate before linking, so the check does not block it. The selftest adds
@@ -502,6 +503,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
 | host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
 | host | L4: cover the negative-offset authenticated loads (`ldraa`/`ldrab`, offset sign in bit 22) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the compare-and-branch forms (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, immediate, `cbb*` and `cbh*`) as inert and as branch targets | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
@@ -1279,7 +1281,8 @@ Done (elevated, 2026-12-05):
   x86_64) and no aarch64 system-register access (the `mrs`/`msr` **register**
   forms, whose
   fixed 12-bit prefixes `0xD53`/`0xD51` the scan masks); (5) every direct
-  branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz`) names a target inside
+  branch (`b`, `bl`, `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz` and the
+  compare-and-branch forms `cb*`/`cbb*`/`cbh*`) names a target inside
   the code region, so a relative jump cannot leave the mapping whose bytes were
   scanned. Property 4 is an allowlist over the system group plus explicit
   exception-call words, not a general decoder; property 5 decodes branch
@@ -1519,7 +1522,7 @@ Done (elevated, 2026-12-05):
   vector and predicate forms and the SIMD/FP non-memory forms are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
-  the SVE vector/predicate forms, most SIMD/FP non-memory forms,   the conditional compares, the flag-manipulation forms, the exception-generation
+  the SVE vector/predicate forms, most SIMD/FP non-memory forms,   the conditional compares, the compare-and-branch forms, the flag-manipulation forms, the exception-generation
   forms, the SME ZA memory forms, the SME non-memory forms (except the `movt`
   direction that writes a general register) and the system-encoded
   forms that write no general register; bits 4:0
@@ -2353,6 +2356,39 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (120 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the new mask and the
   two fixture names.
+- **L4 (compare-and-branch forms are decoded as branches and as inert,
+  2026-12-17):** FEAT_CMPBR adds compare-and-branch direct branches
+  (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne` on 32- or 64-bit registers,
+  their 6-bit-immediate forms, and the 32-bit byte `cbb*` and halfword `cbh*`
+  register forms). They were undecoded: `effect` cleared the copy state across
+  them, and `branch_target` did not read them, so a compare-and-branch could
+  leave the cell unchecked. `effect` now returns `Effect::Inert` for every
+  valid form (they read registers and write no general-purpose register), and
+  `compare_branch_delta` decodes the shared family: bits 30:25 fixed
+  `111010`, bit 31 width, bit 24 immediate select, bits 23:21 one of the six
+  allocated conditions (4 and 5 undefined), bits 15:14 the operand kind
+  (`00` base, `10` `cbb`, `11` `cbh`, `01` undefined; in the immediate form
+  bit 15 is the immediate low bit and bit 14 is zero; `cbb`/`cbh` are 32-bit
+  register forms only), and a signed 9-bit word offset in bits 13:5 (range
+  -1024..+1020 bytes). `branch_target` now refuses an out-of-cell target with
+  the name `compare-and-branch`, and the CFG builder gives these conditional
+  branches their target and fall-through edge. The fixtures
+  `compare-branch-past-text`, `compare-branch-immediate-past-text`,
+  `compare-branch-byte-past-text` and `compare-branch-halfword-past-text`
+  cover the four encodings (all four refused when the target is before the
+  text), and `branch-through-a-copy-after-a-compare-branch` covers the inert
+  copy rule (refused when `mov x5, x21` is followed by `cbgt` and `br x5`).
+  `a_copy_survives_an_unrelated_load_or_store` adds five compare-branch
+  encodings, and `a_direct_branch_that_leaves_the_text_is_refused` adds one
+  inside and four outside targets. The crosscheck treats the `cb*`/`cbb*`/
+  `cbh*` mnemonics as branches and reads their printed target. A sample of
+  20,000 matched words disassembles only to those compare-and-branch forms,
+  and the tested invalid condition/kind boundary words are undefined.
+  `lfi-verify --selftest` holds **171 cases (42 admitted, 129 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=168 clean=43 forbidden=119
+  leaves=6 skipped=3 mismatched=0** (125 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the helper, the
+  family mask and the five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2377,8 +2413,8 @@ Blocked:
   writes no general-purpose register) and as `sp` in `irg`, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
-  register for the rest, conditional compares, the flag-manipulation forms and
-  the non-writing system-encoded forms (`chkfeat` writes x16, `gcspopm`/
+  register for the rest, conditional compares, the compare-and-branch forms,
+  the flag-manipulation forms and the non-writing system-encoded forms (`chkfeat` writes x16, `gcspopm`/
   `gcsss2` write their operand, and the guarded-stack stores drop the slots)
   as writing no general-purpose
   register; the tag-only stores

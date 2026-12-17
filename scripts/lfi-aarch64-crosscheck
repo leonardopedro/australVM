@@ -633,7 +633,7 @@ disassemble() {
             # such operand after the mnemonic, before any `//` comment, is the
             # target; a target at or past the end of the blob is in another
             # mapping.
-            is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/)
+            is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/ || m ~ /^cb(b|h)?(gt|ge|hi|hs|eq|ne|lt|lo)$/)
             # The scan carries a copy across a branch target, so this side
             # keeps the map across the branch word too (the join itself is
             # read in listing order; see the one-path-only fixture).

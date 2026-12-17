@@ -323,6 +323,38 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("outside this cell's text"),
         ),
+        single(
+            "compare-branch-past-text",
+            "aarch64",
+            &[BTI_C, 0xF401_2000], // cbgt x0, x1, -1024 from offset 4
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
+        single(
+            "compare-branch-immediate-past-text",
+            "aarch64",
+            &[BTI_C, 0x75D7_A000], // cbeq w0, #47, -1024 from offset 4
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
+        single(
+            "compare-branch-byte-past-text",
+            "aarch64",
+            &[BTI_C, 0x7401_A000], // cbbgt w0, w1, -1024 from offset 4
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
+        single(
+            "compare-branch-halfword-past-text",
+            "aarch64",
+            &[BTI_C, 0x7401_E000], // cbhgt w0, w1, -1024 from offset 4
+            vec![],
+            vec![],
+            Expect::Refuse("outside this cell's text"),
+        ),
         // The branch-register group: an indirect call and a return are the
         // forms a cell carries (`br x0`, `blr x16`, `ret`), and the exception
         // return is what it may not — `eret` (`0xd69f03e0`) and `drps`
@@ -1345,6 +1377,15 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             vec![],
             Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-branch",
+            "aarch64",
+            // mov x5, x21; cbgt x0, x1, +4; br x5 (writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xF401_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
         ),
         single(
             "branch-through-a-copy-after-an-acquire-load",

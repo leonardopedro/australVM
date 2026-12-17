@@ -47,8 +47,8 @@
 //!    provider before `link_cells`, which is what makes a linked helper's text
 //!    reachable only through bytes this scan has seen.
 //! 5. **A direct branch stays inside the cell.** Every `b`, `bl`, `b.cond`,
-//!    `cbz`/`cbnz` and `tbz`/`tbnz` immediate is decoded and its target must
-//!    land in this cell's text section. A link to another cell is the
+//!    `cbz`/`cbnz`, `tbz`/`tbnz` and compare-and-branch (`cb*`/`cbb*`/`cbh*`)
+//!    immediate is decoded and its target must land in this cell's text section. A link to another cell is the
 //!    `Arm64Call` relocation's job — its word holds a zero immediate before
 //!    linking — so a branch that already leaves the cell here is a jump into a
 //!    mapping this verifier never scanned. Register-indirect `br`/`blr` name no
@@ -1011,6 +1011,13 @@ fn effect(word: u32) -> Option<Effect> {
     if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
         return Some(Effect::Writes { dst: 30 });
     }
+    // Compare-and-branch (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, their
+    // immediate, `cbb*` byte and `cbh*` halfword register forms, FEAT_CMPBR):
+    // a conditional direct branch reads its register operands and writes no
+    // general-purpose register, so a copy stays live across it.
+    if compare_branch_delta(word).is_some() {
+        return Some(Effect::Inert);
+    }
     // b, cbz/cbnz, tbz/tbnz, b.cond, br, ret, and the system group's hints,
     // barriers, PSTATE writes and `dc`/`ic` maintenance.
     if word & 0xFC00_0000 == 0x1400_0000
@@ -1724,12 +1731,39 @@ fn block_store_sources(word: u32) -> Option<(usize, usize)> {
     None
 }
 
+/// The byte offset of a compare-and-branch (`cb<cc>` register, its immediate
+/// form, and the 32-bit `cbb<cc>` byte and `cbh<cc>` halfword register forms,
+/// FEAT_CMPBR), or `None` when `word` is not one. Bits 30:25 are fixed
+/// `111010`; bit 31 selects the 64-bit register/immediate width, bit 24 the
+/// immediate form, bits 23:21 one of the six allocated conditions (0..=3, 6,
+/// 7), and bits 15:14 the register operand kind (`00` base, `10` `cbb`, `11`
+/// `cbh`; `01` is undefined). In the immediate form bit 15 is the low bit of
+/// the 6-bit immediate and bit 14 is zero. The `cbb` and `cbh` forms exist
+/// only with `sf == 0` and have no immediate form. The target is a signed
+/// 9-bit word offset in bits 13:5 (range -1024..+1020 bytes).
+fn compare_branch_delta(word: u32) -> Option<i64> {
+    if word & 0x7E00_0000 != 0x7400_0000 || !matches!((word >> 21) & 7, 0..=3 | 6 | 7) {
+        return None;
+    }
+    let immediate = word & 0x0100_0000 != 0;
+    let form = (word >> 14) & 3;
+    if form == 1 || (immediate && form == 3) || (!immediate && form != 0 && word & 0x8000_0000 != 0)
+    {
+        return None;
+    }
+    let imm9 = (word >> 5) & 0x1FF;
+    Some((((imm9 as i64) << 55) >> 55) * 4)
+}
+
 /// The target of a direct branch, as an instruction offset from the start of
 /// the text, or `None` when `word` is not a branch. The encodings are the
-/// A64 ones: `b`/`bl` (imm26 words), `b.cond`, `cbz`/`cbnz` and `tbz`/`tbnz`
-/// (imm19/imm14 words, sign-extended). `br`/`blr` name a register, so they
-/// carry no target and are not decoded here.
+/// A64 ones: `b`/`bl` (imm26 words), `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz` and
+/// compare-and-branch (imm19/imm14/imm9 words, sign-extended). `br`/`blr`
+/// name a register, so they carry no target and are not decoded here.
 fn branch_target(word: u32, at: usize) -> Option<(i64, &'static str)> {
+    if let Some(delta) = compare_branch_delta(word) {
+        return Some((at as i64 + delta, "compare-and-branch"));
+    }
     let signed = |value: u32, bits: u32| -> i64 {
         let shift = 64 - bits;
         ((value as i64) << shift) >> shift
@@ -2773,6 +2807,11 @@ mod tests {
             0xD420_0000,    // brk #0 (writes no GPR)
             0xD440_0000,    // hlt #0 (writes no GPR)
             0xD4A0_0003,    // dcps3 (writes no GPR)
+            0xF401_0020,    // cbgt x0, x1, +4 (writes no GPR)
+            0xF500_0020,    // cbgt x0, #0, +4
+            0x75D7_8020,    // cbeq w0, #47, +4
+            0x7401_8020,    // cbbgt w0, w1, +4
+            0x7401_C020,    // cbhgt w0, w1, +4
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -3119,6 +3158,11 @@ mod tests {
             (0x97FF_FFFE, "`bl`", true),         // bl -8 from offset 4: before it
             (0x5400_0210u32, "`b.cond`", false), // b.eq +64: inside
             (0x547F_FFE0, "`b.cond`", true),     // b.eq +0xffffc: past it
+            (0xF401_0200, "compare-and-branch", false), // cbgt x0, x1, +64: inside
+            (0xF401_2000, "compare-and-branch", true), // cbgt x0, x1, -1024 from offset 4
+            (0x75D7_A000, "compare-and-branch", true), // cbeq w0, #47, -1024 from offset 4
+            (0x7401_A000, "compare-and-branch", true), // cbbgt w0, w1, -1024 from offset 4
+            (0x7401_E000, "compare-and-branch", true), // cbhgt w0, w1, -1024 from offset 4
         ] {
             let mut text = entry_text();
             text[4..8].copy_from_slice(&word.to_le_bytes());
