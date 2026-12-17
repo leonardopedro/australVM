@@ -367,10 +367,12 @@ disassemble() {
                 m ~ /^(swp|stadd|ldadd|stclr|ldclr|steor|ldeor|stsmax|ldsmax|stsmin|ldsmin|stumax|ldumax|stumin|ldumin|stset|ldset)[bh]?$/ ||
                 m ~ /^(ldtadd|ldtclr|ldtset|sttadd|sttclr|sttset)(a|l|al)?$/ ||
                 m ~ /^swpt(a|l|al)?$/ ||
+                m ~ /^set(g)?[pme]t?n?$/ ||
                 m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/ ||
                 m ~ /^casp(a|al)?$/) {
                 lo = 1; hi = 1
                 if (m == "stxp" || m == "stlxp") { lo = 2; hi = 3 }
+                else if (m ~ /^set(g)?[pme]t?n?$/) { lo = 3; hi = 3 }
                 else if (m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/) { lo = 2; hi = 2 }
                 else if (m ~ /^casp/) { lo = 3; hi = 4 }
                 for (j = k + lo; j <= k + hi; j++) {
@@ -499,6 +501,31 @@ disassemble() {
                 if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)/) {
                     dest = $(k + 2); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
+            # Memory copy and memory set (`cpyfp`/`cpyfm`/`cpyfe`,
+            # `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/
+            # `setge` and their option variants, FEAT_MOPS): a copy writes
+            # Xd, Xs and Xn; a set writes Xd and Xn and only reads Xs. All
+            # of them write memory, so the tracked spills are dropped.
+            if (m ~ /^cpyf?[pme](wt|rt|t)?(wn|rn|n)?$/) {
+                for (s in spill) delete spill[s]
+                for (j = k + 1; j <= k + 3; j++) {
+                    dest = $j
+                    gsub(/[\[\],!]/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    else if (dest == "sp") { for (s in spill) delete spill[s] }
+                }
+                tracked = 1
+            }
+            if (m ~ /^set(g)?[pme]t?n?$/) {
+                for (s in spill) delete spill[s]
+                for (j = k + 1; j <= k + 2; j++) {
+                    dest = $j
+                    gsub(/[\[\],!]/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    else if (dest == "sp") { for (s in spill) delete spill[s] }
                 }
                 tracked = 1
             }

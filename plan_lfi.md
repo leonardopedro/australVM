@@ -509,6 +509,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the min/max immediate forms (FEAT_CSSC `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the checked pointer add/subtract forms (FEAT_CPA `addpt`/`subpt`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the unprivileged atomic read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the memory copy and memory set forms (FEAT_MOPS `cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and their option variants) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed 32-bit unprivileged acquire loads (`ldapursb`/`ldapursh` with a W destination) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
@@ -1509,6 +1510,8 @@ Done (elevated, 2026-12-05):
   (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`),   the compare-and-swap and atomic read-modify-write stores (`cas`/`casp`, `swp`,
   `stadd`/`ldadd` and the rest of the LSE family), the unprivileged atomic
   forms (`ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases), the
+  memory-set forms (`setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and their
+  option variants, whose data source is Rs), the
   unprivileged release
   stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
   `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
@@ -1534,7 +1537,9 @@ Done (elevated, 2026-12-05):
   `smax`/`smin`/`umax`/`umin` with an 8-bit immediate), the checked pointer
   add/subtract forms (FEAT_CPA `addpt`/`subpt`), the unprivileged atomic
   read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and
-  the `stt*` aliases) and the signed 32-bit
+  the `stt*` aliases), the memory copy and memory set forms (FEAT_MOPS
+  `cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`,
+  `setgp`/`setgm`/`setge` and their option variants) and the signed 32-bit
   unprivileged acquire loads
   (`ldapursb`/`ldapursh` with a W destination) are decoded far
   enough
@@ -2542,6 +2547,37 @@ Done (elevated, 2026-12-05):
   forbidden=131 leaves=6 skipped=3 mismatched=0** (137 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the class
   mask and the four fixture names.
+- **L4 (memory copy and memory set forms are decoded, 2026-12-17):** the
+  FEAT_MOPS memory copy and memory set forms (`cpyfp`/`cpyfm`/`cpyfe`,
+  `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and
+  their option variants, fixed bits in mask `0xFB20_0C00 == 0x1900_0400`)
+  were undecoded, so `effect` cleared the whole copy state across them and
+  `mov x5, x21; cpyfp [x0]!, [x1]!, x2!; br x5` was admitted. A sample of
+  50,000 words in the class disassembles only to these forms (38,813 valid
+  words across 120 mnemonics) or to undefined encodings (11,187), and every
+  valid form's printed operands match the fields: Rd (bits 4:0) is Xd, Rn
+  (bits 9:5) is Xn, and Rs (bits 20:16) is Xs (the source pointer in a copy
+  or the data byte in a set; 31 prints as `xzr`). The rule now returns
+  `Effect::Registers` with `store: true`: a copy writes Xd, Xs and Xn; a set
+  writes Xd and Xn only (Rs is its source), and `xzr` in a written field
+  writes no general register. `store_sources` reads Rs for the set group, so
+  the scan refuses a set that stores x18/x21 or a copy of one; an ordinary
+  value is admitted. The fixtures `branch-through-a-copy-after-a-memory-copy`
+  and `branch-through-a-copy-after-a-memory-set` are refused, while their
+  `-write` forms overwrite the copy and are admitted, and
+  `store-memory-set-arena-base-to-memory` is refused as a store of x5.
+  `a_copy_survives_an_unrelated_load_or_store` adds ten surviving encodings
+  (`cpyfp`/`cpyfm`/`cpyfe`/`cpyp`, an option variant, `cpyfp` with `xzr` size,
+  `setp`/`sete`/`setgp` and `setp` with `xzr` source) and five overwriting
+  ones (a copy through Xd, Xn or Xs and a set through Xd or Xn); the store
+  tests add refused `setp`/`setgp` stores of x5 and admitted ordinary copy
+  and set forms. The crosscheck reads a set's third operand as the stored
+  value, clears the registers a copy/set writes and drops the tracked spills,
+  matching the scan. `lfi-verify --selftest` holds **198 cases (54 admitted,
+  144 refused)**, and `scripts/lfi-aarch64-crosscheck` reads **compared=195
+  clean=55 forbidden=134 leaves=6 skipped=3 mismatched=0** (140 fixtures
+  blinded) with the four aarch64 real cells still clean. The L4 shape check
+  pins the class mask and the five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2575,7 +2611,12 @@ Blocked:
   drops the tracked slots), the unprivileged atomic read-modify-write forms
   (`ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) are decoded as
   writing bits 4:0 (no general-purpose register when the destination is 31,
-  the `stt*` aliases) and as storing Rs (bits 20:16) to memory, and the
+  the `stt*` aliases) and as storing Rs (bits 20:16) to memory, the memory
+  copy and memory set forms (FEAT_MOPS `cpyfp`/`cpyfm`/`cpyfe`,
+  `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and
+  their option variants) are decoded as writing Rd, Rn and, for a copy, Rs
+  (no general-purpose register when a written field is 31) and as storing
+  memory (the set group reads its data source Rs), and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the compare-and-branch forms,

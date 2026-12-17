@@ -1550,6 +1550,51 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-memory-copy",
+            "aarch64",
+            // mov x5, x21; cpyfp [x0]!, [x1]!, x2! (writes x0, x1, x2); br x5
+            &[BTI_C, 0xAA15_03E5, 0x1901_0440, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-copy-write",
+            "aarch64",
+            // mov x5, x21; cpyfp [x5]!, [x1]!, x2! (Xd overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x1901_0445, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-set",
+            "aarch64",
+            // mov x5, x21; setp [x0]!, x1!, x2 (writes x0 and x1); br x5
+            &[BTI_C, 0xAA15_03E5, 0x19C2_0420, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-set-write",
+            "aarch64",
+            // mov x5, x21; setp [x5]!, x1!, x2 (Xd overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x19C2_0425, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "store-memory-set-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; setp [x0]!, x1!, x5 (stores x5)
+            &[BTI_C, 0xAA15_03E5, 0x19C5_0420],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "branch-through-a-copy-after-a-checked-pointer-add",
             "aarch64",
             // mov x5, x21; addpt x6, x1, x2 (writes x6, not x5); br x5

@@ -1603,6 +1603,38 @@ fn effect(word: u32) -> Option<Effect> {
             _ => {}
         }
     }
+    // Memory copy and memory set (`FEAT_MOPS`): `cpyfp`/`cpyfm`/`cpyfe`,
+    // `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge`
+    // and their option variants share fixed bits 29:24 = 011001 (bit 26
+    // selects the forward-only or bidirectional copy), bit 21 clear, bit 11
+    // clear and bit 10 set, with bits 23:22 selecting prologue/main/epilogue
+    // or the memory-set group. Rd (bits 4:0) is Xd, Rn (bits 9:5) is the
+    // count Xn, and Rs (bits 20:16) is the source pointer Xs in a copy or the
+    // data byte Xs in a set. Every form writes memory; a copy writes all
+    // three general registers and a set writes Xd and Xn only (Xzr in a
+    // written field is not a general register). A sample of 20,000 words in
+    // the class disassembles only to these forms or to undefined encodings.
+    if word & 0xFB20_0C00 == 0x1900_0400 {
+        let rd = (word & 0x1F) as u32;
+        let rn = ((word >> 5) & 0x1F) as u32;
+        let rs = ((word >> 16) & 0x1F) as u32;
+        let mut mask = 0u32;
+        if rd != 31 {
+            mask |= 1 << rd;
+        }
+        if rn != 31 {
+            mask |= 1 << rn;
+        }
+        // In the memory-set group (op1 = 11) Rs is the data source and is
+        // only read; in a copy the source pointer is written back too.
+        if (word >> 22) & 3 != 3 && rs != 31 {
+            mask |= 1 << rs;
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: true,
+        });
+    }
     // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
     // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
     // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
@@ -1752,6 +1784,14 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     if word & 0xBF20_0000 == 0x1920_0000
         && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
     {
+        return Some((((word >> 16) & 0x1F) as usize, None));
+    }
+    // The memory-set forms (`setp`/`setm`/`sete`, `setgp`/`setgm`/`setge`
+    // and their option variants, FEAT_MOPS) store the least significant byte
+    // of Rs (bits 20:16), their third operand. A memory-copy form stores bytes
+    // read from memory, not a general register, so it is not read as a
+    // register store source.
+    if word & 0xFB20_0C00 == 0x1900_0400 && (word >> 22) & 3 == 3 {
         return Some((((word >> 16) & 0x1F) as usize, None));
     }
     // The unprivileged release stores (`stlur`/`stlurb`/`stlurh`, FEAT_LRCPC)
@@ -2532,6 +2572,10 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0x5925_0420],
             vec![BTI_C, 0xAA15_03E5, 0x5925_8420],
             vec![BTI_C, 0xAA15_03E5, 0x5925_043F],
+            // The memory-set forms store Rs (their third operand):
+            // mov x5, x21; setp [x0]!, x1!, x5; setgp [x0]!, x1!, x5.
+            vec![BTI_C, 0xAA15_03E5, 0x19C5_0420],
+            vec![BTI_C, 0xAA15_03E5, 0x1DC5_0420],
             vec![BTI_C, 0xAA15_03E5, 0xC826_1C05],
             vec![BTI_C, 0xAA15_03E5, 0xC826_9C05],
             vec![BTI_C, 0xAA15_03E5, 0xF825_8007],
@@ -2602,6 +2646,8 @@ mod tests {
             0x6900_24A0,
             0x5929_0405,
             0x5929_84A0,
+            0x1901_0440,
+            0x19C2_0420,
             0xD65F03C0,
         ];
         let doc = avce(
@@ -2831,6 +2877,7 @@ mod tests {
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
     /// compare-and-swap, an unprivileged atomic read-modify-write form, a
+    /// memory copy or memory set (FEAT_MOPS), a
     /// data-processing (1 source) form, a min/max immediate (CSSC) form or a
     /// checked pointer add/subtract (`addpt`/`subpt`) between `mov x5, x21`
     /// and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
@@ -3083,6 +3130,16 @@ mod tests {
             0x59A0_0426,    // ldtadda x0, x6, [x1]
             0x5960_0426,    // ldtaddl x0, x6, [x1]
             0x5920_043F,    // sttadd x0, [x1] (writes no GPR)
+            0x1901_0440,    // cpyfp [x0]!, [x1]!, x2!
+            0x1941_0440,    // cpyfm [x0]!, [x1]!, x2!
+            0x1981_0440,    // cpyfe [x0]!, [x1]!, x2!
+            0x1D01_0440,    // cpyp [x0]!, [x1]!, x2!
+            0x1901_1440,    // cpyfpwt [x0]!, [x1]!, x2!
+            0x1901_07E0,    // cpyfp [x0]!, [x1]!, xzr! (writes no xzr)
+            0x19C2_0420,    // setp [x0]!, x1!, x2
+            0x19C2_8420,    // sete [x0]!, x1!, x2
+            0x1DC2_0420,    // setgp [x0]!, x1!, x2
+            0x19DF_0420,    // setp [x0]!, x1!, xzr (source is xzr)
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -3151,6 +3208,11 @@ mod tests {
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
             0x5920_0425,    // ldtadd x0, x5, [x1]: Rt writes x5
             0x5920_8425,    // swpt x0, x5, [x1]: Rt writes x5
+            0x1901_0445,    // cpyfp [x5]!, [x1]!, x2!: Xd writes x5
+            0x1901_04A0,    // cpyfp [x0]!, [x1]!, x5!: Xn writes x5
+            0x1945_0440,    // cpyfm [x0]!, [x5]!, x2!: Xs writes x5
+            0x19C2_0425,    // setp [x5]!, x1!, x2: Xd writes x5
+            0x19C2_04A0,    // setp [x0]!, x5!, x2: Xn writes x5
             0xDAC0_0025,    // rbit x5, x1: writes the copy's register
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register
