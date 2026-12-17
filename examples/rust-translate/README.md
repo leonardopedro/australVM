@@ -61,6 +61,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopElseNestedIfLet.rs` / `LoopElseNestedIfLet.aum` | the M3 loop-else-nested-if-let pair: a `let` local inside an `if` nested in an `else` arm inside a counted loop |
 | `LoopWhileLet.rs` / `LoopWhileLet.aum` | the M3 loop-while-let pair: a `let` local inside a bounded `while` loop body |
 | `LoopWhileTwoLet.rs` / `LoopWhileTwoLet.aum` | the M3 loop-while-two-let pair: a second `let` local that uses the first inside a bounded `while` loop body |
+| `LoopWhileElseLet.rs` / `LoopWhileElseLet.aum` | the M3 loop-while-else-let pair: a `let` local inside an `else` arm inside a bounded `while` loop |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `BoolAnd.rs` / `BoolOr.rs` / `BoolNot.rs` / `BoolMixed.rs` | the Bool-operator fixtures: `&&`, `||`, `!` and a nested expression for the `rust-cps` differential against `BoolOps.aum` (and the behavioural gate for `mixed`) |
@@ -283,7 +284,7 @@ tuple return and `&mut i64` pair, row 46 changes `x + y` to `x - y` in the
 reference and expects the refusal with both bodies shown, and row 75 pins the
 statement `if` shape on `BoolPick.rs`/`BoolPick.aum`. A `rust-cps` comparison
 needs both `logos` and `austral`; a missing either is exit 2, `[gap]`. With
-`../unfer` main on 2026-12-16, rows 75–79, 82–86, 94–95, 97–98, 100–101, 106–107, 109–110, 115–116, 118–119, 121–122, 124–125, 130–131, 133–134, 136–137, 139–140, 142–143, 145–146 and 148–149 report `[gap]`: logos
+`../unfer` main on 2026-12-16, rows 75–79, 82–86, 94–95, 97–98, 100–101, 106–107, 109–110, 115–116, 118–119, 121–122, 124–125, 130–131, 133–134, 136–137, 139–140, 142–143, 145–146, 148–149 and 157–158 report `[gap]`: logos
 `rust-cps` lowers a statement `if` to `__if_expr` and refuses `if`, `&&`, `||`
 and `!` in the Rust fragment.
 
@@ -412,6 +413,10 @@ Rows 154–155 add a second `let` local that uses the first inside a bounded
 `while` loop body: the lowering agrees (row 154), and a changed bound (`to 4`) is
 reported different with both bodies shown (row 155). Row 156 runs it through
 the behavioural gate on `0;4` (`6, 54`).
+Rows 157–158 add a `let` local inside an `else` arm inside a bounded `while`
+loop: the lowering agrees (row 157), and a changed condition (`i > 3`) is
+reported different with both bodies shown (row 158). Row 159 runs it through
+the behavioural gate on `0;4` (`3, 27`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -493,7 +498,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: one hundred and fifty-six rows over the fixtures, no model involved
+# the whole selftest: one hundred and fifty-nine rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
