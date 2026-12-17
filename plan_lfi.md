@@ -510,6 +510,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the checked pointer add/subtract forms (FEAT_CPA `addpt`/`subpt`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the unprivileged atomic read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the memory copy and memory set forms (FEAT_MOPS `cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and their option variants) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the ordered, acquire and release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp` and FEAT_LSCP `ldap`/`ldapp`/`stlp`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed 32-bit unprivileged acquire loads (`ldapursb`/`ldapursh` with a W destination) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
@@ -1511,7 +1512,8 @@ Done (elevated, 2026-12-05):
   `stadd`/`ldadd` and the rest of the LSE family), the unprivileged atomic
   forms (`ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases), the
   memory-set forms (`setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and their
-  option variants, whose data source is Rs), the
+  option variants, whose data source is Rs), the ordered and release pair
+  stores (`stilp`/`stlp`, whose two sources are Rt and Rt2), the
   unprivileged release
   stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
   `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
@@ -1539,7 +1541,9 @@ Done (elevated, 2026-12-05):
   read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and
   the `stt*` aliases), the memory copy and memory set forms (FEAT_MOPS
   `cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`,
-  `setgp`/`setgm`/`setge` and their option variants) and the signed 32-bit
+  `setgp`/`setgm`/`setge` and their option variants), the ordered, acquire
+  and release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp` and FEAT_LSCP
+  `ldap`/`ldapp`/`stlp`) and the signed 32-bit
   unprivileged acquire loads
   (`ldapursb`/`ldapursh` with a W destination) are decoded far
   enough
@@ -2578,6 +2582,49 @@ Done (elevated, 2026-12-05):
   clean=55 forbidden=134 leaves=6 skipped=3 mismatched=0** (140 fixtures
   blinded) with the four aarch64 real cells still clean. The L4 shape check
   pins the class mask and the five fixture names.
+- **L4 (ordered, acquire and release pair forms are decoded, 2026-12-17):**
+  the FEAT_LRCPC3 ordered pair forms (`ldiapp`/`stilp`) and the FEAT_LSCP
+  acquire/release pair forms (`ldap`/`ldapp`/`stlp`) share fixed bits in mask
+  `0xBFA0_8C00 == 0x9900_0800`, with bit 30 selecting 32- or 64-bit, bit 22
+  selecting load or store, bit 13 distinguishing `ldapp`, and bits 15:12
+  selecting write-back (0000) or a no-offset form (0001/0101/0111). They were
+  undecoded (the existing `ldapur`/`stlur` mask keeps bits 11:10, which these
+  forms set to 10), so `effect` cleared the whole copy state across them and
+  `mov x5, x21; ldiapp x0, x1, [x2], #16; br x5` was admitted. A sample of
+  50,000 words in the class disassembles only to these five forms (17,203
+  valid words: `ldiapp` 6,219, `stilp` 6,227, `ldapp` 1,588, `stlp` 1,583,
+  `ldap` 1,586) or to undefined encodings (32,797), and every valid form's
+  printed operands and write-back match the fields (0 mismatches): Rt
+  (bits 4:0) and Rt2 (bits 20:16) are the two transfer registers, Rn
+  (bits 9:5) is the base (`sp` when 31), and write-back is `0000` in bits
+  15:12. The rule now returns `Effect::Registers`: a load writes Rt and Rt2
+  (`xzr` is no general register) and the base when it writes back; a store
+  writes memory (`store: true`), so its slots drop, and names only its
+  write-back base (a pre-index `stilp`). `store_sources` reads Rt and Rt2 for
+  the store half, so the scan refuses a store of x18/x21 or a copy of one;
+  an ordinary value is admitted. The fixtures
+  `branch-through-a-copy-after-an-ordered-pair-load`,
+  `branch-through-a-copy-after-an-ordered-pair-store`,
+  `branch-through-a-copy-after-a-load-acquire-pair`,
+  `branch-through-a-copy-after-a-load-acquire-rcpc-pair`,
+  `branch-through-a-copy-after-a-store-release-pair` and
+  `store-ordered-pair-arena-base-to-memory` are refused, while their
+  `-write`/`-writeback` forms (`ldiapp` through Rt or write-back,
+  `stilp` through write-back) overwrite the copy and are admitted.
+  `a_copy_survives_an_unrelated_load_or_store` adds seven surviving encodings
+  (`ldiapp` with and without write-back, a 32-bit `ldiapp`, `ldap`, `ldapp`,
+  `stilp`, `stlp`) and
+  eight overwriting ones (`ldiapp`/`ldap`/`ldapp` through Rt or Rt2,
+  `ldiapp` through write-back base, and `stilp` through write-back base);
+  the store tests add four refused `stilp`/`stlp` stores of x5 (each source
+  position) and admitted ordinary pair stores. The crosscheck reads a store's
+  two operands as stored values, clears the registers each write-back form
+  writes and drops the tracked spills, matching the scan.
+  `lfi-verify --selftest` holds **207 cases (57 admitted, 150 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=204 clean=58
+  forbidden=140 leaves=6 skipped=3 mismatched=0** (146 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins the class
+  mask and the nine fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2616,7 +2663,12 @@ Blocked:
   `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and
   their option variants) are decoded as writing Rd, Rn and, for a copy, Rs
   (no general-purpose register when a written field is 31) and as storing
-  memory (the set group reads its data source Rs), and the
+  memory (the set group reads its data source Rs), the ordered, acquire and
+  release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp` and FEAT_LSCP
+  `ldap`/`ldapp`/`stlp`) are decoded as writing both transfer registers and,
+  on a write-back form, the base (a store writes only its write-back base),
+  and as storing memory for the store half (both transfer registers are its
+  sources), and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the compare-and-branch forms,

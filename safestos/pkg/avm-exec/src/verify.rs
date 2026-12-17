@@ -1635,6 +1635,40 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Ordered, acquire and release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp`
+    // and FEAT_LSCP `ldap`/`ldapp`/`stlp`): the fixed bits give 0x9900_0800
+    // in mask 0xBFA0_8C00. Bit 30 selects the 32- or 64-bit form, bit 22
+    // selects load or store, bit 13 distinguishes the RCpc `ldapp` form,
+    // and bits 15:12 select post/pre-index writeback (0000) or a no-offset
+    // form (0001, 0101, 0111). Rt (bits 4:0) and Rt2 (bits 20:16) are the
+    // two transfer registers; Rn (bits 9:5) is the base. A load writes both
+    // transfer registers and, when bits 15:12 are zero, the base; a store
+    // writes memory and writes the base only in the pre-index form, so its
+    // slots drop. Register 31 in a load destination is `xzr`; a base of 31
+    // is `sp` and clears the slots when it writes back.
+    if word & 0xBFA0_8C00 == 0x9900_0800 {
+        let rt = (word & 0x1F) as u32;
+        let rt2 = ((word >> 16) & 0x1F) as u32;
+        let rn = ((word >> 5) & 0x1F) as u32;
+        let load = word & 0x0040_0000 != 0;
+        let writeback = (word >> 12) & 0xF == 0;
+        let mut mask = 0u32;
+        if load {
+            if rt != 31 {
+                mask |= 1 << rt;
+            }
+            if rt2 != 31 {
+                mask |= 1 << rt2;
+            }
+        }
+        if writeback {
+            mask |= 1 << rn;
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: !load,
+        });
+    }
     // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
     // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
     // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
@@ -1785,6 +1819,16 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
         && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
     {
         return Some((((word >> 16) & 0x1F) as usize, None));
+    }
+    // The store half of the ordered, acquire and release pair forms (`stilp`
+    // and `stlp`, FEAT_LRCPC3/FEAT_LSCP): the same mask selects the class, a
+    // clear bit 22 selects a store, and Rt (bits 4:0) and Rt2 (bits 20:16)
+    // are the two stored registers.
+    if word & 0xBFA0_8C00 == 0x9900_0800 && word & 0x0040_0000 == 0 {
+        return Some((
+            (word & 0x1F) as usize,
+            Some(((word >> 16) & 0x1F) as usize),
+        ));
     }
     // The memory-set forms (`setp`/`setm`/`sete`, `setgp`/`setgm`/`setge`
     // and their option variants, FEAT_MOPS) store the least significant byte
@@ -2576,6 +2620,13 @@ mod tests {
             // mov x5, x21; setp [x0]!, x1!, x5; setgp [x0]!, x1!, x5.
             vec![BTI_C, 0xAA15_03E5, 0x19C5_0420],
             vec![BTI_C, 0xAA15_03E5, 0x1DC5_0420],
+            // The ordered and acquire/release pair stores write both source
+            // registers: mov x5, x21; stilp x5, x0, [x0]; stilp x0, x5,
+            // [x0]; stlp x5, x0, [x0]; stlp x0, x5, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0xD900_1805],
+            vec![BTI_C, 0xAA15_03E5, 0xD905_1800],
+            vec![BTI_C, 0xAA15_03E5, 0xD900_5805],
+            vec![BTI_C, 0xAA15_03E5, 0xD905_5800],
             vec![BTI_C, 0xAA15_03E5, 0xC826_1C05],
             vec![BTI_C, 0xAA15_03E5, 0xC826_9C05],
             vec![BTI_C, 0xAA15_03E5, 0xF825_8007],
@@ -2648,6 +2699,8 @@ mod tests {
             0x5929_84A0,
             0x1901_0440,
             0x19C2_0420,
+            0xD901_1840,
+            0xD901_5840,
             0xD65F03C0,
         ];
         let doc = avce(
@@ -2877,7 +2930,9 @@ mod tests {
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
     /// compare-and-swap, an unprivileged atomic read-modify-write form, a
-    /// memory copy or memory set (FEAT_MOPS), a
+    /// memory copy or memory set (FEAT_MOPS), an ordered or acquire/release
+    /// pair form (FEAT_LRCPC3 `ldiapp`/`stilp`, FEAT_LSCP `ldap`/`ldapp`/
+    /// `stlp`), a
     /// data-processing (1 source) form, a min/max immediate (CSSC) form or a
     /// checked pointer add/subtract (`addpt`/`subpt`) between `mov x5, x21`
     /// and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
@@ -3140,6 +3195,13 @@ mod tests {
             0x19C2_8420,    // sete [x0]!, x1!, x2
             0x1DC2_0420,    // setgp [x0]!, x1!, x2
             0x19DF_0420,    // setp [x0]!, x1!, xzr (source is xzr)
+            0xD941_0840,    // ldiapp x0, x1, [x2], #16 (writes x0, x1, x2)
+            0xD941_1840,    // ldiapp x0, x1, [x2] (no writeback)
+            0x9941_1840,    // ldiapp w0, w1, [x2] (32-bit no writeback)
+            0xD941_5840,    // ldap x0, x1, [x2]
+            0xD941_7840,    // ldapp x0, x1, [x2]
+            0xD901_1840,    // stilp x0, x1, [x2]
+            0xD901_5840,    // stlp x0, x1, [x2]
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -3213,6 +3275,14 @@ mod tests {
             0x1945_0440,    // cpyfm [x0]!, [x5]!, x2!: Xs writes x5
             0x19C2_0425,    // setp [x5]!, x1!, x2: Xd writes x5
             0x19C2_04A0,    // setp [x0]!, x5!, x2: Xn writes x5
+            0xD941_0845,    // ldiapp x5, x1, [x2], #16: Rt writes x5
+            0xD945_0840,    // ldiapp x0, x5, [x2], #16: Rt2 writes x5
+            0xD941_08A0,    // ldiapp x0, x1, [x5], #16: write-back base writes x5
+            0xD941_5845,    // ldap x5, x1, [x2]: Rt writes x5
+            0xD945_5840,    // ldap x0, x5, [x2]: Rt2 writes x5
+            0xD941_7845,    // ldapp x5, x1, [x2]: Rt writes x5
+            0xD945_7840,    // ldapp x0, x5, [x2]: Rt2 writes x5
+            0xD901_08A0,    // stilp x0, x1, [x5, #-16]!: write-back base writes x5
             0xDAC0_0025,    // rbit x5, x1: writes the copy's register
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register

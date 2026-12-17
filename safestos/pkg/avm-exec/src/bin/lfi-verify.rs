@@ -1595,6 +1595,87 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("contains a store of x"),
         ),
         single(
+            "branch-through-a-copy-after-an-ordered-pair-load",
+            "aarch64",
+            // mov x5, x21; ldiapp x0, x1, [x2], #16; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD941_0840, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-ordered-pair-load-write",
+            "aarch64",
+            // mov x5, x21; ldiapp x5, x1, [x2], #16; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD941_0845, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-ordered-pair-load-writeback",
+            "aarch64",
+            // mov x5, x21; ldiapp x0, x1, [x5], #16; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD941_08A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-ordered-pair-store",
+            "aarch64",
+            // mov x5, x21; stilp x0, x1, [x2]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD901_1840, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-ordered-pair-store-writeback",
+            "aarch64",
+            // mov x5, x21; stilp x0, x1, [x5, #-16]!; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD901_08A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-load-acquire-pair",
+            "aarch64",
+            // mov x5, x21; ldap x0, x1, [x2]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD941_5840, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-load-acquire-rcpc-pair",
+            "aarch64",
+            // mov x5, x21; ldapp x0, x1, [x2]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD941_7840, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-store-release-pair",
+            "aarch64",
+            // mov x5, x21; stlp x0, x1, [x2]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD901_5840, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "store-ordered-pair-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stilp x5, x0, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xD900_1805],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "branch-through-a-copy-after-a-checked-pointer-add",
             "aarch64",
             // mov x5, x21; addpt x6, x1, x2 (writes x6, not x5); br x5

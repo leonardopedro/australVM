@@ -340,7 +340,7 @@ disassemble() {
             # value of that register, so the scan decodes them too and this
             # side; only the 64-bit `str`/`stur` through `sp` is a slot there,
             # which is why a narrowed store to `sp` is still read here.
-            store_word = (m == "str" || m == "stur" || m == "stp" || m == "stgp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
+            store_word = (m == "str" || m == "stur" || m == "stp" || m == "stgp" || m == "stilp" || m == "stlp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
             slot_store = slot_base && (m == "str" || m == "stur")
             if (store_word && !slot_store) {
                 # `stxr`/`stlxr` name a status register first and the stored
@@ -450,6 +450,53 @@ disassemble() {
                         if (base == "sp") { for (s in spill) delete spill[s] }
                         else delete copy[base]
                     }
+                }
+                tracked = 1
+            }
+            # Ordered, acquire and release pair forms (`ldiapp`/`stilp`,
+            # FEAT_LRCPC3, and `ldap`/`ldapp`/`stlp`, FEAT_LSCP): a load
+            # writes both transfer registers and, on the post-index form,
+            # its base; a store writes memory and, on the pre-index form,
+            # its base. The base is written back when the address carries
+            # `, #imm` after the closing bracket or a `!` on the bracket.
+            if (m == "ldiapp" || m == "ldap" || m == "ldapp") {
+                for (j = k + 1; j <= k + 2; j++) {
+                    dest = $j; sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                writeback = 0; base = ""
+                for (j = k + 3; j <= NF; j++) {
+                    if ($j ~ /^\[/) {
+                        b = $j
+                        sub(/^\[/, "", b); sub(/,/, "", b)
+                        sub(/\]!$/, "", b); sub(/\]$/, "", b)
+                        if (b ~ /^[xw][0-9]+$/) base = regof(b)
+                        else if (b == "sp") base = "sp"
+                    }
+                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                }
+                if (writeback) {
+                    if (base == "sp") { for (s in spill) delete spill[s] }
+                    else if (base != "") delete copy[base]
+                }
+                tracked = 1
+            }
+            if (m == "stilp" || m == "stlp") {
+                for (s in spill) delete spill[s]
+                writeback = 0; base = ""
+                for (j = k + 3; j <= NF; j++) {
+                    if ($j ~ /^\[/) {
+                        b = $j
+                        sub(/^\[/, "", b); sub(/,/, "", b)
+                        sub(/\]!$/, "", b); sub(/\]$/, "", b)
+                        if (b ~ /^[xw][0-9]+$/) base = regof(b)
+                        else if (b == "sp") base = "sp"
+                    }
+                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                }
+                if (writeback) {
+                    if (base == "sp") { for (s in spill) delete spill[s] }
+                    else if (base != "") delete copy[base]
                 }
                 tracked = 1
             }
