@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# One hundred and thirty-eight rows, each a property of the loop rather than of a model: a missing
+# One hundred and forty-one rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1790,6 +1790,8 @@ cmd_selftest() {
     local loop_while_if_let_ref="$fixtures/LoopWhileIfLet.aum"
     local loop_in_if_let_rust="$fixtures/LoopInIfLet.rs"
     local loop_in_if_let_ref="$fixtures/LoopInIfLet.aum"
+    local loop_in_else_let_rust="$fixtures/LoopInElseLet.rs"
+    local loop_in_else_let_ref="$fixtures/LoopInElseLet.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1872,6 +1874,8 @@ cmd_selftest() {
     [ -r "$loop_while_if_let_ref" ] || die 2 "missing fixture: $loop_while_if_let_ref"
     [ -r "$loop_in_if_let_rust" ] || die 2 "missing fixture: $loop_in_if_let_rust"
     [ -r "$loop_in_if_let_ref" ] || die 2 "missing fixture: $loop_in_if_let_ref"
+    [ -r "$loop_in_else_let_rust" ] || die 2 "missing fixture: $loop_in_else_let_rust"
+    [ -r "$loop_in_else_let_ref" ] || die 2 "missing fixture: $loop_in_else_let_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -2966,6 +2970,19 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 141. M3 behavioural gate for a `let` local inside a counted `for`
+        #      inside an `else` arm.
+        out=$("$SELF" behaviour --rust "$loop_in_else_let_rust" --austral "$loop_in_else_let_ref" --function sum_to \
+            --inputs "0;-1" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopInElseLet.rs: sum_to agrees on 2 input(s): 0 => 3; -1 => 0;'; then
+            st_ok "behaviour: a let local inside a counted for inside an else arm agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopInElseLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 81. M3 behavioural gate with both arms of the `if` inside the loop.
         out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
             --inputs "0;4" 2>&1)
@@ -3137,9 +3154,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134 and 136-137 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137 and 139-140 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134 and 136-137 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137 and 139-140 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -3879,6 +3896,32 @@ RS_EOF
                     printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v2 = (n > 1) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 139. M3 `rust-cps`: a `let` local inside a counted `for`
+                #      inside an `else` arm lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_in_else_let_rust" --austral "$loop_in_else_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInElseLet.rs: sum_to lowers to the same CPS body as .*LoopInElseLet.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = (v1 + n); skip; v1 = v3 } else { let v4 = 0; skip; let v5 = 2; skip; let v6 = v4; skip; while (v6 <= v5) { let v7 = 0; v7 = (n + 1); let v8 = (v1 + v7); skip; v1 = v8; v6 = (v6 + 1) } }; return v1'; then
+                    st_ok "rust-cps: a let local inside a counted for inside an else arm lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-in-else-let shape for LoopInElseLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 140. The loop-in-else-let control: a changed bound
+                #      (`0 to 1`) in the reference is a different CPS body.
+                sed 's/for i from 0 to 2 do/for i from 0 to 1 do/' "$loop_in_else_let_ref" > "$tmp/loop-in-else-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_in_else_let_rust" --austral "$tmp/loop-in-else-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopInElseLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = 1'; then
+                    st_ok "rust-cps control: a changed bound on a loop in an else arm is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = 1 in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
