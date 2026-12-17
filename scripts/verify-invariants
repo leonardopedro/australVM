@@ -5203,7 +5203,7 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-64-byte-store-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-64-byte-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0x3F00_0000 == 0x3D00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'word & 0x3F00_0400 == 0x3C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3F00_0000 == 0x3C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3E40_0000 == 0x2C40_0000 || word & 0x3E40_0000 == 0x2C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0x3F00_0000 == 0x1C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
@@ -5211,6 +5211,9 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-vector-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-vector-store-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pre-index-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pre-index-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0x9E00_0000 == 0x8400_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'store: word & 0x6000_0000 == 0x6000_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-sve-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

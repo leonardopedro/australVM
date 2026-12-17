@@ -727,6 +727,33 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-post-index-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x0], #16; br x5 (write-back writes x0, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_0400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pre-index-vector-store",
+            "aarch64",
+            // mov x5, x21; str q0, [x1, #16]!; br x5 (write-back writes x1, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x3C81_0C20, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pre-index-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x5, #16]!; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_0CA0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-vector-pair-load",
             "aarch64",
             // mov x5, x21; ldp q0, q1, [x0]; br x5

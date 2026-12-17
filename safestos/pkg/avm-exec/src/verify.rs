@@ -1083,8 +1083,11 @@ fn effect(word: u32) -> Option<Effect> {
         });
     }
     // Register forms (unscaled, post-index, pre-index, register offset):
-    // bit 10 is set only for the pre/post-index forms that write the base.
-    if word & 0x3F00_0400 == 0x3C00_0000 {
+    // bit 10 is set only for the post-index (bits 11:10 = 01) and pre-index
+    // (bits 11:10 = 11) forms that write the base, so the class mask leaves
+    // bit 10 out and the write-back mask reads it. The earlier mask kept
+    // bit 10 clear and missed both indexed forms.
+    if word & 0x3F00_0000 == 0x3C00_0000 {
         return Some(Effect::Registers {
             mask: if word & 0x0400 != 0 { 1 << rn } else { 0 },
             store: word & 0x0040_0000 == 0,
@@ -2610,6 +2613,10 @@ mod tests {
             0x3C80_8020,    // stur q0, [x1, #8]
             0x3CE1_6800,    // ldr q0, [x0, x1]
             0x3CA2_6820,    // str q0, [x1, x2]
+            0x3CC1_0400,    // ldr q0, [x0], #16 (post-index writes x0)
+            0x3C81_0C20,    // str q0, [x1, #16]! (pre-index writes x1)
+            0x7C41_0C03,    // ldr h3, [x0, #16]! (pre-index writes x0)
+            0x3C15_943A,    // str b26, [x1], #-167 (post-index writes x1)
             0x9C00_01A0,    // ldr q0, <literal>
             0xAD40_0400,    // ldp q0, q1, [x0]
             0xAD00_0420,    // stp q0, q1, [x1]
@@ -2782,6 +2789,8 @@ mod tests {
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
             0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
+            0x3CC1_0CA0,    // ldr q0, [x5, #16]!: write-back overwrites x5
+            0x3C81_0CA0,    // str q0, [x5, #16]!: write-back overwrites x5
             0xACC1_04A0,    // ldp q0, q1, [x5], #32: base counted as written
             0xAD81_04A0,    // stp q0, q1, [x5, #32]!: base counted as written
             0x0420_E3E5,    // cntb x5: writes the copy's register

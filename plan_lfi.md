@@ -506,6 +506,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1502,7 +1503,8 @@ Done (elevated, 2026-12-05):
   the authenticated loads (`ldraa`/`ldrab`), the acquire loads (`ldapr`/`ldaprb`/
   `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
   `tenter`/`tcancel`), the literal loads, the pair forms,
-  the SIMD/FP load/store forms, the SVE
+  the SIMD/FP load/store forms (every addressing form, including the pre- and
+  post-index forms), the SVE
   load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
   `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
   products, ZA array vector moves and `movt`),
@@ -1519,7 +1521,8 @@ Done (elevated, 2026-12-05):
   the authenticated loads into
   Rt, the acquire loads into Rt, or a copy
   of Rn for a zero-immediate address add; the pre-index authenticated load
-  writes its base back as well), so an unrelated load, store or
+  and the pre- or post-index SIMD/FP load or store write their base back as
+  well), so an unrelated load, store or
   SIMD/FP or SVE
   instruction no
   longer clears the state. What stays outside the pass: a value passed through an
@@ -2207,6 +2210,28 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (112 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the two masks and
   the five fixture names.
+- **L4 (indexed SIMD/FP loads and stores no longer clear a copy, 2026-12-16):**
+  the SIMD/FP load/store class with bit 24 clear (the unscaled, register
+  offset, post-index and pre-index forms) was matched with a mask that also
+  fixed bit 10 clear (`word & 0x3F00_0400 == 0x3C00_0000`), so the post-index
+  (`bits 11:10 = 01`) and pre-index (`bits 11:10 = 11`) forms fell outside the
+  decode and cleared the whole state. The class mask drops bit 10
+  (`word & 0x3F00_0000 == 0x3C00_0000`) and the existing write-back mask reads
+  it, so a post-index or pre-index SIMD/FP load or store writes its base (Rn,
+  bits 9:5) and no other general-purpose register. A sample of 20,000 class
+  words with bit 10 set disassembles only to `ldr`/`str` or undefined
+  encodings, and the write-back base read matches each mnemonic. The fixtures
+  `branch-through-a-copy-after-a-post-index-vector-load`,
+  `branch-through-a-copy-after-a-pre-index-vector-store` and
+  `branch-through-a-copy-after-a-pre-index-vector-load-write` are added (two
+  refused, one admitted when the write-back overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds four surviving indexed
+  encodings and two overwriting ones (pre- and post-index write-backs).
+  `lfi-verify --selftest` holds **152 cases (34 admitted, 118 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=149 clean=35 forbidden=112
+  leaves=2 skipped=3 mismatched=0** (114 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  three fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
