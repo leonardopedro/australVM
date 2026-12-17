@@ -705,6 +705,42 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-signed-word-unprivileged-acquire-load",
+            "aarch64",
+            // mov x5, x21; ldapursb w6, [x0, #1]; br x5 (Wt writes w6)
+            &[BTI_C, 0xAA15_03E5, 0x19C0_1006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-signed-word-unprivileged-acquire-load-write",
+            "aarch64",
+            // mov x5, x21; ldapursb w5, [x0, #1]; br x5 (Wt overwrites w5)
+            &[BTI_C, 0xAA15_03E5, 0x19C0_1005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-signed-halfword-unprivileged-acquire-load",
+            "aarch64",
+            // mov x5, x21; ldapursh w6, [x0, #2]; br x5 (Wt writes w6)
+            &[BTI_C, 0xAA15_03E5, 0x59C0_2006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-signed-halfword-unprivileged-acquire-load-write",
+            "aarch64",
+            // mov x5, x21; ldapursh w5, [x0, #2]; br x5 (Wt overwrites w5)
+            &[BTI_C, 0xAA15_03E5, 0x59C0_2005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-64-byte-store",
             "aarch64",
             // mov x5, x21; st64b x8, [x1]; br x5 (block x8..x15)

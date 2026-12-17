@@ -1546,8 +1546,11 @@ fn effect(word: u32) -> Option<Effect> {
     // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
     // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
     // register and store to memory. The unprivileged bit (bit 24) keeps their
-    // class distinct from the unscaled load/store forms above.
-    if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000) {
+    // class distinct from the unscaled load/store forms above. The bit-22
+    // opcode field splits the signed loads into the 64-bit destination class
+    // (`0x1980_0000`) and the 32-bit `ldapursb`/`ldapursh` class
+    // (`0x19C0_0000`), whose destination is the W register in bits 4:0.
+    if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000 | 0x19C0_0000) {
         return Some(if rt == 31 {
             Effect::Inert
         } else {
@@ -2729,6 +2732,8 @@ mod tests {
             0x1980_1006,    // ldapursb x6, [x0, #1]
             0x5980_2006,    // ldapursh x6, [x0, #2]
             0x9980_4006,    // ldapursw x6, [x0, #4]
+            0x19C0_1006,    // ldapursb w6, [x0, #1]
+            0x59C0_2006,    // ldapursh w6, [x0, #2]
             0xD900_8020,    // stlur x0, [x1, #8]
             0x9900_8020,    // stlur w0, [x1, #8]
             0x1900_1020,    // stlurb w0, [x1, #1]
@@ -2949,6 +2954,8 @@ mod tests {
             0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
             0xD940_8005,    // ldapur x5, [x0, #8]: writes the copy's register
             0x9980_4005,    // ldapursw x5, [x0, #4]: writes the copy's register
+            0x19C0_1005,    // ldapursb w5, [x0, #1]: writes the copy's register
+            0x59C0_2005,    // ldapursh w5, [x0, #2]: writes the copy's register
             0xF825_B028,    // st64bv x5, x8, [x1]: status writes the copy's register
             0xF825_A028,    // st64bv0 x5, x8, [x1]: status writes the copy's register
             0xF83F_D005,    // ld64b x5, [x0]: writes the copy's register

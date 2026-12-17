@@ -5193,10 +5193,14 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"branch-through-a-copy-after-a-memory-tag-load-multiple"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-memory-tag-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'if (tag_class == 1 || tag_class == 3) && tag_mode == 0 {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
-        && grep -q 'matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000 | 0x19C0_0000)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-unprivileged-acquire-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-unprivileged-release-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-unprivileged-acquire-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-word-unprivileged-acquire-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-word-unprivileged-acquire-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-halfword-unprivileged-acquire-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-halfword-unprivileged-acquire-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0xFFE0_CC00 == 0xF820_C000 && (word >> 12) & 0xF == 0xD' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-64-byte-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-64-byte-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

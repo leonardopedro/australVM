@@ -390,7 +390,9 @@ disassemble() {
             # writes back or is a pair); a store writes its write-back base
             # and drops every tracked spill, because a store through another
             # base can alias a slot. The mnemonics below are the classes the
-            # scan decode matches.
+            # scan decode matches. The signed 32-bit `ldapursb`/`ldapursh`
+            # forms print a `w` destination, which `regof` maps to the same x
+            # register.
             # SVE loads and stores (the scan decodes the whole SVE memory
             # space as writing no general register; the store forms drop the
             # tracked spills like any other store). `ldr`/`str` already cover
