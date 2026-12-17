@@ -509,6 +509,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1508,7 +1509,7 @@ Done (elevated, 2026-12-05):
   the SIMD/FP load/store forms (every addressing form, including the pre- and
   post-index forms), the advanced SIMD structure load/store forms (`ld1`-`ld4`,
   `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`), the tagged add/subtract forms
-  (`addg`/`subg`), the SVE
+  (`addg`/`subg`), the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`), the SVE
   load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
   `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
   products, ZA array vector moves and `movt`),
@@ -1522,7 +1523,7 @@ Done (elevated, 2026-12-05):
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
   scalar forms, the add/subtract-with-carry forms, the tagged add/subtract
-  forms, the `movt` GPR transfer,
+  forms, the tag arithmetic forms, the `movt` GPR transfer,
   the authenticated loads into
   Rt, the acquire loads into Rt, or a copy
   of Rn for a zero-immediate address add; the pre-index authenticated load
@@ -2283,6 +2284,30 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (117 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the new mask and the
   two fixture names.
+- **L4 (tag arithmetic forms no longer clear a copy, 2026-12-17):**
+  the MTE tag arithmetic class (`subp`/`subps`, `irg`, `gmi`) was
+  undecoded, so every form cleared the whole state and laundered a copy across
+  it. `effect` now decodes the class (fixed bits 0xDFE0_E800 == 0x9AC0_0000;
+  bit 12 and bit 10 select the operation, bit 29 is the flag-setting S bit for
+  `subp`/`subps`, and the destination is in bits 4:0) as writing the
+  destination, with register 31 as `xzr` in `subp`/`subps`/`gmi` (so a
+  destination of 31 writes no general-purpose register, and `subps Rd=xzr` is
+  the `cmpp` alias) and as `sp` in `irg` (writing it drops the tracked slots).
+  A sample of 20,000 words in each of the four bit-12/bit-10 classes
+  disassembles only to these forms (or `.inst` for the invalid combinations),
+  with the printed destination matching bits 4:0 on every valid form. The
+  fixtures `branch-through-a-copy-after-an-irg` and
+  `branch-through-a-copy-after-a-subp-write` are added (one refused, one
+  admitted when the destination overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds eight surviving encodings
+  and four overwriting ones. The crosscheck treats `subp`/`subps`/`irg`/`gmi`
+  as writing only their destination, treats `cmpp` as writing flags only, and
+  drops the spills when `irg` writes `sp`. `lfi-verify --selftest` holds
+  **161 cases (39 admitted, 122 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=158 clean=40 forbidden=116
+  leaves=2 skipped=3 mismatched=0** (118 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2301,8 +2326,10 @@ Blocked:
   the non-memory SVE scalar forms are decoded as writing bits 4:0 or
   copying a zero-immediate address source, the non-memory SVE vector and
   predicate forms are decoded as writing no general-purpose register, the
-  add/subtract-with-carry forms and the tagged add/subtract forms
-  (`addg`/`subg`) are decoded as writing bits 4:0, and the
+  add/subtract-with-carry forms, the tagged add/subtract forms (`addg`/`subg`)
+  and the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) are decoded as
+  writing bits 4:0, with register 31 as `xzr` in `subp`/`subps`/`gmi` (which
+  writes no general-purpose register) and as `sp` in `irg`, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the flag-manipulation forms and

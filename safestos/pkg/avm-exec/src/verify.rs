@@ -972,6 +972,34 @@ fn effect(word: u32) -> Option<Effect> {
     if word & 0xFFC0_C000 == 0x9180_0000 || word & 0xFFC0_C000 == 0xD180_0000 {
         return Some(Effect::Writes { dst });
     }
+    // Tagged tag-arithmetic (`subp`/`subps`, `irg`, `gmi`; FEAT_MTE): the
+    // class fixed bits 0xDFE0_E800 give 0x9AC0_0000 (bit 12 and bit 10 select
+    // the operation, bit 29 is the flag-setting S bit for `subp`/`subps`).
+    // `subp`/`subps` write bits 4:0, where register 31 is `xzr` (the `subps`
+    // spelling with `Rd=xzr` disassembles as `cmpp` and writes only flags);
+    // `irg` writes bits 4:0, where register 31 is `sp`; `gmi` writes bits 4:0,
+    // where register 31 is `xzr`. A sample of 20,000 words in each of the
+    // four bit-12/bit-10 classes disassembles only to these forms, with the
+    // printed destination matching bits 4:0 on every valid form and every
+    // other combination an undefined encoding.
+    if word & 0xDFE0_E800 == 0x9AC0_0000 {
+        let op = ((word >> 12) & 1, (word >> 10) & 1);
+        let sets_flags = word & 0x2000_0000 != 0;
+        return match op {
+            (0, 0) => Some(if dst == 31 {
+                Effect::Inert
+            } else {
+                Effect::Writes { dst }
+            }),
+            (1, 0) if !sets_flags => Some(Effect::Writes { dst }),
+            (1, 1) if !sets_flags => Some(if dst == 31 {
+                Effect::Inert
+            } else {
+                Effect::Writes { dst }
+            }),
+            _ => None,
+        };
+    }
     // Exception generation: `svc`/`hvc`/`smc` are refused by the scan, and
     // every other word of this class (`brk`, `hlt`, `dcps1`-`dcps3`,
     // `tenter`, `tcancel` and the undefined encodings between them) writes no
@@ -2616,6 +2644,14 @@ mod tests {
             0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
             0xD960_0006,    // ldg x6, [x0]
             0xD9E0_0006,    // ldgm x6, [x0]
+            0x9AC1_0006,    // subp x6, x0, x1
+            0xBAC1_0006,    // subps x6, x0, x1
+            0x9AC1_001F,    // subp xzr, x0, x1 (writes no general register)
+            0xBAC1_001F,    // cmpp x0, x1 (writes flags only)
+            0x9AC1_1006,    // irg x6, x0, x1
+            0x9AC1_101F,    // irg sp, x0, x1 (writes sp, not a copy)
+            0x9AC1_1406,    // gmi x6, x0, x1
+            0x9AC1_141F,    // gmi xzr, x0, x1 (writes no general register)
             0xD940_8006,    // ldapur x6, [x0, #8]
             0x9940_8006,    // ldapur w6, [x0, #8]
             0x1940_1006,    // ldapurb w6, [x0, #1]
@@ -2803,6 +2839,10 @@ mod tests {
         for word in [
             0x9181_0805u32, // addg x5, x0, #16, #2: writes the copy's register
             0xD181_0805,    // subg x5, x0, #16, #2: writes the copy's register
+            0x9AC1_0005,    // subp x5, x0, x1: writes the copy's register
+            0xBAC1_0005,    // subps x5, x0, x1: writes the copy's register
+            0x9AC1_1005,    // irg x5, x0, x1: writes the copy's register
+            0x9AC1_1405,    // gmi x5, x0, x1: writes the copy's register
             0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)

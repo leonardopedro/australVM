@@ -580,6 +580,17 @@ disassemble() {
                 else if (dest == "sp") { for (s in spill) delete spill[s] }
                 tracked = 1
             }
+            # Tagged tag-arithmetic (`subp`/`subps`/`irg`/`gmi`, FEAT_MTE) write
+            # only their destination; register 31 is `sp` in `irg` (which drops
+            # every tracked spill) and `xzr` in the others, and `subps Rd=xzr`
+            # disassembles as `cmpp`, which writes flags only.
+            if (m == "subp" || m == "subps" || m == "irg" || m == "gmi") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
+            if (m == "cmpp") tracked = 1
             # Conditional compare (`ccmp`/`ccmn`) and the flag-manipulation
             # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
             # stays live across them.
