@@ -1,0 +1,16 @@
+module body LoopInElse is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        if n > 0 then
+            total := (1: Int64);
+        else
+            for i from 0 to 2 do
+                total := total + n;
+            end for;
+        end if;
+        return total;
+    end;
+    function main(): Int64 is
+        return sum_to(0);
+    end;
+end module body.

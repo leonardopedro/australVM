@@ -1,0 +1,18 @@
+module body LoopWhileIfLet is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 5 do
+            if i > 2 then
+                let add: Int64 := n + 1;
+                total := total + add;
+            else
+                total := total + 1;
+            end if;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4);
+    end;
+end module body.

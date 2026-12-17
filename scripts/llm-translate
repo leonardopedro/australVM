@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# Seventy-four rows, each a property of the loop rather than of a model: a missing
+# One hundred and forty-four rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1694,8 +1694,21 @@ cmd_behaviour() {
 # `run --inputs` also passes the behavioural gate), and a `Bool` parameter and
 # return in the behavioural gate (a non-boolean token refused by name), and the
 # MIR reader counting `bool` parameters and returns (a `u8` parameter refused,
-# and a Bool reference verified through `run` at the CPS lowering), and the
-# MIR reader admitting a Bool literal on a bool place.
+# and a Bool reference verified through `run` at the CPS lowering), the
+# MIR reader admitting a Bool literal on a bool place, and the statement `if`
+# of `BoolPick` lowering to the compiler's `if` statement at the CPS lowering, and
+# a counted `for` nested inside another counted `for` (the CPS lowering agrees,
+# a changed inner bound is refused, and the behavioural gate agrees), and two
+# counted `for` loops in sequence (the lowering, a changed bound control, and
+# the behavioural gate), and an `if` inside the inner loop of a nested counted
+# `for` (the lowering, a changed condition control, and the behavioural gate),
+# a counted `for` inside an `if` arm (the lowering, a changed bound control, and
+# the behavioural gate), and a Bool `&&` condition in an `if`/`else` inside a
+# counted loop (the lowering, a changed condition control, and the behavioural
+# gate), and a `let` local inside a counted loop (the lowering, a changed bound
+# control, and the behavioural gate), and a counted loop inside an `else` arm
+# (the same three), and two `if` statements in sequence inside a counted loop
+# (the same three), and a counted loop whose start is not zero (the same three).
 
 SELFTEST_FAIL=0
 
@@ -1739,6 +1752,53 @@ cmd_selftest() {
     local loop_excl_var_rust="$fixtures/LoopExclusiveVar.rs"
     local loop_bound_rust="$fixtures/LoopBound.rs"
     local loop_bound_ref="$fixtures/LoopBound.aum"
+    local loop_if_rust="$fixtures/LoopIf.rs"
+    local loop_if_ref="$fixtures/LoopIf.aum"
+    local loop_if_else_rust="$fixtures/LoopIfElse.rs"
+    local loop_if_else_ref="$fixtures/LoopIfElse.aum"
+    local nested_loop_rust="$fixtures/NestedLoop.rs"
+    local nested_loop_ref="$fixtures/NestedLoop.aum"
+    local seq_loop_rust="$fixtures/SequentialLoop.rs"
+    local seq_loop_ref="$fixtures/SequentialLoop.aum"
+    local nested_if_rust="$fixtures/NestedLoopIf.rs"
+    local nested_if_ref="$fixtures/NestedLoopIf.aum"
+    local loop_in_if_rust="$fixtures/LoopInIf.rs"
+    local loop_in_if_ref="$fixtures/LoopInIf.aum"
+    local loop_bool_if_rust="$fixtures/LoopBoolIf.rs"
+    local loop_bool_if_ref="$fixtures/LoopBoolIf.aum"
+    local loop_let_rust="$fixtures/LoopLet.rs"
+    local loop_let_ref="$fixtures/LoopLet.aum"
+    local loop_else_rust="$fixtures/LoopInElse.rs"
+    local loop_else_ref="$fixtures/LoopInElse.aum"
+    local loop_two_if_rust="$fixtures/LoopTwoIf.rs"
+    local loop_two_if_ref="$fixtures/LoopTwoIf.aum"
+    local loop_start_rust="$fixtures/LoopStart.rs"
+    local loop_start_ref="$fixtures/LoopStart.aum"
+    local loop_while_if_rust="$fixtures/LoopWhileIf.rs"
+    local loop_while_if_ref="$fixtures/LoopWhileIf.aum"
+    local loop_if_let_rust="$fixtures/LoopIfLet.rs"
+    local loop_if_let_ref="$fixtures/LoopIfLet.aum"
+    local loop_if_let_arm_rust="$fixtures/LoopIfLetArm.rs"
+    local loop_if_let_arm_ref="$fixtures/LoopIfLetArm.aum"
+    local loop_else_let_rust="$fixtures/LoopElseLet.rs"
+    local loop_else_let_ref="$fixtures/LoopElseLet.aum"
+    local loop_two_let_rust="$fixtures/LoopTwoLet.rs"
+    local loop_two_let_ref="$fixtures/LoopTwoLet.aum"
+    local loop_nested_if_let_rust="$fixtures/LoopNestedIfLet.rs"
+    local loop_nested_if_let_ref="$fixtures/LoopNestedIfLet.aum"
+    local loop_while_if_let_rust="$fixtures/LoopWhileIfLet.rs"
+    local loop_while_if_let_ref="$fixtures/LoopWhileIfLet.aum"
+    local loop_in_if_let_rust="$fixtures/LoopInIfLet.rs"
+    local loop_in_if_let_ref="$fixtures/LoopInIfLet.aum"
+    local loop_in_else_let_rust="$fixtures/LoopInElseLet.rs"
+    local loop_in_else_let_ref="$fixtures/LoopInElseLet.aum"
+    local loop_if_two_let_rust="$fixtures/LoopIfTwoLet.rs"
+    local loop_if_two_let_ref="$fixtures/LoopIfTwoLet.aum"
+    local bool_and_rust="$fixtures/BoolAnd.rs"
+    local bool_or_rust="$fixtures/BoolOr.rs"
+    local bool_not_rust="$fixtures/BoolNot.rs"
+    local bool_mixed_rust="$fixtures/BoolMixed.rs"
+    local bool_ops_ref="$fixtures/BoolOps.aum"
     local bool_pick_rust="$fixtures/BoolPick.rs"
     local bool_pick_ref="$fixtures/BoolPick.aum"
     local bool_lit_rust="$fixtures/BoolLit.rs"
@@ -1778,6 +1838,53 @@ cmd_selftest() {
     [ -r "$loop_for_rust" ] || die 2 "missing fixture: $loop_for_rust"
     [ -r "$loop_while_rust" ] || die 2 "missing fixture: $loop_while_rust"
     [ -r "$loop_ref" ] || die 2 "missing fixture: $loop_ref"
+    [ -r "$loop_if_rust" ] || die 2 "missing fixture: $loop_if_rust"
+    [ -r "$loop_if_ref" ] || die 2 "missing fixture: $loop_if_ref"
+    [ -r "$loop_if_else_rust" ] || die 2 "missing fixture: $loop_if_else_rust"
+    [ -r "$loop_if_else_ref" ] || die 2 "missing fixture: $loop_if_else_ref"
+    [ -r "$nested_loop_rust" ] || die 2 "missing fixture: $nested_loop_rust"
+    [ -r "$nested_loop_ref" ] || die 2 "missing fixture: $nested_loop_ref"
+    [ -r "$seq_loop_rust" ] || die 2 "missing fixture: $seq_loop_rust"
+    [ -r "$seq_loop_ref" ] || die 2 "missing fixture: $seq_loop_ref"
+    [ -r "$nested_if_rust" ] || die 2 "missing fixture: $nested_if_rust"
+    [ -r "$nested_if_ref" ] || die 2 "missing fixture: $nested_if_ref"
+    [ -r "$loop_in_if_rust" ] || die 2 "missing fixture: $loop_in_if_rust"
+    [ -r "$loop_in_if_ref" ] || die 2 "missing fixture: $loop_in_if_ref"
+    [ -r "$loop_bool_if_rust" ] || die 2 "missing fixture: $loop_bool_if_rust"
+    [ -r "$loop_bool_if_ref" ] || die 2 "missing fixture: $loop_bool_if_ref"
+    [ -r "$loop_let_rust" ] || die 2 "missing fixture: $loop_let_rust"
+    [ -r "$loop_let_ref" ] || die 2 "missing fixture: $loop_let_ref"
+    [ -r "$loop_else_rust" ] || die 2 "missing fixture: $loop_else_rust"
+    [ -r "$loop_else_ref" ] || die 2 "missing fixture: $loop_else_ref"
+    [ -r "$loop_two_if_rust" ] || die 2 "missing fixture: $loop_two_if_rust"
+    [ -r "$loop_two_if_ref" ] || die 2 "missing fixture: $loop_two_if_ref"
+    [ -r "$loop_start_rust" ] || die 2 "missing fixture: $loop_start_rust"
+    [ -r "$loop_start_ref" ] || die 2 "missing fixture: $loop_start_ref"
+    [ -r "$loop_while_if_rust" ] || die 2 "missing fixture: $loop_while_if_rust"
+    [ -r "$loop_while_if_ref" ] || die 2 "missing fixture: $loop_while_if_ref"
+    [ -r "$loop_if_let_rust" ] || die 2 "missing fixture: $loop_if_let_rust"
+    [ -r "$loop_if_let_ref" ] || die 2 "missing fixture: $loop_if_let_ref"
+    [ -r "$loop_if_let_arm_rust" ] || die 2 "missing fixture: $loop_if_let_arm_rust"
+    [ -r "$loop_if_let_arm_ref" ] || die 2 "missing fixture: $loop_if_let_arm_ref"
+    [ -r "$loop_else_let_rust" ] || die 2 "missing fixture: $loop_else_let_rust"
+    [ -r "$loop_else_let_ref" ] || die 2 "missing fixture: $loop_else_let_ref"
+    [ -r "$loop_two_let_rust" ] || die 2 "missing fixture: $loop_two_let_rust"
+    [ -r "$loop_two_let_ref" ] || die 2 "missing fixture: $loop_two_let_ref"
+    [ -r "$loop_nested_if_let_rust" ] || die 2 "missing fixture: $loop_nested_if_let_rust"
+    [ -r "$loop_nested_if_let_ref" ] || die 2 "missing fixture: $loop_nested_if_let_ref"
+    [ -r "$loop_while_if_let_rust" ] || die 2 "missing fixture: $loop_while_if_let_rust"
+    [ -r "$loop_while_if_let_ref" ] || die 2 "missing fixture: $loop_while_if_let_ref"
+    [ -r "$loop_in_if_let_rust" ] || die 2 "missing fixture: $loop_in_if_let_rust"
+    [ -r "$loop_in_if_let_ref" ] || die 2 "missing fixture: $loop_in_if_let_ref"
+    [ -r "$loop_in_else_let_rust" ] || die 2 "missing fixture: $loop_in_else_let_rust"
+    [ -r "$loop_in_else_let_ref" ] || die 2 "missing fixture: $loop_in_else_let_ref"
+    [ -r "$loop_if_two_let_rust" ] || die 2 "missing fixture: $loop_if_two_let_rust"
+    [ -r "$loop_if_two_let_ref" ] || die 2 "missing fixture: $loop_if_two_let_ref"
+    [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
+    [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
+    [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
+    [ -r "$bool_mixed_rust" ] || die 2 "missing fixture: $bool_mixed_rust"
+    [ -r "$bool_ops_ref" ] || die 2 "missing fixture: $bool_ops_ref"
 
     local oracle=${DNX_VERIFY:-}
     if [ -z "$oracle" ]; then
@@ -2628,6 +2735,283 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 80. M3 behavioural gate with an `if` inside the loop body: both sides
+        #     take the same branch on every iteration.
+        out=$("$SELF" behaviour --rust "$loop_if_rust" --austral "$loop_if_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIf.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 16;'; then
+            st_ok "behaviour: a loop body with an if agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 87. Behavioural gate with Bool operators: each input picks a branch
+        #     and the output prints as `true`/`false` on both sides.
+        out=$("$SELF" behaviour --rust "$bool_mixed_rust" --austral "$bool_ops_ref" --function mixed \
+            --inputs "true true true;true false false;false true true;false false false" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*BoolMixed.rs: mixed agrees on 4 input(s): true true true => false; true false false => false; false true true => false; false false false => true;'; then
+            st_ok "behaviour: a Bool expression with && || ! agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the four outputs for BoolMixed (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 90. M3 behavioural gate for a nested counted loop: both sides run the
+        #     inner loop inside the outer loop.
+        out=$("$SELF" behaviour --rust "$nested_loop_rust" --austral "$nested_loop_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*NestedLoop.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 120;'; then
+            st_ok "behaviour: a nested counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for NestedLoop (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 93. M3 behavioural gate for two sequential counted loops.
+        out=$("$SELF" behaviour --rust "$seq_loop_rust" --austral "$seq_loop_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*SequentialLoop.rs: sum_to agrees on 2 input(s): 0 => 5; 4 => 17;'; then
+            st_ok "behaviour: two sequential counted loops agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for SequentialLoop (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 96. M3 behavioural gate for an `if` inside the inner loop of a nested loop.
+        out=$("$SELF" behaviour --rust "$nested_if_rust" --austral "$nested_if_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*NestedLoopIf.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 24;'; then
+            st_ok "behaviour: an if inside the inner loop of a nested counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for NestedLoopIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 99. M3 behavioural gate for a counted loop inside an `if` arm.
+        out=$("$SELF" behaviour --rust "$loop_in_if_rust" --austral "$loop_in_if_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopInIf.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 12;'; then
+            st_ok "behaviour: a counted loop inside an if arm agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopInIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 102. M3 behavioural gate for a Bool `&&` condition in an `if`/`else`
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_bool_if_rust" --austral "$loop_bool_if_ref" --function sum_to \
+            --inputs "0;4;20" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopBoolIf.rs: sum_to agrees on 3 input(s): 0 => 3; 4 => 12; 20 => 3;'; then
+            st_ok "behaviour: a Bool && condition in an if/else inside a loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the three outputs for LoopBoolIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 105. M3 behavioural gate for a `let` local inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_let_rust" --austral "$loop_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopLet.rs: sum_to agrees on 2 input(s): 0 => 3; 4 => 15;'; then
+            st_ok "behaviour: a let local inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 108. M3 behavioural gate for a counted loop inside an `else` arm.
+        out=$("$SELF" behaviour --rust "$loop_else_rust" --austral "$loop_else_ref" --function sum_to \
+            --inputs "-2;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopInElse.rs: sum_to agrees on 2 input(s): -2 => -6; 4 => 1;'; then
+            st_ok "behaviour: a counted loop inside an else arm agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopInElse (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 111. M3 behavioural gate for two `if` statements inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_two_if_rust" --austral "$loop_two_if_ref" --function sum_to \
+            --inputs "0;1;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopTwoIf.rs: sum_to agrees on 3 input(s): 0 => 0; 1 => 3; 4 => 15;'; then
+            st_ok "behaviour: two if statements in sequence inside a counted loop agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the three outputs for LoopTwoIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 114. M3 behavioural gate for a counted loop whose start is not zero.
+        out=$("$SELF" behaviour --rust "$loop_start_rust" --austral "$loop_start_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopStart.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 12;'; then
+            st_ok "behaviour: a counted loop whose start is not zero agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopStart (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 117. M3 behavioural gate for an `if`/`else` inside a bounded `while` loop.
+        out=$("$SELF" behaviour --rust "$loop_while_if_rust" --austral "$loop_while_if_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIf.rs: sum_to agrees on 2 input(s): 0 => 6; 4 => 14;'; then
+            st_ok "behaviour: an if/else inside a bounded while loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileIf (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 120. M3 behavioural gate for a `let` local inside an `if` arm inside
+        #      a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_if_let_rust" --austral "$loop_if_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLet.rs: sum_to agrees on 2 input(s): 0 => 4; 4 => 12;'; then
+            st_ok "behaviour: a let local inside an if arm inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIfLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 123. M3 behavioural gate for a `let` local inside a one-armed `if`
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_if_let_arm_rust" --austral "$loop_if_let_arm_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLetArm.rs: sum_to agrees on 2 input(s): 0 => 2; 4 => 10;'; then
+            st_ok "behaviour: a let local inside a one-armed if inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIfLetArm (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 126. M3 behavioural gate for a `let` local inside an `else` arm
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_else_let_rust" --austral "$loop_else_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopElseLet.rs: sum_to agrees on 2 input(s): 0 => 2; 4 => 18;'; then
+            st_ok "behaviour: a let local inside an else arm inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopElseLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 129. M3 behavioural gate for a second `let` local that uses the first
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_two_let_rust" --austral "$loop_two_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopTwoLet.rs: sum_to agrees on 2 input(s): 0 => 4; 4 => 36;'; then
+            st_ok "behaviour: a second let local that uses the first inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopTwoLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 132. M3 behavioural gate for a `let` local inside an `if` nested in an
+        #      `if` inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_nested_if_let_rust" --austral "$loop_nested_if_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopNestedIfLet.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 10;'; then
+            st_ok "behaviour: a let local inside an if nested in an if inside a counted loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopNestedIfLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 135. M3 behavioural gate for a `let` local inside an `if` inside a
+        #      bounded `while` loop.
+        out=$("$SELF" behaviour --rust "$loop_while_if_let_rust" --austral "$loop_while_if_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIfLet.rs: sum_to agrees on 2 input(s): 0 => 6; 4 => 18;'; then
+            st_ok "behaviour: a let local inside an if inside a bounded while loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileIfLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 138. M3 behavioural gate for a `let` local inside a counted `for`
+        #      inside an `if` arm.
+        out=$("$SELF" behaviour --rust "$loop_in_if_let_rust" --austral "$loop_in_if_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopInIfLet.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 15;'; then
+            st_ok "behaviour: a let local inside a counted for inside an if arm agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopInIfLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 141. M3 behavioural gate for a `let` local inside a counted `for`
+        #      inside an `else` arm.
+        out=$("$SELF" behaviour --rust "$loop_in_else_let_rust" --austral "$loop_in_else_let_ref" --function sum_to \
+            --inputs "0;-1" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopInElseLet.rs: sum_to agrees on 2 input(s): 0 => 3; -1 => 0;'; then
+            st_ok "behaviour: a let local inside a counted for inside an else arm agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopInElseLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 144. M3 behavioural gate for two `let` locals inside an `if` arm
+        #      inside a counted loop.
+        out=$("$SELF" behaviour --rust "$loop_if_two_let_rust" --austral "$loop_if_two_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIfTwoLet.rs: sum_to agrees on 2 input(s): 0 => 2; 4 => 26;'; then
+            st_ok "behaviour: two let locals inside an if arm in a counted loop agree on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIfTwoLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 81. M3 behavioural gate with both arms of the `if` inside the loop.
+        out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopIfElse.rs: sum_to agrees on 2 input(s): 0 => 6; 4 => 22;'; then
+            st_ok "behaviour: a loop body with an if/else agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopIfElse (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 66. The `Index` parameter control: a negative value is refused before
         #     either side is built, naming the parameter and the rule.
         out=$("$SELF" behaviour --rust "$loop_bound_rust" --austral "$loop_bound_ref" --function sum_to \
@@ -2787,9 +3171,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140 and 142-143 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140 and 142-143 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -2858,6 +3242,741 @@ BEH_EOF
                     st_ok "rust-cps control: a changed operator is a different CPS body, with both shown"
                 else
                     st_no "rust-cps control: expected exit 1 naming return (x - y) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 75. A statement `if` whose arms return: both sides print the
+                #     compiler's `if` statement, not `__if_expr` (BoolPick).
+                out=$("$SELF" rust-cps --rust "$bool_pick_rust" --austral "$bool_pick_ref" --function pick 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolPick.rs: pick lowers to the same CPS body as .*BoolPick.aum: let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) }'; then
+                    st_ok "rust-cps: a statement if whose arms return lowers to the compiler's if statement"
+                elif printf '%s' "$out" | grep -q 'rust:.*return __if_expr(flag, (x > 0), (y < 0))'; then
+                    st_gap "row 75 not made: this logos rust-cps lowers a statement if to __if_expr, not the compiler's if statement"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming let v1 = flag; skip; if v1 { return (x > 0) } else { return (y < 0) } (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 76. M3 `rust-cps`: an `if` (no `else`) inside a counted loop
+                #     body lowers to the compiler's `if` statement with `skip`.
+                out=$("$SELF" rust-cps --rust "$loop_if_rust" --austral "$loop_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIf.rs: sum_to lowers to the same CPS body as .*LoopIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 9; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { skip }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: an if inside a counted loop lowers to the compiler's if statement (else skip)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 76 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop if shape for LoopIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 77. M3 `rust-cps`: an `if`/`else` inside a counted loop body.
+                out=$("$SELF" rust-cps --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfElse.rs: sum_to lowers to the same CPS body as .*LoopIfElse.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 9; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: an if/else inside a counted loop lowers to the compiler's if/else statement"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 77 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop if/else shape for LoopIfElse.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 78. The loop-if control: a changed comparison in the Austral
+                #     reference (`i >= 5`) is a different CPS body.
+                sed 's/if i > 5 then/if i >= 5 then/' "$loop_if_ref" > "$tmp/loop-if-ge.aum"
+                out=$("$SELF" rust-cps --rust "$loop_if_rust" --austral "$tmp/loop-if-ge.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 5)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 >= 5)'; then
+                    st_ok "rust-cps control: a changed comparison in a loop if is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 78 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming (v4 >= 5) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 79. The loop-if refusal: `else if` inside a loop body is
+                #     refused by name, not lowered as one nested `if`.
+                cat > "$tmp/loop-else-if.rs" <<'RS_EOF'
+pub fn sum_to(n: i64) -> i64 {
+    let mut total: i64 = 0;
+    for i in 0..=9 {
+        if i > 5 {
+            total = total + n;
+        } else if i < 2 {
+            total = total + 1;
+        }
+    }
+    total
+}
+RS_EOF
+                out=$("$SELF" rust-cps --rust "$tmp/loop-else-if.rs" --austral "$loop_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`else if` inside a loop body must be written as a nested `if`'; then
+                    st_ok "rust-cps control: else if inside a loop body is refused by name"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\].*`if` is a keyword the fragment does not lower'; then
+                    st_gap 'row 79 not made: logos rust-cps refuses `if` in the Rust fragment before the else-if rule'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 2 naming the else-if rule (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 82. Bool operators: Rust `&&` lowers to the compiler's `(a && b)`.
+                out=$("$SELF" rust-cps --rust "$bool_and_rust" --austral "$bool_ops_ref" --function both 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolAnd.rs: both lowers to the same CPS body as .*BoolOps.aum: return (a && b)'; then
+                    st_ok "rust-cps: Bool and lowers to the compiler's (a && b)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 82 not made: logos rust-cps refuses `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming return (a && b) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 83. Rust `||` lowers to the compiler's `(a || b)`.
+                out=$("$SELF" rust-cps --rust "$bool_or_rust" --austral "$bool_ops_ref" --function either 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolOr.rs: either lowers to the same CPS body as .*BoolOps.aum: return (a || b)'; then
+                    st_ok "rust-cps: Bool or lowers to the compiler's (a || b)"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 83 not made: logos rust-cps refuses `||` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming return (a || b) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 84. Rust `!` lowers to the compiler's `!a`.
+                out=$("$SELF" rust-cps --rust "$bool_not_rust" --austral "$bool_ops_ref" --function flip 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolNot.rs: flip lowers to the same CPS body as .*BoolOps.aum: return !a'; then
+                    st_ok "rust-cps: Bool not lowers to the compiler's !a"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 84 not made: logos rust-cps refuses `!` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming return !a (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 85. Precedence and nesting: `&&` binds looser than comparisons,
+                #     `||` looser than `&&`, `!` tightest.
+                out=$("$SELF" rust-cps --rust "$bool_mixed_rust" --austral "$bool_ops_ref" --function mixed 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*BoolMixed.rs: mixed lowers to the same CPS body as .*BoolOps.aum: return ((!a || b) && !c)'; then
+                    st_ok "rust-cps: nested Bool operators lower with the compiler's precedence"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap "row 85 not made: logos rust-cps refuses Bool operators in the Rust fragment"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming return ((!a || b) && !c) (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 86. The Bool-operator control: a changed operator in the
+                #     Austral reference (`or` for `and`) is a different body.
+                sed 's/return (a and b);/return (a or b);/' "$bool_ops_ref" > "$tmp/bool-ops-or.aum"
+                out=$("$SELF" rust-cps --rust "$bool_and_rust" --austral "$tmp/bool-ops-or.aum" --function both 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*BoolAnd.rs: both lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*return (a && b)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*return (a || b)'; then
+                    st_ok "rust-cps control: a changed Bool operator is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 86 not made: logos rust-cps refuses `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming return (a || b) in the reference (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 88. M3 `rust-cps`: a counted `for` nested inside another counted
+                #     `for` lowers to the compiler's nested while.
+                out=$("$SELF" rust-cps --rust "$nested_loop_rust" --austral "$nested_loop_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*NestedLoop.rs: sum_to lowers to the same CPS body as .*NestedLoop.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 9; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; skip; let v6 = 2; skip; let v7 = v5; skip; while (v7 <= v6) { let v8 = (v1 + n); skip; v1 = v8; v7 = (v7 + 1) }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a nested counted loop lowers to the compiler's nested while"
+                else
+                    st_no "rust-cps: expected exit 0 naming the nested loop shape for NestedLoop.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 89. The nested-loop control: a changed inner bound in the
+                #     Austral reference (`to 3`) is a different CPS body.
+                sed 's/for j from 0 to 2 do/for j from 0 to 3 do/' "$nested_loop_ref" > "$tmp/nested-loop-3.aum"
+                out=$("$SELF" rust-cps --rust "$nested_loop_rust" --austral "$tmp/nested-loop-3.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*NestedLoop.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v6 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v6 = 3'; then
+                    st_ok "rust-cps control: a changed inner loop bound is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v6 = 3 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 91. M3 `rust-cps`: two counted `for` loops in sequence lower to
+                #     the compiler's two while loops.
+                out=$("$SELF" rust-cps --rust "$seq_loop_rust" --austral "$seq_loop_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*SequentialLoop.rs: sum_to lowers to the same CPS body as .*SequentialLoop.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v1 + n); skip; v1 = v5; v4 = (v4 + 1) }; let v6 = 0; skip; let v7 = 4; skip; let v8 = v6; skip; while (v8 <= v7) { let v9 = (v1 + 1); skip; v1 = v9; v8 = (v8 + 1) }; return v1'; then
+                    st_ok "rust-cps: two sequential counted loops lower to the compiler's two while loops"
+                else
+                    st_no "rust-cps: expected exit 0 naming the sequential loop shape for SequentialLoop.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 92. The sequential-loop control: a changed bound in the second
+                #     loop (`to 5`) is a different CPS body.
+                sed 's/for j from 0 to 4 do/for j from 0 to 5 do/' "$seq_loop_ref" > "$tmp/seq-loop-5.aum"
+                out=$("$SELF" rust-cps --rust "$seq_loop_rust" --austral "$tmp/seq-loop-5.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*SequentialLoop.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v7 = 4' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v7 = 5'; then
+                    st_ok "rust-cps control: a changed bound in the second loop is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v7 = 5 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 94. M3 `rust-cps`: an `if` inside the inner loop of a nested
+                #     counted `for` lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$nested_if_rust" --austral "$nested_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*NestedLoopIf.rs: sum_to lowers to the same CPS body as .*NestedLoopIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 1; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; skip; let v6 = 2; skip; let v7 = v5; skip; while (v7 <= v6) { let v8 = (n > 0); skip; if v8 { let v9 = (v1 + n); skip; v1 = v9 } else { skip }; v7 = (v7 + 1) }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: an if inside the inner loop of a nested counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 94 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the nested-loop-if shape for NestedLoopIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 95. The nested-loop-if control: a changed condition (`n > 1`)
+                #     in the reference is a different CPS body.
+                sed 's/if n > 0 then/if n > 1 then/' "$nested_if_ref" > "$tmp/nested-if-1.aum"
+                out=$("$SELF" rust-cps --rust "$nested_if_rust" --austral "$tmp/nested-if-1.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*NestedLoopIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v8 = (n > 0)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v8 = (n > 1)'; then
+                    st_ok "rust-cps control: a changed condition inside the inner loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 95 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v8 = (n > 1) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 97. M3 `rust-cps`: a counted `for` inside an `if` arm lowers to
+                #     the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_in_if_rust" --austral "$loop_in_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInIf.rs: sum_to lowers to the same CPS body as .*LoopInIf.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = 0; skip; let v4 = 2; skip; let v5 = v3; skip; while (v5 <= v4) { let v6 = (v1 + n); skip; v1 = v6; v5 = (v5 + 1) } } else { skip }; return v1'; then
+                    st_ok "rust-cps: a counted loop inside an if arm lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 97 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-in-if shape for LoopInIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 98. The loop-in-if control: a changed bound (`to 3`) in the
+                #     reference is a different CPS body.
+                sed 's/for i from 0 to 2 do/for i from 0 to 3 do/' "$loop_in_if_ref" > "$tmp/loop-in-if-3.aum"
+                out=$("$SELF" rust-cps --rust "$loop_in_if_rust" --austral "$tmp/loop-in-if-3.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopInIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v4 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v4 = 3'; then
+                    st_ok "rust-cps control: a changed bound inside the if arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 98 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v4 = 3 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 100. M3 `rust-cps`: a Bool `&&` condition in an `if`/`else`
+                #      inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_bool_if_rust" --austral "$loop_bool_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopBoolIf.rs: sum_to lowers to the same CPS body as .*LoopBoolIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = ((n > 0) && (n < 10)); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a Bool && condition in an if/else inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 100 not made: logos rust-cps refuses `if` or `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-bool-if shape for LoopBoolIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 101. The loop-bool-if control: a changed condition (`n < 5`) in
+                #      the reference is a different CPS body.
+                sed 's/(n < 10)/(n < 5)/' "$loop_bool_if_ref" > "$tmp/loop-bool-if-5.aum"
+                out=$("$SELF" rust-cps --rust "$loop_bool_if_rust" --austral "$tmp/loop-bool-if-5.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopBoolIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*((n > 0) && (n < 10))' \
+                    && printf '%s' "$out" | grep -q 'austral:.*((n > 0) && (n < 5))'; then
+                    st_ok "rust-cps control: a changed Bool condition inside the loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 101 not made: logos rust-cps refuses `if` or `&&` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming ((n > 0) && (n < 5)) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 103. M3 `rust-cps`: a `let` local inside a counted loop lowers
+                #      to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_let_rust" --austral "$loop_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopLet.rs: sum_to lowers to the same CPS body as .*LoopLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; v5 = (n + 1); let v6 = (v1 + v5); skip; v1 = v6; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside a counted loop lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-let shape for LoopLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 104. The loop-let control: a changed bound (`to 3`) in the
+                #      reference is a different CPS body.
+                sed 's/for i from 0 to 2 do/for i from 0 to 3 do/' "$loop_let_ref" > "$tmp/loop-let-3.aum"
+                out=$("$SELF" rust-cps --rust "$loop_let_rust" --austral "$tmp/loop-let-3.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v3 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v3 = 3'; then
+                    st_ok "rust-cps control: a changed bound in the loop with a let local is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v3 = 3 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 106. M3 `rust-cps`: a counted loop inside an `else` arm lowers
+                #      to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_else_rust" --austral "$loop_else_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInElse.rs: sum_to lowers to the same CPS body as .*LoopInElse.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = 1; skip; v1 = v3 } else { let v4 = 0; skip; let v5 = 2; skip; let v6 = v4; skip; while (v6 <= v5) { let v7 = (v1 + n); skip; v1 = v7; v6 = (v6 + 1) } }; return v1'; then
+                    st_ok "rust-cps: a counted loop inside an else arm lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 106 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-in-else shape for LoopInElse.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 107. The loop-in-else control: a changed bound (`to 3`) in the
+                #      reference is a different CPS body.
+                sed 's/for i from 0 to 2 do/for i from 0 to 3 do/' "$loop_else_ref" > "$tmp/loop-else-3.aum"
+                out=$("$SELF" rust-cps --rust "$loop_else_rust" --austral "$tmp/loop-else-3.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopInElse.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = 3'; then
+                    st_ok "rust-cps control: a changed bound in the loop inside an else arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 107 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = 3 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 109. M3 `rust-cps`: two `if` statements in sequence inside a
+                #      counted loop lower to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_two_if_rust" --austral "$loop_two_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopTwoIf.rs: sum_to lowers to the same CPS body as .*LoopTwoIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (n > 0); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { skip }; let v7 = (n > 1); skip; if v7 { let v8 = (v1 + 1); skip; v1 = v8 } else { skip }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: two if statements in sequence inside a counted loop lower to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 109 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-two-if shape for LoopTwoIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 110. The loop-two-if control: a changed condition (`n > 2`) in
+                #      the reference is a different CPS body.
+                sed 's/if n > 1 then/if n > 2 then/' "$loop_two_if_ref" > "$tmp/loop-two-if-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_two_if_rust" --austral "$tmp/loop-two-if-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopTwoIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v7 = (n > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v7 = (n > 2)'; then
+                    st_ok "rust-cps control: a changed condition in the second if inside a loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 110 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v7 = (n > 2) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 112. M3 `rust-cps`: a counted loop whose start is not zero
+                #      lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_start_rust" --austral "$loop_start_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopStart.rs: sum_to lowers to the same CPS body as .*LoopStart.aum: let v1 = 0; v1 = 0; let v2 = 1; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v1 + n); skip; v1 = v5; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a counted loop whose start is not zero lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-start shape for LoopStart.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 113. The loop-start control: a changed start (`from 2`) in the
+                #      reference is a different CPS body.
+                sed 's/for i from 1 to 3 do/for i from 2 to 3 do/' "$loop_start_ref" > "$tmp/loop-start-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_start_rust" --austral "$tmp/loop-start-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopStart.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v2 = 1' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v2 = 2'; then
+                    st_ok "rust-cps control: a changed start in a counted loop is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v2 = 2 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 115. M3 `rust-cps`: an `if`/`else` inside a bounded `while`
+                #      lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_while_if_rust" --austral "$loop_while_if_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIf.rs: sum_to lowers to the same CPS body as .*LoopWhileIf.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 7; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 5); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = (v1 + 1); skip; v1 = v7 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: an if/else inside a bounded while lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 115 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-while-if shape for LoopWhileIf.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 116. The loop-while-if control: a changed condition (`i > 4`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 5 then/if i > 4 then/' "$loop_while_if_ref" > "$tmp/loop-while-if-4.aum"
+                out=$("$SELF" rust-cps --rust "$loop_while_if_rust" --austral "$tmp/loop-while-if-4.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopWhileIf.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 5)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 4)'; then
+                    st_ok "rust-cps control: a changed condition inside a bounded while is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 116 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 4) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 118. M3 `rust-cps`: a `let` local inside an `if` arm inside
+                #      a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_if_let_rust" --austral "$loop_if_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLet.rs: sum_to lowers to the same CPS body as .*LoopIfLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7 } else { let v6 = 0; v6 = 1; let v8 = (v1 + v6); skip; v1 = v8 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside an if arm inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 118 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-if-let shape for LoopIfLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 119. The loop-if-let control: a changed condition (`i > 2`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 1 then/if i > 2 then/' "$loop_if_let_ref" > "$tmp/loop-if-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_if_let_rust" --austral "$tmp/loop-if-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopIfLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 2)'; then
+                    st_ok "rust-cps control: a changed condition in an if arm inside a counted loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 119 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 2) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 121. M3 `rust-cps`: a `let` local inside a one-armed `if`
+                #      inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_if_let_arm_rust" --austral "$loop_if_let_arm_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfLetArm.rs: sum_to lowers to the same CPS body as .*LoopIfLetArm.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7 } else { skip }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside a one-armed if inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 121 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-if-let-arm shape for LoopIfLetArm.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 122. The loop-if-let-arm control: a changed condition (`i > 2`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 1 then/if i > 2 then/' "$loop_if_let_arm_ref" > "$tmp/loop-if-let-arm-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_if_let_arm_rust" --austral "$tmp/loop-if-let-arm-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopIfLetArm.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 2)'; then
+                    st_ok "rust-cps control: a changed condition in a one-armed if inside a counted loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 122 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 2) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 124. M3 `rust-cps`: a `let` local inside an `else` arm
+                #      inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_else_let_rust" --austral "$loop_else_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopElseLet.rs: sum_to lowers to the same CPS body as .*LoopElseLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = (v1 + n); skip; v1 = v6 } else { let v7 = 0; v7 = (n + 1); let v8 = (v1 + v7); skip; v1 = v8 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside an else arm inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 124 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-else-let shape for LoopElseLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 125. The loop-else-let control: a changed condition (`i > 2`)
+                #      in the reference is a different CPS body.
+                sed 's/if i > 1 then/if i > 2 then/' "$loop_else_let_ref" > "$tmp/loop-else-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_else_let_rust" --austral "$tmp/loop-else-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopElseLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 2)'; then
+                    st_ok "rust-cps control: a changed condition in an else arm inside a counted loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 125 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 2) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 127. M3 `rust-cps`: a second `let` local that uses the first
+                #      inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_two_let_rust" --austral "$loop_two_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopTwoLet.rs: sum_to lowers to the same CPS body as .*LoopTwoLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; v5 = (n + 1); let v6 = 0; v6 = (v5 + n); let v7 = (v1 + v6); skip; v1 = v7; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a second let local that uses the first inside a counted loop lowers to the compiler's body"
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-two-let shape for LoopTwoLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 128. The loop-two-let control: a changed bound (`for i from 0 to 2`)
+                #      in the reference is a different CPS body.
+                sed 's/for i from 0 to 3 do/for i from 0 to 2 do/' "$loop_two_let_ref" > "$tmp/loop-two-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_two_let_rust" --austral "$tmp/loop-two-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopTwoLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v3 = 3' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v3 = 2'; then
+                    st_ok "rust-cps control: a changed loop bound with two let locals is reported different, with both bodies shown"
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v3 = 2 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 130. M3 `rust-cps`: a `let` local inside an `if` nested in an
+                #      `if` inside a counted loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_nested_if_let_rust" --austral "$loop_nested_if_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopNestedIfLet.rs: sum_to lowers to the same CPS body as .*LoopNestedIfLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = (n > 1); skip; if v6 { let v7 = 0; v7 = (n + 1); let v8 = (v1 + v7); skip; v1 = v8 } else { let v9 = (v1 + n); skip; v1 = v9 } } else { skip }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside an if nested in an if inside a counted loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 130 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-nested-if-let shape for LoopNestedIfLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 131. The loop-nested-if-let control: a changed inner condition
+                #      (`n > 2`) in the reference is a different CPS body.
+                sed 's/if n > 1 then/if n > 2 then/' "$loop_nested_if_let_ref" > "$tmp/loop-nested-if-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_nested_if_let_rust" --austral "$tmp/loop-nested-if-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopNestedIfLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v6 = (n > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v6 = (n > 2)'; then
+                    st_ok "rust-cps control: a changed inner condition in a nested if is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 131 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v6 = (n > 2) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 133. M3 `rust-cps`: a `let` local inside an `if` inside a
+                #      bounded `while` loop lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_while_if_let_rust" --austral "$loop_while_if_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIfLet.rs: sum_to lowers to the same CPS body as .*LoopWhileIfLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 5; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 2); skip; if v5 { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7 } else { let v8 = (v1 + 1); skip; v1 = v8 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a let local inside an if inside a bounded while loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 133 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-while-if-let shape for LoopWhileIfLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 134. The loop-while-if-let control: a changed condition
+                #      (`i > 3`) in the reference is a different CPS body.
+                sed 's/if i > 2 then/if i > 3 then/' "$loop_while_if_let_ref" > "$tmp/loop-while-if-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_while_if_let_rust" --austral "$tmp/loop-while-if-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopWhileIfLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 2)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 3)'; then
+                    st_ok "rust-cps control: a changed condition with a let local in a while loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 134 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 3) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 136. M3 `rust-cps`: a `let` local inside a counted `for`
+                #      inside an `if` arm lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_in_if_let_rust" --austral "$loop_in_if_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInIfLet.rs: sum_to lowers to the same CPS body as .*LoopInIfLet.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = 0; skip; let v4 = 2; skip; let v5 = v3; skip; while (v5 <= v4) { let v6 = 0; v6 = (n + 1); let v7 = (v1 + v6); skip; v1 = v7; v5 = (v5 + 1) } } else { skip }; return v1'; then
+                    st_ok "rust-cps: a let local inside a counted for inside an if arm lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 136 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-in-if-let shape for LoopInIfLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 137. The loop-in-if-let control: a changed condition
+                #      (`n > 1`) in the reference is a different CPS body.
+                sed 's/if n > 0 then/if n > 1 then/' "$loop_in_if_let_ref" > "$tmp/loop-in-if-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_in_if_let_rust" --austral "$tmp/loop-in-if-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopInIfLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v2 = (n > 0)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v2 = (n > 1)'; then
+                    st_ok "rust-cps control: a changed condition on a loop in an if arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 137 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v2 = (n > 1) in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 139. M3 `rust-cps`: a `let` local inside a counted `for`
+                #      inside an `else` arm lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_in_else_let_rust" --austral "$loop_in_else_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopInElseLet.rs: sum_to lowers to the same CPS body as .*LoopInElseLet.aum: let v1 = 0; v1 = 0; let v2 = (n > 0); skip; if v2 { let v3 = (v1 + n); skip; v1 = v3 } else { let v4 = 0; skip; let v5 = 2; skip; let v6 = v4; skip; while (v6 <= v5) { let v7 = 0; v7 = (n + 1); let v8 = (v1 + v7); skip; v1 = v8; v6 = (v6 + 1) } }; return v1'; then
+                    st_ok "rust-cps: a let local inside a counted for inside an else arm lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 139 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-in-else-let shape for LoopInElseLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 140. The loop-in-else-let control: a changed bound
+                #      (`0 to 1`) in the reference is a different CPS body.
+                sed 's/for i from 0 to 2 do/for i from 0 to 1 do/' "$loop_in_else_let_ref" > "$tmp/loop-in-else-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_in_else_let_rust" --austral "$tmp/loop-in-else-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopInElseLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = 2' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = 1'; then
+                    st_ok "rust-cps control: a changed bound on a loop in an else arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 140 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = 1 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 142. M3 `rust-cps`: two `let` locals inside an `if` arm
+                #      inside a counted loop lower to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_if_two_let_rust" --austral "$loop_if_two_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopIfTwoLet.rs: sum_to lowers to the same CPS body as .*LoopIfTwoLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 3; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 1); skip; if v5 { let v6 = 0; v6 = (n + 1); let v7 = 0; v7 = (v6 + n); let v8 = (v1 + v7); skip; v1 = v8 } else { let v9 = (v1 + n); skip; v1 = v9 }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: two let locals inside an if arm in a counted loop lower to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 142 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the two-let if-arm shape for LoopIfTwoLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 143. The if-two-let control: a changed condition (`i > 2`) in
+                #      the reference is a different CPS body.
+                sed 's/if i > 1 then/if i > 2 then/' "$loop_if_two_let_ref" > "$tmp/loop-if-two-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_if_two_let_rust" --austral "$tmp/loop-if-two-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopIfTwoLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 1)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 2)'; then
+                    st_ok "rust-cps control: a changed condition on two let locals in an if arm is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 143 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 2) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
