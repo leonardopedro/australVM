@@ -5226,6 +5226,11 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'word & 0xDFE0_E800 == 0x9AC0_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-irg"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-after-a-subp-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '0x3880_0000 | 0x3880_0400 | 0x3880_0C00 | 0x3880_0800 | 0x38A0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x38C0_0000 | 0x38C0_0400 | 0x38C0_0C00 | 0x38C0_0800 | 0x38E0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-signed-load-writeback"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'word & 0x9E00_0000 == 0x8400_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'store: word & 0x6000_0000 == 0x6000_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-copy-after-an-sve-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \

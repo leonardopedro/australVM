@@ -510,6 +510,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the signed load forms (`ldrsb`/`ldrsh`/`ldrsw`, unscaled, pre/post-index, unprivileged and register offset) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -2308,6 +2309,27 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (118 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the new mask and the
   two fixture names.
+- **L4 (signed load forms no longer clear a copy, 2026-12-17):**
+  the signed loads (`ldrsb`/`ldrsh`/`ldrsw`) in the unscaled, pre-index,
+  post-index, unprivileged and register-offset classes were undecoded; only
+  their unsigned-offset spellings (`0x3980`/`0x39c0`) were read. `effect` now
+  decodes the opc-10 and opc-11 classes (`0x3880`/`0x38c0` for the
+  write-back-clear forms, `0x38a0`/`0x38e0` for register offset) as writing
+  Rt, and the base on write-back, with the same register mask as an ordinary
+  load; the 32-bit sign-extending forms (`ldrsb w`/`ldrsh w`, opc 11) and the
+  64-bit ones (opc 10) share the class shape. The fixtures
+  `branch-through-a-copy-after-a-signed-load`,
+  `branch-through-a-copy-after-a-signed-load-write` and
+  `branch-through-a-copy-after-a-signed-load-writeback` are added (one refused,
+  two admitted when the destination or the write-back overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds ten surviving signed-load
+  encodings and six overwriting ones. The crosscheck adds
+  `ldursb`/`ldursh`/`ldursw` and `ldtrsb`/`ldtrsh`/`ldtrsw` to the load
+  mnemonics. `lfi-verify --selftest` holds **164 cases (41 admitted, 123
+  refused)**, and   `scripts/lfi-aarch64-crosscheck` reads **compared=161
+  clean=42 forbidden=117 leaves=2 skipped=3 mismatched=0** (119 fixtures
+  blinded) with the four aarch64 real cells still clean. The L4 shape check
+  pins the two new class lines and the three fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2341,6 +2363,9 @@ Blocked:
   and the tag loads `ldg`/`ldgm` as writing Rt only,   and the authenticated
   loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
   the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
+  signed loads `ldrsb`/`ldrsh`/`ldrsw` in the unscaled, pre/post-index,
+  unprivileged and register-offset forms are decoded as writing Rt and the
+  write-back base, and the
   exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`, and
   the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` and the ZA array and
   multi-vector forms `ldr`/`str za[...]`/`ld1q`/`st1q`, and the SME

@@ -1373,11 +1373,17 @@ fn effect(word: u32) -> Option<Effect> {
     }
     // Integer load/store, unscaled, post-index, pre-index, unprivileged and
     // register offset. Bit 10 is set in the post- and pre-index forms, the
-    // only two that write the base back.
+    // only two that write the base back. The signed loads (`ldrsb`/`ldrsh`/
+    // `ldrsw`, opc 10 and 11) have the same class shapes; opc 10 sign-extends
+    // to 64 bits and opc 11 to 32, and both still write only Rt (and the base
+    // on write-back). The unprivileged signed `ldursb`/`ldursh`/`ldursw` and
+    // `ldtrsb`/`ldtrsh`/`ldtrsw` are the write-back-clear forms here.
     let writeback = word & 0x0400 != 0;
     if matches!(
         word & 0x3FE0_0C00,
         0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800
+            | 0x3880_0000 | 0x3880_0400 | 0x3880_0C00 | 0x3880_0800 | 0x38A0_0800
+            | 0x38C0_0000 | 0x38C0_0400 | 0x38C0_0C00 | 0x38C0_0800 | 0x38E0_0800
     ) {
         let mut mask = 0u32;
         if rt != 31 {
@@ -2652,6 +2658,16 @@ mod tests {
             0x9AC1_101F,    // irg sp, x0, x1 (writes sp, not a copy)
             0x9AC1_1406,    // gmi x6, x0, x1
             0x9AC1_141F,    // gmi xzr, x0, x1 (writes no general register)
+            0x38C0_3C06,    // ldrsb w6, [x0, #3]! (writes x6 and x0)
+            0x38C0_3406,    // ldrsb w6, [x0], #3 (writes x6 and x0)
+            0x38DF_D006,    // ldursb w6, [x0, #-3]
+            0x38E2_6806,    // ldrsb w6, [x0, x2]
+            0x38C0_3806,    // ldtrsb w6, [x0, #3]
+            0x78A2_7806,    // ldrsh x6, [x0, x2, lsl #1]
+            0xB880_3406,    // ldrsw x6, [x0], #3 (writes x6 and x0)
+            0xB880_3806,    // ldtrsw x6, [x0, #3]
+            0x3880_3C06,    // ldrsb x6, [x0, #3]! (writes x6 and x0)
+            0x789F_D006,    // ldursh x6, [x0, #-3]
             0xD940_8006,    // ldapur x6, [x0, #8]
             0x9940_8006,    // ldapur w6, [x0, #8]
             0x1940_1006,    // ldapurb w6, [x0, #1]
@@ -2843,6 +2859,12 @@ mod tests {
             0xBAC1_0005,    // subps x5, x0, x1: writes the copy's register
             0x9AC1_1005,    // irg x5, x0, x1: writes the copy's register
             0x9AC1_1405,    // gmi x5, x0, x1: writes the copy's register
+            0x38C0_3C05,    // ldrsb w5, [x0, #3]!: writes the copy's register
+            0x38C0_34A6,    // ldrsb w6, [x5], #3: write-back overwrites x5
+            0xB880_3805,    // ldtrsw x5, [x0, #3]: writes the copy's register
+            0x78A2_7805,    // ldrsh x5, [x0, x2, lsl #1]: writes the copy's register
+            0x38DF_D005,    // ldursb w5, [x0, #-3]: writes the copy's register
+            0xB8A1_6805,    // ldrsw x5, [x0, x1]: writes the copy's register
             0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
