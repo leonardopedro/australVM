@@ -1,0 +1,19 @@
+module body LoopIfElseTwoLet is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 3 do
+            if i > 1 then
+                total := total + n;
+            else
+                let add: Int64 := n + 1;
+                let extra: Int64 := add + n;
+                total := total + extra;
+            end if;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4);
+    end;
+end module body.
