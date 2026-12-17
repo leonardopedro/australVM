@@ -279,7 +279,7 @@ tuple return and `&mut i64` pair, row 46 changes `x + y` to `x - y` in the
 reference and expects the refusal with both bodies shown, and row 75 pins the
 statement `if` shape on `BoolPick.rs`/`BoolPick.aum`. A `rust-cps` comparison
 needs both `logos` and `austral`; a missing either is exit 2, `[gap]`. With
-`../unfer` main on 2026-12-16, rows 75–79, 82–86, 94–95, 97–98, 100–101, 106–107, 109–110, 115–116, 118–119, 121–122, 124–125, 130–131, 133–134, 136–137 and 139–140 report `[gap]`: logos
+`../unfer` main on 2026-12-16, rows 75–79, 82–86, 94–95, 97–98, 100–101, 106–107, 109–110, 115–116, 118–119, 121–122, 124–125, 130–131, 133–134, 136–137, 139–140 and 142–143 report `[gap]`: logos
 `rust-cps` lowers a statement `if` to `__if_expr` and refuses `if`, `&&`, `||`
 and `!` in the Rust fragment.
 
