@@ -5345,6 +5345,11 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'word & 0xFFFC_8FE0 == 0xC04C_03E0 && (word >> 16) & 3 == 2' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-a-zt0-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-a-copy-into-a-zt0"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x7FF0_0000 == 0x11C0_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-minmax-immediate"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-minmax-immediate-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unsigned-minmax-immediate"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unsigned-minmax-immediate-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q 'let excl = word & 0x3FE0_0000;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'let single = word & 0x7C00 == 0x7C00;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '0x0840_0000 | 0x08C0_0000 =>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

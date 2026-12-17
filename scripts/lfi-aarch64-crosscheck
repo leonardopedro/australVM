@@ -620,6 +620,15 @@ disassemble() {
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Min/max (immediate) (FEAT_CSSC): `smax`/`smin`/`umax`/`umin`
+            # (immediate, and the register form the scan decodes as writing
+            # Rd) write only their destination register, so the scan clears
+            # that one register and keeps the rest of the copy map.
+            if (m ~ /^(smax|smin|umax|umin)$/) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
             # System-encoded forms that write a general register: `chkfeat x16`
             # writes x16, `gcspopm`/`gcsss2` write their operand register, and
             # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked

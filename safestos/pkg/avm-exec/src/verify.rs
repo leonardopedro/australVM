@@ -972,6 +972,19 @@ fn effect(word: u32) -> Option<Effect> {
             Effect::Writes { dst }
         });
     }
+    // Min/max (immediate) (FEAT_CSSC): `smax`/`smin`/`umax`/`umin` with an
+    // 8-bit immediate. The class fixes bits 30:20 (mask 0x7FF0_0000 ==
+    // 0x11C0_0000), bits 19:18 select the operation, bits 17:10 the immediate
+    // and bits 4:0 the destination; every form writes only Rd, and register
+    // 31 there is the zero register, so it writes no general register and
+    // leaves the tracked slots live.
+    if word & 0x7FF0_0000 == 0x11C0_0000 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Writes { dst }
+        });
+    }
     // System-encoding forms that write a general register, which the system
     // group rule below would otherwise treat as inert. `chkfeat x16` is the
     // hint-space word `0xd503251f` and replaces x16 with the feature status.
@@ -2776,9 +2789,10 @@ mod tests {
     /// the general registers they write, so an unrelated load, a store, a
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
-    /// compare-and-swap, or a data-processing (1 source) form between
-    /// `mov x5, x21` and `br x5` does not launder the copy. A load that writes
-    /// the copy itself, or a write-back, exclusive
+    /// compare-and-swap, a data-processing (1 source) form or a min/max
+    /// immediate (CSSC) form between `mov x5, x21` and `br x5` does not
+    /// launder the copy. A load that writes the copy itself, or a write-back,
+    /// exclusive
     /// status or atomic destination that overwrites the copy's register, still
     /// ends it.
     #[test]
@@ -2949,6 +2963,11 @@ mod tests {
             0xDAC1_43E6,    // xpaci x6
             0xDAC1_47E6,    // xpacd x6
             0xDAC0_003F,    // rbit xzr, x1 (writes no GPR)
+            0x91C0_0426,    // smax x6, x1, #1 (writes x6, not x5)
+            0x11CB_FC26,    // smin w6, w1, #-1
+            0x91C4_0426,    // umax x6, x1, #1
+            0x11CC_0426,    // umin w6, w1, #1
+            0x91C0_043F,    // smax xzr, x1, #1 (writes no GPR)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -3077,6 +3096,8 @@ mod tests {
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register
             0xDAC1_43E5,    // xpaci x5: writes the copy's register
+            0x91C0_0425,    // smax x5, x1, #1: writes the copy's register
+            0x11CC_0425,    // umin w5, w1, #1: writes the copy's register
             0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
             0x3CC1_0CA0,    // ldr q0, [x5, #16]!: write-back overwrites x5
@@ -3433,4 +3454,5 @@ mod tests {
         assert_eq!(report.imports, 1);
         assert_eq!(report.relocations, 1);
     }
+
 }

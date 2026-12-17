@@ -506,6 +506,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: cover the negative-offset authenticated loads (`ldraa`/`ldrab`, offset sign in bit 22) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the compare-and-branch forms (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, immediate, `cbb*` and `cbh*`) as inert and as branch targets | done in this revision (§L4) |
 | host | L4: decode the data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`, `pac*`/`aut*`/`xpac*`) as writing Rd | done in this revision (§L4) |
+| host | L4: decode the min/max immediate forms (FEAT_CSSC `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the signed 32-bit unprivileged acquire loads (`ldapursb`/`ldapursh` with a W destination) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
@@ -1524,9 +1525,11 @@ Done (elevated, 2026-12-05):
   `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
   products, ZA array vector moves and `movt`),
   the non-memory SVE scalar forms, the non-memory SVE
-  vector and predicate forms, the SIMD/FP non-memory forms and the
+  vector and predicate forms, the SIMD/FP non-memory forms, the
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`,
-  `pac*`/`aut*`/`xpac*`) and the signed 32-bit unprivileged acquire loads
+  `pac*`/`aut*`/`xpac*`), the min/max immediate forms (FEAT_CSSC
+  `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) and the signed 32-bit
+  unprivileged acquire loads
   (`ldapursb`/`ldapursh` with a W destination) are decoded far
   enough
   to name the general registers they write (none, for SIMD/FP and SVE memory,
@@ -1535,7 +1538,7 @@ Done (elevated, 2026-12-05):
   direction that writes a general register) and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the
-  data-processing (1 source) forms, the SVE
+  data-processing (1 source) forms, the min/max immediate forms, the SVE
   scalar forms, the add/subtract-with-carry forms, the tagged add/subtract
   forms, the tag arithmetic forms, the `movt` GPR transfer,
   the authenticated loads into
@@ -2465,6 +2468,28 @@ Done (elevated, 2026-12-05):
   forbidden=125 leaves=6 skipped=3 mismatched=0** (131 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the
   function, the mask and direction condition, and the two fixture names.
+- **L4 (min/max immediate forms are decoded as writing Rd, 2026-12-17):** the
+  FEAT_CSSC min/max immediate forms (`smax`, `smin`, `umax`, `umin` with an
+  8-bit immediate, fixed bits 30:20 in mask `0x7FF0_0000 == 0x11C0_0000`) were
+  undecoded, so `effect` cleared the whole copy state across them and
+  `mov x5, x21; smax x6, x1, #1; br x5` was admitted. The rule now returns
+  `Effect::Writes` for Rd (bits 4:0), and `Effect::Inert` when Rd is 31 (the
+  zero register there), because every valid form writes only Rd. The register
+  form was already covered by the data-processing (2 source) decode. The
+  fixtures `branch-through-a-copy-after-a-minmax-immediate` and
+  `branch-through-a-copy-after-an-unsigned-minmax-immediate` are refused,
+  while their `-write` forms overwrite the copy and are admitted.
+  `a_copy_survives_an_unrelated_load_or_store` adds five surviving encodings
+  (`smax`, `smin`, `umax`, `umin` immediate and `smax xzr`) and two
+  overwriting ones. The crosscheck treats those four mnemonics as clearing
+  only their destination register. A sample of 20,000 words in the class
+  disassembles only to those four forms (20,000 valid), and every form's
+  printed destination matches bits 4:0 (with `xzr`/`wzr` when it is 31).
+  `lfi-verify --selftest` holds **185 cases (48 admitted, 137 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=182 clean=49
+  forbidden=127 leaves=6 skipped=3 mismatched=0** (133 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins the class
+  mask and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2490,7 +2515,10 @@ Blocked:
   writes no general-purpose register) and as `sp` in `irg`, and the
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`,
   `clz`/`cls`, `pac*`/`aut*`/`xpac*`) are decoded as writing bits 4:0 (no
-  general-purpose register when the destination is 31), and the
+  general-purpose register when the destination is 31), the min/max
+  immediate forms (`smax`/`smin`/`umax`/`umin` with an 8-bit immediate) are
+  decoded as writing bits 4:0 (no general-purpose register when the
+  destination is 31), and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the compare-and-branch forms,

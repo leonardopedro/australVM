@@ -1478,6 +1478,42 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-minmax-immediate",
+            "aarch64",
+            // mov x5, x21; smax x6, x1, #1 (writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x91C0_0426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-minmax-immediate-write",
+            "aarch64",
+            // mov x5, x21; smax x5, x1, #1 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x91C0_0425, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-unsigned-minmax-immediate",
+            "aarch64",
+            // mov x5, x21; umin w6, w1, #1 (writes w6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x11CC_0426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unsigned-minmax-immediate-write",
+            "aarch64",
+            // mov x5, x21; umin w5, w1, #1 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x11CC_0425, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-acquire-load",
             "aarch64",
             // mov x5, x21; ldapr x6, [x0]; br x5 (writes x6, not x5)
