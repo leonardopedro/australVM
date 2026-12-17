@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# One hundred and fifty-three rows, each a property of the loop rather than of a model: a missing
+# One hundred and fifty-six rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1800,6 +1800,8 @@ cmd_selftest() {
     local loop_else_nested_if_let_ref="$fixtures/LoopElseNestedIfLet.aum"
     local loop_while_let_rust="$fixtures/LoopWhileLet.rs"
     local loop_while_let_ref="$fixtures/LoopWhileLet.aum"
+    local loop_while_two_let_rust="$fixtures/LoopWhileTwoLet.rs"
+    local loop_while_two_let_ref="$fixtures/LoopWhileTwoLet.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1892,6 +1894,8 @@ cmd_selftest() {
     [ -r "$loop_else_nested_if_let_ref" ] || die 2 "missing fixture: $loop_else_nested_if_let_ref"
     [ -r "$loop_while_let_rust" ] || die 2 "missing fixture: $loop_while_let_rust"
     [ -r "$loop_while_let_ref" ] || die 2 "missing fixture: $loop_while_let_ref"
+    [ -r "$loop_while_two_let_rust" ] || die 2 "missing fixture: $loop_while_two_let_rust"
+    [ -r "$loop_while_two_let_ref" ] || die 2 "missing fixture: $loop_while_two_let_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -3051,6 +3055,19 @@ BEH_EOF
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
+        # 156. M3 behavioural gate for a second `let` local that uses the first
+        #      inside a bounded `while` loop body.
+        out=$("$SELF" behaviour --rust "$loop_while_two_let_rust" --austral "$loop_while_two_let_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileTwoLet.rs: sum_to agrees on 2 input(s): 0 => 6; 4 => 54;'; then
+            st_ok "behaviour: a second let local in a bounded while loop body agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileTwoLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
         # 81. M3 behavioural gate with both arms of the `if` inside the loop.
         out=$("$SELF" behaviour --rust "$loop_if_else_rust" --austral "$loop_if_else_ref" --function sum_to \
             --inputs "0;4" 2>&1)
@@ -3222,9 +3239,9 @@ BEH_EOF
                 *"Unknown subcommand"*) has_rust_cps=0 ;;
             esac
             if [ "$has_rust_cps" -eq 0 ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140, 142-143, 145-146, 148-149 and 151-152 not made: this logos has no rust-cps subcommand"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140, 142-143, 145-146 and 148-149 not made: this logos has no rust-cps subcommand"
             elif [ ! -x "$austral" ]; then
-                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140, 142-143, 145-146, 148-149 and 151-152 not made: the compiler is needed for the CPS reference"
+                st_gap "rows 41-46, 75-79, 82-86, 88-89, 91-92, 94-95, 97-98, 100-101, 103-104, 106-107, 109-110, 112-113, 115-116, 118-119, 121-122, 124-125, 127-128, 130-131, 133-134, 136-137, 139-140, 142-143, 145-146 and 148-149 not made: the compiler is needed for the CPS reference"
             else
                 # 41. M2's Rust->CPS lowering against the compiler on the same
                 #     function: the straight-line body reads identically.
@@ -4121,6 +4138,38 @@ RS_EOF
                     st_ok "rust-cps control: a changed bound in a bounded while loop with a let local is reported different, with both bodies shown"
                 elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
                     st_gap 'row 152 not made: logos rust-cps refuses `while` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v3 = 4 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 154. M3 `rust-cps`: a second `let` local that uses the first
+                #      inside a bounded `while` loop body lowers to the compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_while_two_let_rust" --austral "$loop_while_two_let_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileTwoLet.rs: sum_to lowers to the same CPS body as .*LoopWhileTwoLet.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 5; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = 0; v5 = (n + 1); let v6 = 0; v6 = (v5 + n); let v7 = (v1 + v6); skip; v1 = v7; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a second let local in a bounded while loop body lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 154 not made: logos rust-cps refuses `while` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the loop-while-two-let shape for LoopWhileTwoLet.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 155. The loop-while-two-let control: a changed bound (`to 4`) in
+                #      the reference is a different CPS body.
+                sed 's/for i from 0 to 5 do/for i from 0 to 4 do/' "$loop_while_two_let_ref" > "$tmp/loop-while-two-let-2.aum"
+                out=$("$SELF" rust-cps --rust "$loop_while_two_let_rust" --austral "$tmp/loop-while-two-let-2.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopWhileTwoLet.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v3 = 5' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v3 = 4'; then
+                    st_ok "rust-cps control: a changed bound in a bounded while loop with two let locals is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 155 not made: logos rust-cps refuses `while` in the Rust fragment'
                     printf '%s\n' "$out" | sed 's/^/         /'
                 else
                     st_no "rust-cps control: expected exit 1 naming let v3 = 4 in the reference body (rc=$rc)"

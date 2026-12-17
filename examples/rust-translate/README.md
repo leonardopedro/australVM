@@ -60,6 +60,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopIfElseTwoLet.rs` / `LoopIfElseTwoLet.aum` | the M3 loop-if-else-two-let pair: two `let` locals inside an `else` arm inside a counted loop |
 | `LoopElseNestedIfLet.rs` / `LoopElseNestedIfLet.aum` | the M3 loop-else-nested-if-let pair: a `let` local inside an `if` nested in an `else` arm inside a counted loop |
 | `LoopWhileLet.rs` / `LoopWhileLet.aum` | the M3 loop-while-let pair: a `let` local inside a bounded `while` loop body |
+| `LoopWhileTwoLet.rs` / `LoopWhileTwoLet.aum` | the M3 loop-while-two-let pair: a second `let` local that uses the first inside a bounded `while` loop body |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `BoolAnd.rs` / `BoolOr.rs` / `BoolNot.rs` / `BoolMixed.rs` | the Bool-operator fixtures: `&&`, `||`, `!` and a nested expression for the `rust-cps` differential against `BoolOps.aum` (and the behavioural gate for `mixed`) |
@@ -407,6 +408,10 @@ Rows 151–152 add a `let` local inside a bounded `while` loop body: the lowerin
 agrees (row 151), and a changed bound (`to 4`) is reported different with both
 bodies shown (row 152). Row 153 runs it through the behavioural gate on `0;4`
 (`6, 30`).
+Rows 154–155 add a second `let` local that uses the first inside a bounded
+`while` loop body: the lowering agrees (row 154), and a changed bound (`to 4`) is
+reported different with both bodies shown (row 155). Row 156 runs it through
+the behavioural gate on `0;4` (`6, 54`).
 The CoreIR
 lowering is not widened: `coreir` still refuses a loop and names the keyword
 (row 57). For `run`, a loop reference takes the CPS gate with the MIR gate
@@ -488,7 +493,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: one hundred and fifty-three rows over the fixtures, no model involved
+# the whole selftest: one hundred and fifty-six rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
