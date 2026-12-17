@@ -1514,6 +1514,42 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-an-unprivileged-atomic",
+            "aarch64",
+            // mov x5, x21; ldtadd x0, x6, [x1] (Rt writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x5920_0426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-atomic-write",
+            "aarch64",
+            // mov x5, x21; ldtadd x0, x5, [x1] (Rt overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x5920_0425, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-swap",
+            "aarch64",
+            // mov x5, x21; swpt x0, x6, [x1] (Rt writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x5920_8426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-swap-write",
+            "aarch64",
+            // mov x5, x21; swpt x0, x5, [x1] (Rt overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x5920_8425, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-checked-pointer-add",
             "aarch64",
             // mov x5, x21; addpt x6, x1, x2 (writes x6, not x5); br x5

@@ -365,6 +365,8 @@ disassemble() {
             # stores the third and fourth. Read them the way the scan does.
             if (m ~ /^(stxp|stlxp)$/ ||
                 m ~ /^(swp|stadd|ldadd|stclr|ldclr|steor|ldeor|stsmax|ldsmax|stsmin|ldsmin|stumax|ldumax|stumin|ldumin|stset|ldset)[bh]?$/ ||
+                m ~ /^(ldtadd|ldtclr|ldtset|sttadd|sttclr|sttset)(a|l|al)?$/ ||
+                m ~ /^swpt(a|l|al)?$/ ||
                 m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/ ||
                 m ~ /^casp(a|al)?$/) {
                 lo = 1; hi = 1
@@ -482,6 +484,19 @@ disassemble() {
             if (m ~ /^(swp|ldadd|stadd|ldclr|stclr|ldeor|steor|ldset|stset|ldsmax|stsmax|ldsmin|stsmin|ldumax|stumax|ldumin|stumin)(a|l|al)?[bh]?$/) {
                 for (s in spill) delete spill[s]
                 if (m ~ /^(swp|ld)/) {
+                    dest = $(k + 2); sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
+            # Unprivileged atomic read-modify-write (`ldtadd`/`ldtclr`/
+            # `ldtset`/`swpt`, FEAT_LSUI, with or without acquire/release and
+            # the 32/64-bit forms): the returning forms write their second
+            # operand (Rt); the `stt*` aliases have no destination. All of them
+            # write memory, so the tracked spills are dropped.
+            if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)(a|l|al)?$/ || m ~ /^stt(add|clr|set)l?$/) {
+                for (s in spill) delete spill[s]
+                if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)/) {
                     dest = $(k + 2); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 }

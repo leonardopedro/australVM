@@ -1517,6 +1517,20 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Unprivileged atomic read-modify-write (`ldtadd`/`ldtclr`/`ldtset`/
+    // `swpt`, FEAT_LSUI, with or without acquire/release and 32- or 64-bit
+    // size): the fixed bits give 0x1920_0000 in mask 0xBF20_0000, and bits
+    // 15:10 hold the operation (0x01 add, 0x05 clear, 0x0D set, 0x21 swap).
+    // The returning forms write Rt (bits 4:0; 31 is the zero register and the
+    // `stt*` aliases), and every form writes memory, so the tracked slots drop.
+    if word & 0xBF20_0000 == 0x1920_0000
+        && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
+    {
+        return Some(Effect::Registers {
+            mask: if rt == 31 { 0 } else { 1 << rt },
+            store: true,
+        });
+    }
     // The 64-byte block forms (LS64): `ld64b` writes the eight registers
     // starting at Rt (bits 4:0) and no base, and `st64b`/`st64bv`/`st64bv0`
     // store to memory and write the status register Ws (bits 20:16; `st64b`
@@ -1729,6 +1743,15 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     // `block_store_sources` instead. The plain load/store register-offset forms
     // have a nonzero option/shift in bits 14:10 and do not match.
     if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
+        return Some((((word >> 16) & 0x1F) as usize, None));
+    }
+    // The unprivileged atomic read-modify-write stores (`ldtadd`/`ldtclr`/
+    // `ldtset`/`swpt`, and the `stt*` aliases) take their stored value from
+    // Rs (bits 20:16); the returning forms also write Rt, which `effect`
+    // names. The class mask and opcode field are the same as above.
+    if word & 0xBF20_0000 == 0x1920_0000
+        && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
+    {
         return Some((((word >> 16) & 0x1F) as usize, None));
     }
     // The unprivileged release stores (`stlur`/`stlurb`/`stlurh`, FEAT_LRCPC)
@@ -2503,7 +2526,12 @@ mod tests {
             // `cas`/`casp`): stxp w6, x5, x7, [x0]; stlxp w6, x5, x7, [x0];
             // swp x5, x7, [x0]; swpb w5, w7, [x0]; stadd x5, [x0];
             // ldadd x5, x7, [x0]; stset x5, [x0]; cas x0, x5, [x0];
-            // casa x0, x5, [x0]; casp x0, x1, x4, x5, [x0].
+            // casa x0, x5, [x0]; casp x0, x1, x4, x5, [x0]; the
+            // unprivileged atomics `ldtadd x5, x0, [x1]`, `swpt x5, x0, [x1]`
+            // and `sttadd x5, [x1]` take their stored value from Rs too.
+            vec![BTI_C, 0xAA15_03E5, 0x5925_0420],
+            vec![BTI_C, 0xAA15_03E5, 0x5925_8420],
+            vec![BTI_C, 0xAA15_03E5, 0x5925_043F],
             vec![BTI_C, 0xAA15_03E5, 0xC826_1C05],
             vec![BTI_C, 0xAA15_03E5, 0xC826_9C05],
             vec![BTI_C, 0xAA15_03E5, 0xF825_8007],
@@ -2555,7 +2583,7 @@ mod tests {
         // strh w9, [x5]; str w0, [x5]; stxp w6, x0, x9, [x5];
         // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5];
         // stlur x0, [x5, #8]; st64b x0, [x5]; st64bv x8, x0, [x5];
-        // stgp x0, x9, [x5]
+        // stgp x0, x9, [x5]; ldtadd x9, x5, [x0]; swpt x9, x0, [x5]
         let words = vec![
             BTI_C,
             0xF900_00A0,
@@ -2572,6 +2600,8 @@ mod tests {
             0xF83F_90A0,
             0xF828_B0A0,
             0x6900_24A0,
+            0x5929_0405,
+            0x5929_84A0,
             0xD65F03C0,
         ];
         let doc = avce(
@@ -2800,9 +2830,10 @@ mod tests {
     /// the general registers they write, so an unrelated load, a store, a
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
-    /// compare-and-swap, a data-processing (1 source) form, a min/max
-    /// immediate (CSSC) form or a checked pointer add/subtract (`addpt`/
-    /// `subpt`) between `mov x5, x21` and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
+    /// compare-and-swap, an unprivileged atomic read-modify-write form, a
+    /// data-processing (1 source) form, a min/max immediate (CSSC) form or a
+    /// checked pointer add/subtract (`addpt`/`subpt`) between `mov x5, x21`
+    /// and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
     /// exclusive
     /// status or atomic destination that overwrites the copy's register, still
     /// ends it.
@@ -3044,6 +3075,14 @@ mod tests {
             0x08A0_7C26,    // casb w0, w6, [x1]
             0x48A0_7C26,    // cash w0, w6, [x1]
             0x4820_7C46,    // casp x0, x1, x6, x7, [x2]
+            0x5920_0426,    // ldtadd x0, x6, [x1]
+            0x5920_1426,    // ldtclr x0, x6, [x1]
+            0x5920_3426,    // ldtset x0, x6, [x1]
+            0x5920_8426,    // swpt x0, x6, [x1]
+            0x1920_0426,    // ldtadd w0, w6, [x1]
+            0x59A0_0426,    // ldtadda x0, x6, [x1]
+            0x5960_0426,    // ldtaddl x0, x6, [x1]
+            0x5920_043F,    // sttadd x0, [x1] (writes no GPR)
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -3110,6 +3149,8 @@ mod tests {
             0xF820_8025,    // swp x0, x5, [x1]: Rt writes x5
             0xC8A5_7C26,    // cas x5, x6, [x1]: Ws writes x5
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
+            0x5920_0425,    // ldtadd x0, x5, [x1]: Rt writes x5
+            0x5920_8425,    // swpt x0, x5, [x1]: Rt writes x5
             0xDAC0_0025,    // rbit x5, x1: writes the copy's register
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register

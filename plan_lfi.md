@@ -508,6 +508,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`, `pac*`/`aut*`/`xpac*`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the min/max immediate forms (FEAT_CSSC `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the checked pointer add/subtract forms (FEAT_CPA `addpt`/`subpt`) as writing Rd | done in this revision (§L4) |
+| host | L4: decode the unprivileged atomic read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed 32-bit unprivileged acquire loads (`ldapursb`/`ldapursh` with a W destination) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
@@ -1505,9 +1506,10 @@ Done (elevated, 2026-12-05):
   refused (the bullets above), so the value cannot reach memory untracked by a
   store the decode names: the plain store in every size and addressing form,
   the store pair, the unprivileged `sttr`, the exclusive/ordered stores
-  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`), the
-  compare-and-swap and atomic read-modify-write stores (`cas`/`casp`, `swp`,
-  `stadd`/`ldadd` and the rest of the LSE family), the unprivileged release
+  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`),   the compare-and-swap and atomic read-modify-write stores (`cas`/`casp`, `swp`,
+  `stadd`/`ldadd` and the rest of the LSE family), the unprivileged atomic
+  forms (`ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases), the
+  unprivileged release
   stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
   `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
   twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
@@ -1530,7 +1532,9 @@ Done (elevated, 2026-12-05):
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`,
   `pac*`/`aut*`/`xpac*`), the min/max immediate forms (FEAT_CSSC
   `smax`/`smin`/`umax`/`umin` with an 8-bit immediate), the checked pointer
-  add/subtract forms (FEAT_CPA `addpt`/`subpt`) and the signed 32-bit
+  add/subtract forms (FEAT_CPA `addpt`/`subpt`), the unprivileged atomic
+  read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and
+  the `stt*` aliases) and the signed 32-bit
   unprivileged acquire loads
   (`ldapursb`/`ldapursh` with a W destination) are decoded far
   enough
@@ -2513,6 +2517,31 @@ Done (elevated, 2026-12-05):
   forbidden=129 leaves=6 skipped=3 mismatched=0** (135 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the class
   mask and the four fixture names.
+- **L4 (unprivileged atomic read-modify-write forms are decoded,
+  2026-12-17):** the FEAT_LSUI unprivileged atomic forms (`ldtadd`/`ldtclr`/
+  `ldtset`/`swpt` and their `stt*` aliases, fixed bits in mask
+  `0xBF20_0000 == 0x1920_0000`, with bits 15:10 holding 0x01/0x05/0x0D/0x21)
+  were undecoded, so `effect` cleared the whole copy state across them and
+  `mov x5, x21; ldtadd x0, x6, [x1]; br x5` was admitted. The rule now
+  returns `Effect::Registers` writing Rt (bits 4:0; 31 is the zero register
+  and the `stt*` aliases) with `store: true`, so the tracked slots drop.
+  `store_sources` reads Rs (bits 20:16), and the scan refuses those forms
+  when Rs holds x18/x21 or a copy of one; an ordinary value is admitted.
+  The fixtures `branch-through-a-copy-after-an-unprivileged-atomic` and
+  `branch-through-a-copy-after-an-unprivileged-swap` are refused, while their
+  `-write` forms overwrite the copy and are admitted.
+  `a_copy_survives_an_unrelated_load_or_store` adds eight surviving encodings
+  (`ldtadd`/`ldtclr`/`ldtset`/`swpt`, 32-bit, acquire, release and an alias)
+  and two overwriting ones. The crosscheck reads the first operand as the
+  stored value and clears the second operand for the returning forms. A sample
+  of 50,000 words in the four opcodes disassembles only to those forms and the
+  six `stt*` aliases, with every printed `Ws`/`Wt` operand matching bits 20:16
+  and 4:0 (the zero register for 31).
+  `lfi-verify --selftest` holds **193 cases (52 admitted, 141 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=190 clean=53
+  forbidden=131 leaves=6 skipped=3 mismatched=0** (137 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins the class
+  mask and the four fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2543,7 +2572,10 @@ Blocked:
   decoded as writing bits 4:0 (no general-purpose register when the
   destination is 31), the checked pointer add/subtract forms (`addpt`/`subpt`)
   are decoded as writing bits 4:0 (register 31 there is `sp`, so a write to it
-  drops the tracked slots), and the
+  drops the tracked slots), the unprivileged atomic read-modify-write forms
+  (`ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) are decoded as
+  writing bits 4:0 (no general-purpose register when the destination is 31,
+  the `stt*` aliases) and as storing Rs (bits 20:16) to memory, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the compare-and-branch forms,
