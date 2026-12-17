@@ -508,6 +508,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1506,7 +1507,8 @@ Done (elevated, 2026-12-05):
   `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms (every addressing form, including the pre- and
   post-index forms), the advanced SIMD structure load/store forms (`ld1`-`ld4`,
-  `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`), the SVE
+  `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`), the tagged add/subtract forms
+  (`addg`/`subg`), the SVE
   load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
   `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
   products, ZA array vector moves and `movt`),
@@ -1519,7 +1521,8 @@ Done (elevated, 2026-12-05):
   direction that writes a general register) and the system-encoded
   forms that write no general register; bits 4:0
   for the SIMD/FP moves and FP conversions into a general register, the SVE
-  scalar forms, the add/subtract-with-carry forms, the `movt` GPR transfer,
+  scalar forms, the add/subtract-with-carry forms, the tagged add/subtract
+  forms, the `movt` GPR transfer,
   the authenticated loads into
   Rt, the acquire loads into Rt, or a copy
   of Rn for a zero-immediate address add; the pre-index authenticated load
@@ -2260,6 +2263,26 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (116 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the new mask and the
   five fixture names.
+- **L4 (tagged add/subtract forms no longer clear a copy, 2026-12-17):**
+  the MTE tagged add/subtract class (`addg`/`subg`) was undecoded, so every
+  form cleared the whole state and laundered a copy across it. `effect` now
+  decodes the class (fixed bits 0xFFC0_C000 == 0x9180_0000 for `addg` and
+  0xD180_0000 for `subg`; bits 15:14 are fixed clear, the uimm6 in bits 21:16
+  is scaled by 16, and the tag shift is in bits 13:10) as writing the
+  destination in bits 4:0, where register 31 is `sp`. A sample of 20,000 words
+  in each class disassembles only to `addg`/`subg`, with the printed immediate
+  and tag matching those fields on every form. The fixtures
+  `branch-through-a-copy-after-an-addg` and
+  `branch-through-a-copy-after-a-subg-write` are added (one refused, one
+  admitted when the destination overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds two surviving encodings
+  and two overwriting ones. The crosscheck treats `addg`/`subg` as writing
+  only their destination (and drops the spills when that destination is `sp`).
+  `lfi-verify --selftest` holds **159 cases (38 admitted, 121 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=156 clean=39 forbidden=115
+  leaves=2 skipped=3 mismatched=0** (117 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2278,7 +2301,8 @@ Blocked:
   the non-memory SVE scalar forms are decoded as writing bits 4:0 or
   copying a zero-immediate address source, the non-memory SVE vector and
   predicate forms are decoded as writing no general-purpose register, the
-  add/subtract-with-carry forms are decoded as writing bits 4:0, and the
+  add/subtract-with-carry forms and the tagged add/subtract forms
+  (`addg`/`subg`) are decoded as writing bits 4:0, and the
   SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
   FP conversions into a general register and as writing no general-purpose
   register for the rest, conditional compares, the flag-manipulation forms and

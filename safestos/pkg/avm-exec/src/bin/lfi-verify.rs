@@ -799,6 +799,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-an-addg",
+            "aarch64",
+            // mov x5, x21; addg x6, x0, #16, #2; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x9181_0806, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-subg-write",
+            "aarch64",
+            // mov x5, x21; subg x5, x0, #16, #2 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD181_0805, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-vector-pair-load",
             "aarch64",
             // mov x5, x21; ldp q0, q1, [x0]; br x5

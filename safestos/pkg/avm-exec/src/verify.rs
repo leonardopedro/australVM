@@ -962,6 +962,16 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Tagged add/subtract (`addg`/`subg`, FEAT_MTE): fixed bits 0xFFC0_C000
+    // give 0x9180_0000 and 0xD180_0000 (bits 15:14 are fixed clear, the uimm6
+    // in bits 21:16 is scaled by 16, and the tag shift is in bits 13:10).
+    // They write the destination in bits 4:0; register 31 there is `sp`, so a
+    // write to it drops the tracked slots. A sample of 20,000 words in the
+    // two classes disassembles only to `addg`/`subg`, with the printed
+    // immediate and tag matching those fields on every form.
+    if word & 0xFFC0_C000 == 0x9180_0000 || word & 0xFFC0_C000 == 0xD180_0000 {
+        return Some(Effect::Writes { dst });
+    }
     // Exception generation: `svc`/`hvc`/`smc` are refused by the scan, and
     // every other word of this class (`brk`, `hlt`, `dcps1`-`dcps3`,
     // `tenter`, `tcancel` and the undefined encodings between them) writes no
@@ -2691,6 +2701,8 @@ mod tests {
             0xBA02_04C0,    // rmif x6, #4, #0
             0x3A00_08CD,    // setf8 w6
             0x3A00_48CD,    // setf16 w6
+            0x9181_0806,    // addg x6, x0, #16, #2 (writes x6, not x5)
+            0xD181_0806,    // subg x6, x0, #16, #2 (writes x6, not x5)
             0xD503_251F,    // chkfeat x16 (writes x16, not x5)
             0xD50B_7726,    // gcspopm x6 (writes x6)
             0xD50B_7766,    // gcsss2 x6 (writes x6)
@@ -2789,7 +2801,9 @@ mod tests {
             );
         }
         for word in [
-            0xF940_0005u32, // ldr x5, [x0]: writes the copy's register
+            0x9181_0805u32, // addg x5, x0, #16, #2: writes the copy's register
+            0xD181_0805,    // subg x5, x0, #16, #2: writes the copy's register
+            0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
             0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5

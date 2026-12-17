@@ -571,6 +571,15 @@ disassemble() {
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Tagged add/subtract (`addg`/`subg`, FEAT_MTE) write only their
+            # destination register; register 31 there is `sp`, which drops every
+            # tracked spill like another `sp` write.
+            if (m == "addg" || m == "subg") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
             # Conditional compare (`ccmp`/`ccmn`) and the flag-manipulation
             # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
             # stays live across them.
