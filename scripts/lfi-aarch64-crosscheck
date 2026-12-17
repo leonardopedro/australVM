@@ -293,6 +293,16 @@ disassemble() {
                 src = regof($(k + 2))
                 if (src == "x21" || src == "x18" || (src in copy)) bad = 1
             }
+            # SME2 ZT0 transfer into ZT0: `movt zt0[...], Xt` puts a general
+            # register into state this checker does not follow, and a later
+            # `movt Xt, zt0[...]` can return it to a general register. The scan
+            # refuses a source that is x21/x18 or a copy of one, like the
+            # vector move below; the `zt0` <- vector direction has no GPR
+            # source and does not match.
+            if (m == "movt" && $(k + 1) ~ /^zt0\[/ && $(k + 2) ~ /^[xw][0-9]+,?$/) {
+                src = regof($(k + 2))
+                if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+            }
             # A spill is the other way a copied value outlives its register, and
             # the scan follows it: `str` writes the `sp`-relative slot at that
             # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair

@@ -488,6 +488,29 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         )));
                     }
                 }
+                // ZT0 is the same kind of unmodelled destination: `movt
+                // zt0[...], Xt` moves a general register into ZT0, and a
+                // later `movt Xt, zt0[...]` can move it back into a general
+                // register the branch check does not see.
+                if let Some(src) = zt0_copy_source(word) {
+                    let state = states[index].unwrap_or(State::empty());
+                    let (named, copy) = match state.regs[src] {
+                        Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
+                        None => (src as u32, None),
+                    };
+                    if let Some(why) = named_register(named) {
+                        let copied = match copy {
+                            Some(copied_at) => {
+                                format!(": it was copied from x{named} at offset {copied_at}")
+                            }
+                            None => String::new(),
+                        };
+                        return Err(refuse(format!(
+                            "{} contains a `movt` of x{src} into ZT0 at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and this scan does not follow ZT0, so a `movt` back into a general register could branch to it",
+                            owner(offset)
+                        )));
+                    }
+                }
                 // A direct branch is the one place an immediate names an
                 // address, so it is also the one place a `.avm` cell could
                 // jump into a mapping nobody scanned. Cross-cell calls are
@@ -1734,6 +1757,17 @@ fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
     None
 }
 
+/// The general register a move into ZT0 reads: `movt zt0[...], Xt` (SME2,
+/// direction 2). ZT0 is not followed by the copy pass, so a move of a named
+/// register there is refused before a later `movt Xt, zt0[...]` can return
+/// it to a general register. The source is bits 4:0.
+fn zt0_copy_source(word: u32) -> Option<usize> {
+    if word & 0xFFFC_8FE0 == 0xC04C_03E0 && (word >> 16) & 3 == 2 {
+        return Some((word & 0x1F) as usize);
+    }
+    None
+}
+
 /// The registers a 64-byte store writes to memory: `st64b`, `st64bv` and
 /// `st64bv0` store the eight registers starting at Rt (bits 4:0). Their load
 /// twin `ld64b` has opcode 0xD in bits 15:12 where the stores have 0x9/0xA/0xB,
@@ -2643,6 +2677,75 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("a vector move of a value with no provenance is not this rule's concern");
+    }
+
+    /// A move into ZT0 is the ZT0 counterpart of a move into a vector
+    /// register: `movt zt0[...], Xt` puts a general register into state this
+    /// pass does not follow, and a later `movt Xt, zt0[...]` can put it back
+    /// into a general register. Both a named register and a copy of one are
+    /// refused; an ordinary transfer and the `zt0` <- vector direction stay
+    /// admitted.
+    #[test]
+    fn a_zt0_copy_of_the_arena_base_is_refused() {
+        for word in [
+            0xC04E_03F5u32, // movt zt0[0], x21
+            0xC04E_13F5,    // movt zt0[8], x21
+            0xC04E_03F2,    // movt zt0[0], x18
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("ZT0 may not receive the arena base");
+            assert!(
+                refused.contains("into ZT0") && refused.contains("holds an address"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        // The same move through a `mov` copy of x21 names the copy's offset.
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&[BTI_C, 0xAA15_03E5, 0xC04E_13E5, 0xC04C_13E6, 0xD61F_00C0]),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy of the arena base may not reach ZT0");
+        assert!(refused.contains("`movt` of x5"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// A move of an ordinary value into ZT0 stays admitted: the rule is a
+    /// bound on the two named registers and their copies, not a ban on SME.
+    #[test]
+    fn a_zt0_copy_of_an_ordinary_value_is_admitted() {
+        let words = vec![
+            BTI_C,
+            0xC04E_03EC, // movt zt0[0], x12
+            0xC04E_13EC, // movt zt0[8], x12
+            0xC04C_03E5, // movt x5, zt0[0]
+            0xD65F_03C0, // ret
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a ZT0 transfer of a value with no provenance is not this rule's concern");
     }
 
     /// A word the pass does not decode still ends a `mov` chain: a load's

@@ -1055,6 +1055,24 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-zt0-copy-of-the-arena-base",
+            "aarch64",
+            // movt zt0[0], x21; movt x5, zt0[0]; br x5
+            &[BTI_C, 0xC04E_03F5, 0xC04C_03E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `movt` of x21"),
+        ),
+        single(
+            "branch-through-a-copy-into-a-zt0",
+            "aarch64",
+            // mov x5, x21; movt zt0[8], x5; movt x6, zt0[8]; br x6
+            &[BTI_C, 0xAA15_03E5, 0xC04E_13E5, 0xC04C_13E6, 0xD61F_00C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `movt` of x5"),
+        ),
+        single(
             "branch-through-a-copy-after-a-movt-from-zt0-write",
             "aarch64",
             // mov x5, x21; movt x5, zt0[16] (the transfer overwrites the copy); br x5

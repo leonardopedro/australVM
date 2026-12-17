@@ -485,6 +485,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | Queue | Unit | State |
 | --- | --- | --- |
 | host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
+| host | L4: refuse a move of x18/x21 into ZT0 (`movt` ZT0, Xt) | done in this revision (§L4) |
 | host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
 | host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
 | host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
@@ -1509,6 +1510,8 @@ Done (elevated, 2026-12-05):
   `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
   twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
   load into a register that held a copy is not read as a store of that copy.
+  A move of either register into a SIMD/FP register or into ZT0 is also refused
+  at the move (`vector_copy_source` and `zt0_copy_source`, above).
   Since 2026-12-16 the plain integer loads and stores (every addressing form),
   the authenticated loads (`ldraa`/`ldrab`), the acquire loads (`ldapr`/`ldaprb`/
   `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
@@ -2442,6 +2445,26 @@ Done (elevated, 2026-12-05):
   forbidden=123 leaves=6 skipped=3 mismatched=0** (129 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the
   extended mask and the four fixture names.
+- **L4 (a move into ZT0 may not receive the arena base, 2026-12-17):** the
+  SME2 ZT0 transfer `movt zt0[...], Xt` inside the SME non-memory space moves
+  a general register into ZT0, and a later `movt Xt, zt0[...]` returns it to a
+  general register, so `movt zt0[0], x21; movt x5, zt0[0]; br x5` used to be
+  admitted because the copy pass does not model ZT0. `zt0_copy_source` now
+  decodes the ZT0-from-GPR direction (`word & 0xFFFC_8FE0 == 0xC04C_03E0 &&
+  (word >> 16) & 3 == 2`, source in bits 4:0) and the scan refuses it when the
+  source is x18/x21 or a copy of one, naming the transfer as `into ZT0`.
+  The fixtures `branch-through-a-zt0-copy-of-the-arena-base` and
+  `branch-through-a-copy-into-a-zt0` are refused, while an ordinary transfer
+  and the vector-source direction stay admitted. The crosscheck's own decoder
+  refuses the same `movt` into ZT0 source condition. The new encodings were
+  read back with `aarch64-linux-gnu-objdump` (both `movt zt0[...], xN` and
+  `movt xN, zt0[...]`) and the source of the `zt0` <- GPR direction was checked
+  in bits 4:0 on each.
+  `lfi-verify --selftest` holds **181 cases (46 admitted, 135 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=178 clean=47
+  forbidden=125 leaves=6 skipped=3 mismatched=0** (131 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins the
+  function, the mask and direction condition, and the two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2450,9 +2473,10 @@ Blocked:
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
   register allocator emits — and a store of either register through anything
   else is refused outright, in every size and ordering the decode names, and
-  a move of either into a SIMD/FP register is refused at the move (2026-12-16,
-  above), so the two named registers cannot reach memory by a store it can
-  name or by a GPR-to-vector move it names. What is
+  a move of either into a SIMD/FP register or into ZT0 (`movt zt0[...], Xt`) is
+  refused at the move (2026-12-16 and 2026-12-17, above), so the two named
+  registers cannot reach memory by a store it can name or by a GPR-to-vector or
+  GPR-to-ZT0 move it names. What is
   left is the general case: a value the pass never attributed (loaded from
   the cell's own data), a store form the decode does not name (the SIMD/FP
   and SVE loads and stores, including the advanced SIMD structure forms, are
