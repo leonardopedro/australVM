@@ -9,6 +9,9 @@
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
+pragma Unsafe_Module;
+
+import Austral.Memory (Address, Pointer);
 import Egison.Core (
     Target,
     Pair,
@@ -28,7 +31,8 @@ import Egison.Core (
     EvenPredicate,
     admitPredicate,
     put,
-    allocate
+    allocate,
+    addressOf
 );
 import Egison.Producer (
     Producer,
@@ -57,19 +61,22 @@ module body Egison.Rules.SetEvenPairs is
         var reps: Target := allocate(count);
         var repCount: Index := 0;
         var at: Index := 0;
+        let targetReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(target));
+        var repsBase: Address[Int64] := addressOf(reps);
+        let repsReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", repsBase);
         while at < count do
-            let value: Int64 := get(target, at);
+            let value: Int64 := targetReadable[at];
             var seen: Bool := false;
             var k: Index := 0;
             while (k < repCount) and (not seen) do
-                if get(reps, k) = value then
+                if repsReadable[k] = value then
                     seen := true;
                 else
                     k := k + 1;
                 end if;
             end while;
             if not seen then
-                put(reps, repCount, value);
+                repsBase[repCount] := value;
                 repCount := repCount + 1;
             end if;
             at := at + 1;
@@ -264,7 +271,7 @@ module body Egison.Rules.SetEvenPairs is
         seriesIndex: Int64;
         seriesSum: Int64;
         seriesReach: Int64;
-        seriesStrategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -302,7 +309,7 @@ module body Egison.Rules.SetEvenPairs is
             seriesIndex => 0 : Int64,
             seriesSum => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy,
+            breadth => isBreadthFirst(seriesStrategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -320,17 +327,20 @@ module body Egison.Rules.SetEvenPairs is
     function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
+        let ascending: Bool := cursor->seriesStep > (0 : Int64);
         var searching: Bool := true;
-        while searching do
-            if isBreadthFirst(cursor->seriesStrategy) then
+        if ascending then
+
+            while searching do
+            if cursor->breadth then
                 if i > sum then
                     sum := sum + (1 : Int64);
                     i := 0 : Int64;
                 end if;
                 let leftIndex: Int64 := i;
                 let rightIndex: Int64 := sum - i;
-                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
-                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
                 if sum > cursor->seriesReach then
                     cursor->seriesReach := sum;
                 end if;
@@ -341,8 +351,8 @@ module body Egison.Rules.SetEvenPairs is
                     cursor->seriesSum := sum;
                     cursor->seriesIndex := i + (1 : Int64);
                 end if;
-                if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
-                    if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
+                if admitPredicate(EvenPredicate(), left) then
+                    if admitPredicate(EvenPredicate(), right) then
                         cursor->left := left;
                         cursor->right := right;
                         return true;
@@ -353,14 +363,14 @@ module body Egison.Rules.SetEvenPairs is
             else
                 let leftIndex: Int64 := 0 : Int64;
                 let rightIndex: Int64 := cursor->seriesSum;
-                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
-                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
                 if rightIndex > cursor->seriesReach then
                     cursor->seriesReach := rightIndex;
                 end if;
                 cursor->seriesSum := rightIndex + (1 : Int64);
-                if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex) and admitPredicate(EvenPredicate(), left) then
-                    if streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex) and admitPredicate(EvenPredicate(), right) then
+                if admitPredicate(EvenPredicate(), left) then
+                    if admitPredicate(EvenPredicate(), right) then
                         cursor->left := left;
                         cursor->right := right;
                         return true;
@@ -369,12 +379,66 @@ module body Egison.Rules.SetEvenPairs is
                 sum := cursor->seriesSum;
                 i := cursor->seriesIndex;
             end if;
-        end while;
+            end while;
+
+        else
+
+            while searching do
+            if cursor->breadth then
+                if i > sum then
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
+                end if;
+                let leftIndex: Int64 := i;
+                let rightIndex: Int64 := sum - i;
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                if sum > cursor->seriesReach then
+                    cursor->seriesReach := sum;
+                end if;
+                if i >= sum then
+                    cursor->seriesSum := sum + (1 : Int64);
+                    cursor->seriesIndex := 0 : Int64;
+                else
+                    cursor->seriesSum := sum;
+                    cursor->seriesIndex := i + (1 : Int64);
+                end if;
+                if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex)) and admitPredicate(EvenPredicate(), left) then
+                    if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex)) and admitPredicate(EvenPredicate(), right) then
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            else
+                let leftIndex: Int64 := 0 : Int64;
+                let rightIndex: Int64 := cursor->seriesSum;
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                if rightIndex > cursor->seriesReach then
+                    cursor->seriesReach := rightIndex;
+                end if;
+                cursor->seriesSum := rightIndex + (1 : Int64);
+                if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex)) and admitPredicate(EvenPredicate(), left) then
+                    if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex)) and admitPredicate(EvenPredicate(), right) then
+                        cursor->left := left;
+                        cursor->right := right;
+                        return true;
+                    end if;
+                end if;
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            end if;
+            end while;
+
+        end if;
         return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, breadth: Bool, left: Int64, right: Int64 } := cursor;
         return nil;
     end;
 
