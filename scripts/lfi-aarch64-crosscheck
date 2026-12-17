@@ -599,6 +599,15 @@ disassemble() {
             # `tcancel`): reads no general register and writes none, so the
             # scan decodes it as inert and keeps the copy map across it.
             if (m == "brk" || m == "hlt" || m == "dcps1" || m == "dcps2" || m == "dcps3" || m == "tenter" || m == "tcancel") tracked = 1
+            # Data processing (1 source): `rbit`, `rev16`/`rev32`/`rev`, `clz`,
+            # `cls` and the pointer-authentication forms (`pac*`/`aut*`/`xpac*`)
+            # write only their destination register, so the scan clears that one
+            # register and keeps the rest of the copy map.
+            if (m ~ /^(rbit|rev|rev16|rev32|clz|cls|pacia|pacib|pacda|pacdb|autia|autib|autda|autdb|paciza|pacizb|pacdza|pacdzb|autiza|autizb|autdza|autdzb|xpaci|xpacd)$/) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
             # System-encoded forms that write a general register: `chkfeat x16`
             # writes x16, `gcspopm`/`gcsss2` write their operand register, and
             # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked

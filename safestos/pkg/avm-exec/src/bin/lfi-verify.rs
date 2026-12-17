@@ -1388,6 +1388,42 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-a-data-processing-one-source",
+            "aarch64",
+            // mov x5, x21; rbit x6, x1; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xDAC0_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-data-processing-one-source-write",
+            "aarch64",
+            // mov x5, x21; rbit x5, x1 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xDAC0_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-pointer-authentication",
+            "aarch64",
+            // mov x5, x21; pacia x6, x1; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xDAC1_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pointer-authentication-write",
+            "aarch64",
+            // mov x5, x21; pacia x5, x1 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xDAC1_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-an-acquire-load",
             "aarch64",
             // mov x5, x21; ldapr x6, [x0]; br x5 (writes x6, not x5)

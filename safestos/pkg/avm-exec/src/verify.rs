@@ -935,6 +935,20 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
+    // Data processing (1 source): `rbit`, `rev16`, `rev32`, `rev`, `clz`, `cls`,
+    // and the pointer-authentication forms (`pacia`/`pacib`/`pacda`/`pacdb`,
+    // `autia`/`autib`/`autda`/`autdb`, `paciza`/`pacizb`/`pacdza`/`pacdzb`,
+    // `autiza`/`autizb`/`autdza`/`autdzb`, `xpaci`/`xpacd`). The class fixes
+    // bits 30:21; every valid form writes Rd (bits 4:0) and nothing else.
+    // Register 31 there is the zero register, so it writes no general
+    // register and leaves the tracked slots live.
+    if word & 0x7FE0_0000 == 0x5AC0_0000 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Writes { dst }
+        });
+    }
     // System-encoding forms that write a general register, which the system
     // group rule below would otherwise treat as inert. `chkfeat x16` is the
     // hint-space word `0xd503251f` and replaces x16 with the feature status.
@@ -2656,8 +2670,9 @@ mod tests {
     /// the general registers they write, so an unrelated load, a store, a
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
-    /// compare-and-swap between `mov x5, x21` and `br x5` does not launder the
-    /// copy. A load that writes the copy itself, or a write-back, exclusive
+    /// compare-and-swap, or a data-processing (1 source) form between
+    /// `mov x5, x21` and `br x5` does not launder the copy. A load that writes
+    /// the copy itself, or a write-back, exclusive
     /// status or atomic destination that overwrites the copy's register, still
     /// ends it.
     #[test]
@@ -2812,6 +2827,20 @@ mod tests {
             0x75D7_8020,    // cbeq w0, #47, +4
             0x7401_8020,    // cbbgt w0, w1, +4
             0x7401_C020,    // cbhgt w0, w1, +4
+            0xDAC0_0026,    // rbit x6, x1 (writes x6, not x5)
+            0xDAC0_0426,    // rev16 x6, x1
+            0xDAC0_0826,    // rev32 x6, x1
+            0xDAC0_0C26,    // rev x6, x1
+            0x5AC0_0826,    // rev w6, w1
+            0xDAC0_1026,    // clz x6, x1
+            0x5AC0_1426,    // cls w6, w1
+            0xDAC1_0026,    // pacia x6, x1
+            0xDAC1_1426,    // autib x6, x1
+            0xDAC1_23E6,    // paciza x6
+            0xDAC1_3FE6,    // autdzb x6
+            0xDAC1_43E6,    // xpaci x6
+            0xDAC1_47E6,    // xpacd x6
+            0xDAC0_003F,    // rbit xzr, x1 (writes no GPR)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2934,6 +2963,10 @@ mod tests {
             0xF820_8025,    // swp x0, x5, [x1]: Rt writes x5
             0xC8A5_7C26,    // cas x5, x6, [x1]: Ws writes x5
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
+            0xDAC0_0025,    // rbit x5, x1: writes the copy's register
+            0x5AC0_0825,    // rev w5, w1: writes the copy's register
+            0xDAC1_0025,    // pacia x5, x1: writes the copy's register
+            0xDAC1_43E5,    // xpaci x5: writes the copy's register
             0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
             0x3CC1_0CA0,    // ldr q0, [x5, #16]!: write-back overwrites x5
