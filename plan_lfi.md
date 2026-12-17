@@ -507,6 +507,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
 | host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
@@ -1504,7 +1505,8 @@ Done (elevated, 2026-12-05):
   `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
   `tenter`/`tcancel`), the literal loads, the pair forms,
   the SIMD/FP load/store forms (every addressing form, including the pre- and
-  post-index forms), the SVE
+  post-index forms), the advanced SIMD structure load/store forms (`ld1`-`ld4`,
+  `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`), the SVE
   load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
   `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
   products, ZA array vector moves and `movt`),
@@ -1522,7 +1524,8 @@ Done (elevated, 2026-12-05):
   Rt, the acquire loads into Rt, or a copy
   of Rn for a zero-immediate address add; the pre-index authenticated load
   and the pre- or post-index SIMD/FP load or store write their base back as
-  well), so an unrelated load, store or
+  well, as do the post-index structure loads and stores), so an unrelated
+  load, store or
   SIMD/FP or SVE
   instruction no
   longer clears the state. What stays outside the pass: a value passed through an
@@ -2232,6 +2235,31 @@ Done (elevated, 2026-12-05):
   leaves=2 skipped=3 mismatched=0** (114 fixtures blinded) with the four
   aarch64 real cells still clean. The L4 shape check pins the new mask and the
   three fixture names.
+- **L4 (advanced SIMD structure loads and stores no longer clear a copy,
+  2026-12-17):** the load/store structure classes (fixed bits 0xBF00_0000 ==
+  0x0C00_0000 for multiple structures and 0x0D00_0000 for single structures,
+  covering `ld1`-`ld4`, `st1`-`st4`, the replicate forms `ld1r`-`ld4r` and the
+  ordered `ldap1`/`stl1`) were undecoded, so every one of them cleared the whole
+  state. `effect` now decodes both classes: bit 22 is the load bit (clear means
+  store, which drops the tracked slots) and bit 23 is the post-index write-back
+  of the base (these classes have no pre-index form). A sample of 20,000 words
+  in each class disassembles only to these mnemonics or undefined encodings,
+  with bit 22 matching load/store and bit 23 matching the printed post-index on
+  every form. The fixtures
+  `branch-through-a-copy-after-a-structure-vector-load`,
+  `branch-through-a-copy-after-a-structure-vector-load-write`,
+  `branch-through-a-copy-after-a-single-structure-vector-store`,
+  `branch-through-a-copy-after-a-single-structure-vector-load-write` and
+  `branch-through-a-copy-after-a-replicate-vector-load-write` are added (two
+  refused, three admitted when the post-index overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds nine surviving structure
+  encodings and five overwriting ones (post-index write-backs). The crosscheck
+  names the bare structure mnemonics, the replicate forms and `ldap1`/`stl1`.
+  `lfi-verify --selftest` holds **157 cases (37 admitted, 120 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=154 clean=38 forbidden=114
+  leaves=2 skipped=3 mismatched=0** (116 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2245,7 +2273,8 @@ Blocked:
   name or by a GPR-to-vector move it names. What is
   left is the general case: a value the pass never attributed (loaded from
   the cell's own data), a store form the decode does not name (the SIMD/FP
-  and SVE loads and stores are decoded as writing no general-purpose register,
+  and SVE loads and stores, including the advanced SIMD structure forms, are
+  decoded as writing no general-purpose register,
   the non-memory SVE scalar forms are decoded as writing bits 4:0 or
   copying a zero-immediate address source, the non-memory SVE vector and
   predicate forms are decoded as writing no general-purpose register, the

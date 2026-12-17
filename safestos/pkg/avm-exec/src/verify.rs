@@ -1108,6 +1108,22 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // Advanced SIMD load/store multiple structures (`ld1`-`ld4`, `st1`-`st4`
+    // over several vector registers) and single structures (`ld1`-`ld4`,
+    // `st1`-`st4`, the replicate `ld1r`-`ld4r` forms and the ordered
+    // `ldap1`/`stl1`). The two classes have fixed bits 0xBF00_0000 ==
+    // 0x0C00_0000 and 0x0D00_0000; bit 22 is the load bit (set means load),
+    // and bit 23 is the post-index write-back of the base (these classes have
+    // no pre-index form). A sample of 20,000 words in each class disassembles
+    // only to these forms or undefined encodings, with bit 22 matching the
+    // load/store mnemonic and bit 23 matching the printed post-index on every
+    // form.
+    if word & 0xBF00_0000 == 0x0C00_0000 || word & 0xBF00_0000 == 0x0D00_0000 {
+        return Some(Effect::Registers {
+            mask: if word & 0x0080_0000 != 0 { 1 << rn } else { 0 },
+            store: word & 0x0040_0000 == 0,
+        });
+    }
     // SIMD/FP data processing (bits 28..25 = 0111 or 1111, so bits 27..25 = 111): the forms that
     // move a vector element or convert an FP value into a general-purpose
     // register write bits 4:0 and are decoded first. These are the advanced
@@ -2617,6 +2633,15 @@ mod tests {
             0x3C81_0C20,    // str q0, [x1, #16]! (pre-index writes x1)
             0x7C41_0C03,    // ldr h3, [x0, #16]! (pre-index writes x0)
             0x3C15_943A,    // str b26, [x1], #-167 (post-index writes x1)
+            0x4C40_7000,    // ld1 {v0.16b}, [x0]
+            0x4C00_7020,    // st1 {v0.16b}, [x1]
+            0x4CDF_7020,    // ld1 {v0.16b}, [x1], #16 (post-index writes x1)
+            0x4C9F_7020,    // st1 {v0.16b}, [x1], #16 (post-index writes x1)
+            0x0D40_0000,    // ld1 {v0.b}[0], [x0]
+            0x0D00_0020,    // st1 {v0.b}[0], [x1]
+            0x0DDF_0020,    // ld1 {v0.b}[0], [x1], #1 (post-index writes x1)
+            0x0D9F_0020,    // st1 {v0.b}[0], [x1], #1 (post-index writes x1)
+            0x4DC1_C020,    // ld1r {v0.16b}, [x1], x1 (post-index writes x1)
             0x9C00_01A0,    // ldr q0, <literal>
             0xAD40_0400,    // ldp q0, q1, [x0]
             0xAD00_0420,    // stp q0, q1, [x1]
@@ -2791,6 +2816,11 @@ mod tests {
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
             0x3CC1_0CA0,    // ldr q0, [x5, #16]!: write-back overwrites x5
             0x3C81_0CA0,    // str q0, [x5, #16]!: write-back overwrites x5
+            0x4CDF_70A0,    // ld1 {v0.16b}, [x5], #16: post-index overwrites x5
+            0x4C9F_70A0,    // st1 {v0.16b}, [x5], #16: post-index overwrites x5
+            0x0DDF_00A0,    // ld1 {v0.b}[0], [x5], #1: post-index overwrites x5
+            0x0D9F_00A0,    // st1 {v0.b}[0], [x5], #1: post-index overwrites x5
+            0x4DC1_C0A0,    // ld1r {v0.16b}, [x5], x1: post-index overwrites x5
             0xACC1_04A0,    // ldp q0, q1, [x5], #32: base counted as written
             0xAD81_04A0,    // stp q0, q1, [x5, #32]!: base counted as written
             0x0420_E3E5,    // cntb x5: writes the copy's register

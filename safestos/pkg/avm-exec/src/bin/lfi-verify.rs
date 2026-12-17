@@ -754,6 +754,51 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Admit,
         ),
         single(
+            "branch-through-a-copy-after-a-structure-vector-load",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.16b}, [x0]; br x5 (a structure load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x4C40_7000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-structure-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.16b}, [x5], #16; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x4CDF_70A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-single-structure-vector-store",
+            "aarch64",
+            // mov x5, x21; st1 {v0.b}[0], [x1]; br x5 (a structure store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x0D00_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-single-structure-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.b}[0], [x5], #1; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x0DDF_00A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-replicate-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1r {v0.16b}, [x5], x1; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x4DC1_C0A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-vector-pair-load",
             "aarch64",
             // mov x5, x21; ldp q0, q1, [x0]; br x5
