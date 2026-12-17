@@ -1036,9 +1036,12 @@ fn effect(word: u32) -> Option<Effect> {
     // address from memory and writes Rt (bits 4:0; 31 is the zero register),
     // and the pre-index form (bit 11 set) also writes its base Rn (bits 9:5;
     // 31 is `sp`). The signed-offset form writes Rt only, and bit 23 selects
-    // LDRAA or LDRAB. A load does not write memory, so the tracked `sp` slots
-    // survive except for a write-back to `sp`, which the register mask drops.
-    if word & 0xFF60_0400 == 0xF820_0400 {
+    // LDRAA or LDRAB. The offset is 10-bit signed, with its sign bit in bit 22
+    // and the low nine bits in bits 20:12 (bit 21 is fixed set), so the mask
+    // leaves bit 22 clear; a negative offset would otherwise miss the class.
+    // A load does not write memory, so the tracked `sp` slots survive except
+    // for a write-back to `sp`, which the register mask drops.
+    if word & 0xFF20_0400 == 0xF820_0400 {
         let mut mask = 0u32;
         if rt != 31 {
             mask |= 1 << rt;
@@ -2668,6 +2671,8 @@ mod tests {
             0xB880_3806,    // ldtrsw x6, [x0, #3]
             0x3880_3C06,    // ldrsb x6, [x0, #3]! (writes x6 and x0)
             0x789F_D006,    // ldursh x6, [x0, #-3]
+            0xF87F_E406,    // ldraa x6, [x0, #-16] (negative offset, bit 22 set)
+            0xF8FF_E406,    // ldrab x6, [x0, #-16] (negative offset, bit 22 set)
             0xD940_8006,    // ldapur x6, [x0, #8]
             0x9940_8006,    // ldapur w6, [x0, #8]
             0x1940_1006,    // ldapurb w6, [x0, #1]
@@ -2865,6 +2870,8 @@ mod tests {
             0x78A2_7805,    // ldrsh x5, [x0, x2, lsl #1]: writes the copy's register
             0x38DF_D005,    // ldursb w5, [x0, #-3]: writes the copy's register
             0xB8A1_6805,    // ldrsw x5, [x0, x1]: writes the copy's register
+            0xF87F_E405,    // ldraa x5, [x0, #-16]: writes the copy's register
+            0xF8FF_ECA6,    // ldrab x6, [x5, #-16]!: write-back overwrites x5
             0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)

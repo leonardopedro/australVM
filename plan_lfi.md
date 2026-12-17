@@ -501,6 +501,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the flag-manipulation forms (`rmif`/`setf8`/`setf16`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
 | host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
+| host | L4: cover the negative-offset authenticated loads (`ldraa`/`ldrab`, offset sign in bit 22) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
@@ -2114,7 +2115,9 @@ Done (elevated, 2026-12-05):
   (31 admitted, 103 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
   **compared=131 clean=32 forbidden=97 leaves=2 skipped=3 mismatched=0** (99
   fixtures blinded) with the four aarch64 real cells still clean. The L4 shape
-  check pins the mask and the four fixture names.
+  check pins the mask and the four fixture names. A later unit corrects the
+  mask to `0xFF20_0400`: bit 22 is the sign bit of the 10-bit signed offset,
+  not a fixed bit (see the negative-offset authenticated-load bullet below).
 - **L4 (acquire loads no longer clear a copy, 2026-12-16):** the acquire
   loads `ldapr`/`ldaprb`/`ldaprh` (FEAT_LRCPC2) were undecoded in the copy
   pass, so `mov x5, x21; ldapr x6, [x0]; br x5` cleared the whole state and
@@ -2330,6 +2333,26 @@ Done (elevated, 2026-12-05):
   clean=42 forbidden=117 leaves=2 skipped=3 mismatched=0** (119 fixtures
   blinded) with the four aarch64 real cells still clean. The L4 shape check
   pins the two new class lines and the three fixture names.
+- **L4 (negative-offset authenticated loads no longer clear a copy,
+  2026-12-17):** the authenticated-load class fixed bits `0xFF60_0400 ==
+  0xF820_0400`, which cleared bit 22, but the offset is a 10-bit signed value
+  whose sign bit is bit 22 (low nine bits in bits 20:12, bit 21 fixed set,
+  bit 10 fixed set). Positive-offset forms matched, while every negative-offset
+  `ldraa`/`ldrab` fell through and cleared the copy state. `effect` now uses
+  `0xFF20_0400 == 0xF820_0400`, which leaves bit 22 clear; the newly covered
+  half of the class (2,097,152 words with bit 22 set) disassembles only to
+  `ldraa` and `ldrab` (1,048,576 each), so the whole class is 4,194,304 words
+  of those two mnemonics. The fixtures
+  `branch-through-a-copy-after-a-negative-offset-authenticated-load` and
+  `branch-through-a-copy-after-a-negative-offset-authenticated-load-writeback`
+  are added (one refused, one admitted when the write-back overwrites the
+  copy). `a_copy_survives_an_unrelated_load_or_store` adds two surviving
+  negative-offset encodings and two overwriting ones. `lfi-verify --selftest`
+  holds **166 cases (42 admitted, 124 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=163 clean=43 forbidden=118
+  leaves=2 skipped=3 mismatched=0** (120 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  two fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -2361,7 +2384,8 @@ Blocked:
   register; the tag-only stores
   `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
   and the tag loads `ldg`/`ldgm` as writing Rt only,   and the authenticated
-  loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
+  loads `ldraa`/`ldrab` (including the negative offsets whose sign bit is in
+  bit 22) as writing Rt and, in the pre-index form, the base, and
   the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
   signed loads `ldrsb`/`ldrsh`/`ldrsw` in the unscaled, pre/post-index,
   unprivileged and register-offset forms are decoded as writing Rt and the
