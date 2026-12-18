@@ -19,7 +19,7 @@ declares no `sort`, `axiom`, `delimiter` or `provable sort` of its own — the
 script refuses it if one appears — so the word carrier, `ule`/`ueq`/`ule_trans`,
 `uzero`, `u100`, `Mem`/`mget`, `source_clamp` and `clamp_upper` can only come
 from PC02, and the chain's first hop (`edge_src_ir`, `edge1_bound`) only from
-PC03. The assembled theory is `3 sorts, 28 term/def, 50 ax/thm`, and the 22 new
+PC03. The assembled theory is `3 sorts, 32 term/def, 54 ax/thm`, and the 26 new
 theorems are UL6's.
 
 ## States, not words
@@ -36,6 +36,9 @@ state carries: no cell is exempt, and there is no "representative word".
 | `cpu_admit_state`, `gpu_admit_state` | the lowering as a map on whole states |
 | `refines_cpu_cell m i` | the admitted state's cell `i` is the lowering's image of the source's cell `i` |
 | `frames_cpu_cell m j` | cell `j` was not rewritten by the lowering |
+| `live_cpu_cell m i`, `live_gpu_cell m i` | the plan's live-cell domain: cell `i` is live for that edge when the plan placed the lowering's image of it |
+| `plan_ceiling_cpu`, `plan_ceiling_gpu` | the highest word each edge's placement plan placed |
+| `plan_places_cpu x`, `plan_places_gpu x` | that edge's plan placed `x` |
 
 The same two halves as a word-level edge: `refines_*_cell` transfers the bound
 *to* the image, `frames_*_cell` carries the bound of every cell the lowering did
@@ -48,23 +51,32 @@ The bound law is not one bare inequality. It is the two facts a placement plan
 is, kept apart on purpose:
 
 ```text
-plan_places x         =  ule x plan_ceiling   -- the plan placed this word
-ule plan_ceiling u100                          -- and its ceiling is in bounds
-        ⊢  ule x u100                          -- plan_ceiling_bound
+plan_places_<edge> x         =  ule x plan_ceiling_<edge>   -- the plan placed this word
+ule plan_ceiling_<edge> u100                                -- and its ceiling is in bounds
+        ⊢  ule x u100                                       -- plan_ceiling_<edge>_bound
 ```
 
 The step between them is PC02's `ule_trans`. Keeping them separate matters: a
 ceiling inside the model says nothing about a word no plan placed, and a word
-the plan placed is only in bounds because the ceiling is. `scripts/ul6-transfer`
-refuses both weakenings (a ceiling turned into an equality, a ceiling raised
-past the model) and the third mistake that separation catches — taking
-`plan_places` at the lowering's **source** word instead of its image.
+the plan placed is only in bounds because the ceiling is. Each edge has its own
+plan and ceiling — the CPU plan's ceiling says nothing about a GPU word, and
+vice versa. `scripts/ul6-transfer` refuses both weakenings (a ceiling turned
+into an equality, a ceiling raised past the model), the cross-edge mistake (the
+GPU plan's ceiling used for the CPU edge), and the third mistake that separation
+catches — taking `plan_places_<edge>` at the lowering's **source** word instead
+of its image.
 
-`plan_ceiling` and `plan_places` are uninterpreted here; the figure comes from
-the pass (`HardwareBoundsGate`'s rows, `off + size <= extent` — the same rows
-`mm0/refinement_ledger.mm0` checks arithmetic over through `ul5.pass_emission`),
-and `mm0/trusted_edges.json` names it as the producer. This file makes the
-premise auditable, not self-certifying.
+The state theorems use the plan's live-cell domain: `live_<edge>_cell m i` is
+`plan_places_<edge> (…_admit (mget m i))`, so the state theorem claims only the
+cells the plan placed, and a cell outside the domain is not claimed by it. The
+frame theorem still carries the source bound for cells the lowering left alone.
+`scripts/ul6-transfer` refuses a GPU live cell in place of a CPU live cell.
+
+`plan_ceiling_<edge>` and `plan_places_<edge>` are uninterpreted here; the
+figures come from the pass (`HardwareBoundsGate`'s rows, `off + size <= extent`
+— the same rows `mm0/refinement_ledger.mm0` checks arithmetic over through
+`ul5.pass_emission`), and `mm0/trusted_edges.json` names it as the producer.
+This file makes the premise auditable, not self-certifying.
 
 ## The two residual lowerings
 
@@ -97,11 +109,12 @@ plan's bound.
 |---|---|
 | `safe_lo_any` | `safe_lo x` for every word — the lower end is a carrier law |
 | `source_safe_hi`, `source_safe_lo` | PC02's clamp meets both ends |
-| `plan_places_bound`, `plan_ceiling_bound` | the plan placed the word and the ceiling is in bounds ⊢ the word is |
+| `plan_places_cpu_bound`, `plan_places_gpu_bound`, `plan_ceiling_cpu_bound`, `plan_ceiling_gpu_bound` | that edge's plan placed the word and its ceiling is in bounds ⊢ the word is |
+| `live_cpu_cell_places`, `live_gpu_cell_places` | a live cell unfolds to the plan premise the state theorem consumes |
 | `refines_cpu_word`, `refines_gpu_word` | the word-level edge equations, unfolded |
 | `refines_*_cell_word`, `frames_*_cell_word` | the per-cell edge and frame, unfolded |
 | `cpu_transfer_hi`, `gpu_transfer_hi` | plan + edge ⊢ `safe_hi` target |
-| `cpu_state_cell_hi`, `gpu_state_cell_hi` | the same transfer for one cell of a state |
+| `cpu_state_cell_hi`, `gpu_state_cell_hi` | the same transfer for one live cell of a state |
 | `state_frame_cpu_hi`, `state_frame_gpu_hi` | a cell the lowering left alone keeps its bound |
 | `cpu_gpu_transfer_hi` | the composed pairing: GPU edge from the CPU image |
 | `cpu_transfer_from_clamp` | `SourceSafe ∧ Refines ⇒ TargetSafe` at `source_clamp` |
@@ -122,10 +135,12 @@ rather than dressing it as an edge obligation.
 
 The fragment adds **no axioms**. What it does not claim:
 
-- that the plan placed the words it says it placed, or that its ceiling is the
-  highest it placed — `plan_places` is an uninterpreted predicate over an
-  uninterpreted `plan_ceiling`, and `mm0/trusted_edges.json` records that as
-  unchecked with the producer that owes it (`HardwareBoundsGate`'s rows);
+- that the plan placed the words it says it placed, that its ceiling is the
+  highest it placed, or that its live-cell domain is the real slot set —
+  `plan_places_<edge>` is an uninterpreted predicate over an uninterpreted
+  `plan_ceiling_<edge>`, and `live_<edge>_cell` is defined from it;
+  `mm0/trusted_edges.json` records that as unchecked with the producer that owes
+  it (`HardwareBoundsGate`'s rows);
 - that the pass measured the word it says it measured: `cpu_admit`/`gpu_admit`
   are uninterpreted terms, so a lowering that admitted an out-of-bounds word
   would still satisfy every proof here;
@@ -147,12 +162,16 @@ An edge nobody certified and a certificate leaning on nothing are both refused.
    being a bound;
 2. the ceiling raised to `u101`, past the admitted model — the premise the proof
    consumes is no longer the premise the statement states;
-3. the plan premise taken at the lowering's source word instead of its image —
+3. the CPU edge's ceiling replaced by the GPU edge's — the two plans are
+   separate figures, so one edge's ceiling cannot bound the other;
+4. a GPU live cell in place of a CPU live cell — the domain predicate is per
+   edge, so the state theorem no longer consumes the premise it states;
+5. the plan premise taken at the lowering's source word instead of its image —
    a plan that placed the source says nothing about the word that was emitted;
-4. the proof consuming the GPU edge where the CPU edge is stated;
-5. the edge equation flipped (`refines_cpu = ueq tgt (cpu_admit src)`) — the
+6. the proof consuming the GPU edge where the CPU edge is stated;
+7. the edge equation flipped (`refines_cpu = ueq tgt (cpu_admit src)`) — the
    order law rewrites the target, so the flipped relation no longer composes;
-6. the chain theorem instantiated with PC03's clamp edge where the lowering's
+8. the chain theorem instantiated with PC03's clamp edge where the lowering's
    edge belongs — the two hops are different relations, not interchangeable.
 
 A finite control then exhibits why the premise is load-bearing: `x = 101`
@@ -169,12 +188,7 @@ python3 scripts/check-trusted-edges selftest
 
 ## Still open
 
-- The state is a `Mem` — one word per index — because that is the carrier PC02
-  owns. A state whose *live* cells are a subset (the slot set a placement plan
-  records) needs a domain predicate, and a predicate this layer invented would
-  be a claim about the pass rather than about the transfer. The plan's rows are
-  where that lives today.
-- `plan_ceiling` is read as a single number for both edges. The real layout pass
-  has one ceiling per buffer and per edge; splitting it is a change to the plan
-  vocabulary (`plan_ceiling_<edge>`), not to the transfer step, and belongs with
-  the producer that computes it.
+- The per-edge ceilings and live-cell domains are vocabulary here; the producer
+  that computes them (`HardwareBoundsGate`'s rows) still supplies the figures.
+  A per-buffer split inside one edge would add another plan term, not change the
+  transfer step.
