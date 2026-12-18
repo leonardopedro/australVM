@@ -13,6 +13,9 @@ import Egison.Rules.TwinPrime (
     StreamCursor,
     startStream,
     advanceStream,
+    advanceStreamRow,
+    streamRowLeft,
+    streamRowRight,
     finishStream,
     streamReach,
     streamAllocated
@@ -25,20 +28,18 @@ module body Example.EgisonTwinPrimeRunner is
         var steps: Index := 0;
         var running: Bool := true;
         while running and (steps < rows) do
-            let verdict: Verdict := advanceStream(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    let scaled: Int64 := left * 31;
-                    total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
-                    total := total + scaled;
-                    total := total + right;
-                    total := total - ((total / 1000000007) * 1000000007);
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
-            end case;
+            if advanceStreamRow(&!cursor) then
+                let left: Int64 := streamRowLeft(&!cursor);
+                let right: Int64 := streamRowRight(&!cursor);
+                let scaled: Int64 := left * 31;
+                total := total * 131;
+                total := total - ((total / 1000000007) * 1000000007);
+                total := total + scaled;
+                total := total + right;
+                total := total - ((total / 1000000007) * 1000000007);
+            else
+                running := false;
+            end if;
             steps := steps + 1;
         end while;
         finishStream(cursor);
@@ -60,16 +61,14 @@ module body Example.EgisonTwinPrimeRunner is
     ---
     function tp_first(): Int64 is
         var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, DepthFirst());
-        let verdict: Verdict := advanceStream(&!cursor);
         var answer: Int64 := 0 - 1;
-        case verdict of
-            when Found(left: Int64, right: Int64) do
-                answer := (left * 31) + right;
-            when Done do
-                skip;
-            when Limit(code: Int64) do
-                answer := (-1) : Int64;
-        end case;
+        if advanceStreamRow(&!cursor) then
+            let left: Int64 := streamRowLeft(&!cursor);
+            let right: Int64 := streamRowRight(&!cursor);
+            answer := (left * 31) + right;
+        else
+            skip;
+        end if;
         finishStream(cursor);
         return answer;
     end;

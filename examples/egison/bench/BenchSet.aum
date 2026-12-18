@@ -85,15 +85,6 @@ module body Example.EgisonBenchSet is
     --- fair BFS order is the diagonal `x+y`, so the two choices advance
     --- together instead of the first one never leaving cell 0.
     ---
-    function foldStreamRow(total: Int64, left: Int64, right: Int64): Int64 is
-        var h: Int64 := total * 131;
-        h := h - ((h / 1000000007) * 1000000007);
-        h := h + (left * 31);
-        h := h + right;
-        h := h - ((h / 1000000007) * 1000000007);
-        return h;
-    end;
-
     function streamPrefix(rows: Index): Int64 is
         var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
         var total: Int64 := 0;
@@ -103,13 +94,19 @@ module body Example.EgisonBenchSet is
             if advanceStreamRow(&!cursor) then
                 let left: Int64 := streamRowLeft(&!cursor);
                 let right: Int64 := streamRowRight(&!cursor);
-                total := foldStreamRow(total, left, right);
+                total := ((total * 131) + (left * 31)) + right;
+                if total > 5000000000000000 then
+                    total := total - ((total / 1000000007) * 1000000007);
+                else
+                    skip;
+                end if;
             else
                 running := false;
             end if;
             steps := steps + 1;
         end while;
         finishStream(cursor);
+        total := total - ((total / 1000000007) * 1000000007);
         return total;
     end;
 

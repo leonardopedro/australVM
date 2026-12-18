@@ -9,6 +9,9 @@
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
+pragma Unsafe_Module;
+
+import Austral.Memory (Pointer);
 import Egison.Core (
     Target,
     Pair,
@@ -24,7 +27,8 @@ import Egison.Core (
     SumOf,
     ChecksumOf,
     get,
-    release
+    release,
+    addressOf
 );
 import Egison.Producer (
     Producer,
@@ -200,16 +204,64 @@ module body Egison.Rules.MultisetPairs is
     function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
         var c: Cursor := cursor;
         var total: Int64 := 0;
-        while advanceRow(&!c) do
+        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+                case mode of
+                    when SumOf do
+                        total := total + (c.left + c.right);
+                    when ChecksumOf do
+                        total := total * 131;
+                        total := total + ((c.left * 31) + c.right);
+                        total := total - ((total / 1000000007) * 1000000007);
+                end case;
+            end while;
+        else
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.target));
+            var count: Index := c.count;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < count do
+                let value: Int64 := readable[check];
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
+            var i: Index := 0;
+            while i < count do
+                let left: Int64 := readable[i];
+                var j: Index := 0;
+                while j < count do
+                    if j /= i then
+                        let right: Int64 := readable[j];
+                        case mode of
+                            when SumOf do
+                                total := total + (left + right);
+                            when ChecksumOf do
+                                total := total * 131;
+                                total := total + ((left * 31) + right);
+                                if (not small) or (total > 5000000000000000) then
+                                    total := total - ((total / 1000000007) * 1000000007);
+                                else
+                                    skip;
+                                end if;
+                        end case;
+                    else
+                        skip;
+                    end if;
+                    j := j + 1;
+                end while;
+                i := i + 1;
+            end while;
             case mode of
                 when SumOf do
-                    total := total + (c.left + c.right);
+                    skip;
                 when ChecksumOf do
-                    total := total * 131;
-                    total := total + ((c.left * 31) + c.right);
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
-        end while;
+        end if;
         finish(c);
         return total;
     end;

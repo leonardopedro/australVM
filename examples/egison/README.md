@@ -681,6 +681,117 @@ minimum falls from **6.53 µs to 6.42 µs** (median 6.55 to 6.45 µs); an
 alternated 25-round A/B in one process agrees (`fo_bench_order_batch` minimum
 6.554 to 6.414 µs, `fo_bench_first_batch` 0.0492 to 0.0479 µs).
 
+### Fold-loop changes after the pinned reference (2026-12-16/17)
+
+The set representative build in `scripts/egison-gen` (`SET_BUILD_REPRESENTATIVES`)
+now uses direct pointer reads and a running-maximum fast path, so a strictly
+increasing target skips the seen-scan. Measured alone, the build falls from
+43.6 to 7.0 µs minimum. The same generated set rules then got the direct DFS
+fold loop and the delayed checksum reduction described in the code comments.
+On `bs_pairs_200` the batch median over 64 repeats falls from 228.77 to
+197.54 µs (minimum 227.09 to 196.22 µs), with the checksum `0x47ecc0d00`
+unchanged.
+
+The list-pairs fold loop (`LIST_PAIRS_FOLD_LOOP`) now delays the checksum
+reduction for small non-negative target cells in the same way: `total` stays
+congruent modulo 1000000007 and is divided only when it exceeds 5e15, with a
+final reduction after the nested loop. A target with any value below 0 or
+above 1000000000 keeps the old per-row path. Measured on `bl_comb2_1600` in
+two alternating server runs: median 7.3862 to 6.2561 ms (minimum 7.3319 to
+6.1901 ms), checksum `950140535` unchanged.
+
+The multiset-pairs fold loop (`MULTISET_PAIRS_FOLD_LOOP`) now walks the DFS
+`count x count` product directly with `i = j` skipped, and delays the checksum
+reduction in the same way. Breadth-first and cells outside the small
+non-negative range keep the old `advanceRow` path. In two alternating server
+runs on CPU 0, `bm_perm2_200` median fell from 0.406-0.407 to 0.214 ms and
+`bm_perm2_400` from 1.610-1.611 to 0.833-0.837 ms, with checksums `629924559`
+and `91252626` unchanged.
+
+`BenchDedup`'s `dedup` loop now uses `advanceRow`/`rowLeft`/`rowRight` instead
+of `advance`, so the list-pairs cursor no longer builds a `Found` verdict per
+row. In two alternating server runs on CPU 0, `bd_dedup_200` median fell from
+0.383-0.387 to 0.2676-0.2678 ms and `bd_dedup_400` from 1.518-1.528 to
+0.971-1.047 ms, with checksums `97261527` and `404013163` unchanged.
+`python3 scripts/egison-gen --check` passes, and these changes keep all 34
+frozen checksums and the conformance oracle unchanged.
+
+`BenchSet.streamPrefix` now delays its stream checksum reduction in the same
+way instead of dividing twice per row. It accumulates
+`total*131 + left*31 + right`, reduces only above 5e15 and reduces once after
+the loop. In two alternating server runs on CPU 0, `bs_stream_prefix_50`
+median fell from 6.719/6.771 to 6.563/6.667 µs (minimum 6.614/6.562 to
+6.406/6.562 µs), and `bs_stream_first_batch` (512 repeats) fell from
+21.8-22.0 to 21.1-21.2 µs, with checksum `745447649` unchanged.
+
+`FockPairsRunner.wick` now uses `advanceRow`/`rowLeft`/`rowRight` instead of
+`advance`, so the multiset cursor no longer builds a `Verdict` per row on that
+path. In two alternating server runs on CPU 0, `fp_bench_wick_batch` (512
+operations) median fell from 861.572/862.978 to 763.992/761.935 µs (minimum
+850.739/851.363 to 749.070/749.487 µs, about 11.6% lower), and
+`fp_bench_wick` from 7.864/7.813 to 7.500/7.552 µs, with checksums
+`19802807808` and `38677359` unchanged.
+
+`TwinPrimeRunner.TwinPrefix`/`tp_first` and `SexyPrimeRunner.sp_first` now use
+`advanceStreamRow`/`streamRowLeft`/`streamRowRight` instead of `advanceStream`.
+This removes the per-row `Verdict` allocation. In two alternating server runs on
+CPU 0, `tp_first_batch` (512 operations) median fell from 35.885/35.937 to
+30.365/30.417 µs, `sp_first_batch` from 52.293/51.876 to 47.188/47.136 µs, and
+`tp_scale` from 48.907/48.907 to 48.125/47.813 µs. `sp_scale_50`/`sp_scale_128`
+already used the row path and stayed the same (about 20.9 and 71.2 µs).
+Checksums `50176`, `281225786`, `84992`, `756875008` and `622269045` were
+unchanged.
+
+`LIST_PAIRS_FOLD_LOOP` now reads target cells through one `Pointer[Int64]`
+embedded from `addressOf(c.target)` instead of calling `get` in the pre-scan
+and the nested loop. In two alternating server runs on CPU 0, `bl_comb2_1600`
+median fell from 6.2432/6.2146 to 5.3169/5.2876 ms, `bl_comb2_3200` from
+24.8781/24.8119 to 21.2213/21.1585 ms, and `bl_unordered_raw_400` from
+0.3956/0.3964 to 0.3355/0.3357 ms, with checksums `950140535`, `757650442`
+and `673844846` unchanged.
+
+The same pointer read now serves `MULTISET_PAIRS_FOLD_LOOP`, with the
+`Unsafe_Module` pragma and `Austral.Memory` import on that template. In two
+alternating server runs on CPU 0, `bm_perm2_200` median fell from
+0.2139/0.2139 to 0.1720/0.1717 ms, `bm_perm2_400` from 0.8327/0.8327 to
+0.6709/0.6707 ms, and `bm_perm2_duplicate_batch` from 0.2601/0.2597 to
+0.2568/0.2564 ms, with checksums `629924559`, `91252626` and `239051665920`
+unchanged.
+
+The generated set stream breadth-first loop now updates its `sum`/`index`
+state in local variables and stores them once, drops the unreachable
+`i > sum` guard, and stores `seriesReach` directly. In two alternating
+server runs on CPU 0, `bs_stream_prefix_50` median was 6.8/6.7 µs before and
+6.7/6.7 µs after, and `bs_stream_first_batch` median fell from 21.1/21.2 to
+20.8/20.9 µs, with checksums `745447649` and `0` unchanged.
+
+The generated list-pairs cursor now keeps the embedded `Pointer[Int64]` of its
+target, built once in `startWith`, so `advanceRow` (both orders) and the DFS
+fold loop read `cursor->base` instead of calling `addressOf` and `@embed` per
+row. On CPU 0, three alternating server runs kept `bl_first_end` at median
+30.279-30.357 ms before and 28.862 ms after (minimum 30.181-30.236 to
+28.775 ms), and `bl_none` at median 30.279-30.357 ms before and 28.933 ms after,
+with values `102337` and `-1` unchanged.
+
+The generated set stream's ascending loop now skips the retry loop when both
+representative conditions are always true (the `set_pairs` rule), drops the
+zero left-index multiply and returns directly. In a scratch 512-repeat
+`streamPrefix(50)` probe on CPU 0 with alternating servers, the median fell
+from 273.024 to 257.008 µs (5.9% lower), with checksum `745447649` unchanged.
+
+`normalFold`'s inlined adjacent scan now reads one right cell each step and
+checks `leftCode < 16 and rightCode >= 16` in one branch, with no separate
+reload after a Create left cell. In two alternating server runs on CPU 0,
+`fo_bench_order_batch` (512 repeats) median fell from 589.7 to 580.6 µs
+(minimum 583.5 to 575.3 µs), with checksum `425776518656` unchanged.
+
+`FockOrderRunner.firstViolation` now uses one `while i < last` loop condition
+and returns on the first violation instead of carrying a `running` flag and a
+per-iteration bounds check. In two alternating server runs on CPU 0 (25 calls
+each), `fo_bench_first_batch` median fell from 14.896 to 14.583 µs (minimum
+11.302 to 10.625 µs) and `fo_bench_first` from 6.875 to 6.771 µs (minimum
+6.302 to 6.303 µs), with values `5632` and `11` unchanged.
+
 ### Per-case bound
 
 The reference job names the cases that miss the bound, so a red or warning run

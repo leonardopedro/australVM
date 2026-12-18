@@ -64,20 +64,36 @@ module body Egison.Rules.SetEvenPairs is
         let targetReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(target));
         var repsBase: Address[Int64] := addressOf(reps);
         let repsReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", repsBase);
+        var haveMax: Bool := false;
+        var maxValue: Int64 := 0;
         while at < count do
             let value: Int64 := targetReadable[at];
-            var seen: Bool := false;
-            var k: Index := 0;
-            while (k < repCount) and (not seen) do
-                if repsReadable[k] = value then
-                    seen := true;
-                else
-                    k := k + 1;
-                end if;
-            end while;
-            if not seen then
+            if haveMax and (value > maxValue) then
                 repsBase[repCount] := value;
                 repCount := repCount + 1;
+                maxValue := value;
+            else
+                var seen: Bool := false;
+                var k: Index := 0;
+                while (k < repCount) and (not seen) do
+                    if repsReadable[k] = value then
+                        seen := true;
+                    else
+                        k := k + 1;
+                    end if;
+                end while;
+                if not seen then
+                    repsBase[repCount] := value;
+                    repCount := repCount + 1;
+                    if not haveMax then
+                        haveMax := true;
+                        maxValue := value;
+                    else
+                        skip;
+                    end if;
+                else
+                    skip;
+                end if;
             end if;
             at := at + 1;
         end while;
@@ -218,6 +234,17 @@ module body Egison.Rules.SetEvenPairs is
         else
             var reps: Index := c.repCount;
             var i: Index := c.position;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < reps do
+                let value: Int64 := get(c.reps, check);
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
             while i < reps do
                 let left: Int64 := get(c.reps, i);
                 if admitPredicate(EvenPredicate(), left) then
@@ -236,7 +263,11 @@ module body Egison.Rules.SetEvenPairs is
                                 when ChecksumOf do
                                     total := total * 131;
                                     total := total + ((left * 31) + right);
-                                    total := total - ((total / 1000000007) * 1000000007);
+                                    if (not small) or (total > 5000000000000000) then
+                                        total := total - ((total / 1000000007) * 1000000007);
+                                    else
+                                        skip;
+                                    end if;
                             end case;
                         else
                             skip;
@@ -248,6 +279,12 @@ module body Egison.Rules.SetEvenPairs is
                 end if;
                 i := i + 1;
             end while;
+            case mode of
+                when SumOf do
+                    skip;
+                when ChecksumOf do
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
         end if;
         finish(c);
         return total;
@@ -333,24 +370,19 @@ module body Egison.Rules.SetEvenPairs is
 
             while searching do
             if cursor->breadth then
-                if i > sum then
-                    sum := sum + (1 : Int64);
-                    i := 0 : Int64;
-                end if;
                 let leftIndex: Int64 := i;
                 let rightIndex: Int64 := sum - i;
                 let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
                 let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
-                if sum > cursor->seriesReach then
-                    cursor->seriesReach := sum;
-                end if;
+                cursor->seriesReach := sum;
                 if i >= sum then
-                    cursor->seriesSum := sum + (1 : Int64);
-                    cursor->seriesIndex := 0 : Int64;
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
                 else
-                    cursor->seriesSum := sum;
-                    cursor->seriesIndex := i + (1 : Int64);
+                    i := i + (1 : Int64);
                 end if;
+                cursor->seriesSum := sum;
+                cursor->seriesIndex := i;
                 if admitPredicate(EvenPredicate(), left) then
                     if admitPredicate(EvenPredicate(), right) then
                         cursor->left := left;
@@ -385,24 +417,19 @@ module body Egison.Rules.SetEvenPairs is
 
             while searching do
             if cursor->breadth then
-                if i > sum then
-                    sum := sum + (1 : Int64);
-                    i := 0 : Int64;
-                end if;
                 let leftIndex: Int64 := i;
                 let rightIndex: Int64 := sum - i;
                 let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
                 let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
-                if sum > cursor->seriesReach then
-                    cursor->seriesReach := sum;
-                end if;
+                cursor->seriesReach := sum;
                 if i >= sum then
-                    cursor->seriesSum := sum + (1 : Int64);
-                    cursor->seriesIndex := 0 : Int64;
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
                 else
-                    cursor->seriesSum := sum;
-                    cursor->seriesIndex := i + (1 : Int64);
+                    i := i + (1 : Int64);
                 end if;
+                cursor->seriesSum := sum;
+                cursor->seriesIndex := i;
                 if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, leftIndex)) and admitPredicate(EvenPredicate(), left) then
                     if (streamRepresentative(cursor->seriesFirst, cursor->seriesStep, rightIndex)) and admitPredicate(EvenPredicate(), right) then
                         cursor->left := left;
