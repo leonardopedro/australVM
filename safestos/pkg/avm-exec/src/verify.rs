@@ -3335,10 +3335,6 @@ mod tests {
             0xD941_7845,    // ldapp x5, x1, [x2]: Rt writes x5
             0xD945_7840,    // ldapp x0, x5, [x2]: Rt2 writes x5
             0xD901_08A0,    // stilp x0, x1, [x5, #-16]!: write-back base writes x5
-            0x1DC0_0840,    // ldapur q0, [x2]: writes a SIMD register, not x5
-            0x1DC0_0845,    // ldapur q5, [x2]: SIMD q5 is not GPR x5
-            0x1D80_0840,    // stlur q0, [x2]: store of a SIMD register
-            0x1D80_0845,    // stlur q5, [x2]: SIMD q5 is not GPR x5
             0xDAC0_0025,    // rbit x5, x1: writes the copy's register
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register

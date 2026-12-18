@@ -454,7 +454,7 @@ SUITES = {
     "SUITE_UMBRELLA_ENTRY": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "entry"],
-        12,
+        14,
         False,
     ),
     # U05 bullet 3: a real Cargo stream from the fixture workspace (proc-macro
@@ -478,7 +478,7 @@ SUITES = {
     "SUITE_UMBRELLA_INSTALL_PREFIX": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "install_prefix"],
-        3,
+        4,
         False,
     ),
     "SUITE_UMBRELLA_CARGO": (

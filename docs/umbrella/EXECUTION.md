@@ -311,7 +311,7 @@ lane as required cases, so neither can silently shrink:
 | Case | Suite | Pinned `test result` total |
 |---|---|---|
 | `SUITE_UMBRELLA_CLI` | `cargo test --test cli` (U03 grammar, exit contracts, JSON, non-UTF-8 path) | 9 |
-| `SUITE_UMBRELLA_ENTRY` | `cargo test --test entry` (U04 strict entry from the umbrella side) | 12 |
+| `SUITE_UMBRELLA_ENTRY` | `cargo test --test entry` (U04 strict entry from the umbrella side) | 14 |
 | `SUITE_UMBRELLA_DRIVER` | `cargo test --bin umbrella` (U15/UR17: a panicked entry is an error; a real `i64::MIN` is a result; a relative `--cratedir` is resolved before cargo sees it) | 3 |
 | `SUITE_UMBRELLA_CARGO` | `cargo test --test cargo_select` (U05 selection and explicit build options over a real fixture-workspace stream) | 5 |
 | `SUITE_ADAPTERS` | `cargo test --lib adapters --release` in `safestos/adapter-rt` (U11 scalar word encoding; U10b moved the module and its tests here) | 9 |
