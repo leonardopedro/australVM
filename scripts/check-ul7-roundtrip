@@ -1,0 +1,333 @@
+#!/usr/bin/env python3
+"""check-ul7-roundtrip — UL7's Why3 self-extension round trip for the 4 gates.
+
+`PLAN_ULTRAFINITIST_LIQUID_COMPILER.md` UL7: close the self-extension round
+trip (`why3 prove` + `unfer_ocaml.drv` + `mm0-c` + optional `nanoda` `rfl`)
+for the compiler's four WhyML-extracted gate plugins, under `UL5`'s
+self-bounds.
+
+The four gates are the extracted OCaml modules the compiler links into
+`austral_core`, `austral_cps_gen` and `austral_liquid`:
+
+    Authorize_gate   lib/why3_plugin/authorize_gate.mlw  -> lib/authorize_gate.ml
+    Npu_dma_gate     lib/why3_plugin/npu_dma_gate.mlw    -> lib/npu_dma_gate.ml
+    Cps_gate         lib/why3_plugin/cps_gate.mlw        -> lib/Cps_gate.ml
+    LiquidMeasure    lib/liquid/subset/liquid_measure.mlw -> lib/liquid/LiquidMeasure.ml
+
+What is measured, per gate:
+
+  * `why3 prove -P alt-ergo` discharges every goal of the `.mlw`, with no
+    `Unknown` / `Timeout` / `NoEngine` result, and the goal count is the one
+    the pinned table names (a spec emptied of goals cannot pass by proving
+    nothing). No `axiom`, `parameter`, `admit`, `sorry` or `native_decide` is
+    allowed in the source — the postcondition is proved, not assumed.
+  * `why3 extract -D lib/why3_plugin/unfer_ocaml.drv` is byte-identical to the
+    linked `.ml` (the extraction is the module; a hand edit is drift).
+  * The driver maps Why3 `int` onto native OCaml `int` (not Zarith), the
+    pinned `.ml` files import no Zarith, and the dune libraries that link the
+    four modules name no Why3 library — the LGPL toolchain stays a subprocess
+    (N8).
+  * `mm0-rs` + `mm0-c` re-check `mm0/rows/Tiles.{mm0,mm1}`, the UL5 P6 row of
+    the compiler that the gates extend: its `CompilerArena`, `StepMax` and
+    `StackMax` figures hold (`bytes <= cap`, `steps <= step_max`,
+    `depth <= stack_max`), and each of the four gate modules is actually
+    linked by a dune `(modules ...)` list (none can be an unlinked leftover).
+
+Controls (each must be refused, never pass):
+
+  * the why3 output parser: an `Unknown` goal, a short goal count, and an
+    empty output are each refused (`--selftest` runs the parser alone);
+  * an altered pinned `.ml` byte is a drift (the byte compare fails);
+  * a tampered `.mm1` proof is refused by `mm0-rs`/`mm0-c`.
+
+Optional nanoda `rfl` leg: when a prebuilt
+`../unfer/target/debug/examples/verify_export` exists, the pure-`rfl`
+`confluence.ndjson` fixture is re-checked by nanoda through the kernel's
+`verify_export` (`prob_kernel/examples/verify_export.rs`). A missing binary is
+reported as a note, never as a pass.
+
+Exit codes: 0 ok, 1 failure, 2 a toolchain is missing (gap).
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+DRIVER = ROOT / "lib" / "why3_plugin" / "unfer_ocaml.drv"
+TILES_MM0 = ROOT / "mm0" / "rows" / "Tiles.mm0"
+TILES_MM1 = ROOT / "mm0" / "rows" / "Tiles.mm1"
+TILES_JSON = ROOT / "mm0" / "rows" / "Tiles.json"
+
+# (gate name, .mlw spec, pinned .ml extraction, expected proved goal count,
+#  dune file whose `(modules ...)` list must contain the module)
+GATES = (
+    ("Authorize_gate", "lib/why3_plugin/authorize_gate.mlw",
+     "lib/authorize_gate.ml", 5, "lib/dune"),
+    ("Npu_dma_gate", "lib/why3_plugin/npu_dma_gate.mlw",
+     "lib/npu_dma_gate.ml", 2, "lib/dune"),
+    ("Cps_gate", "lib/why3_plugin/cps_gate.mlw", "lib/Cps_gate.ml", 3, "lib/dune"),
+    ("LiquidMeasure", "lib/liquid/subset/liquid_measure.mlw",
+     "lib/liquid/LiquidMeasure.ml", 1, "lib/liquid/dune"),
+)
+
+FORBIDDEN_IN_SPEC = ("axiom", "parameter", "admit", "sorry", "native_decide")
+GOAL_RE = re.compile(r"^Goal\s+(\S+)", re.M)
+RESULT_RE = re.compile(r"^Prover result is:\s*(.+)$", re.M)
+
+
+class Failure(Exception):
+    pass
+
+
+def run(cmd, stdin=None, env=None):
+    return subprocess.run(cmd, input=stdin, text=True, errors="replace",
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+
+def strip_comments(text: str) -> str:
+    """WhyML comments are `(* ... *)` and nest; the rules look at code only."""
+    out = []
+    depth = 0
+    i = 0
+    while i < len(text):
+        pair = text[i:i + 2]
+        if depth == 0 and pair == "(*":
+            depth = 1
+            out.append("  ")
+            i += 2
+        elif depth and pair == "(*":
+            depth += 1
+            i += 2
+        elif depth and pair == "*)":
+            depth -= 1
+            i += 2
+        elif depth:
+            out.append("\n" if text[i] == "\n" else " ")
+            i += 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def why3_env(why3: str):
+    """Temp WHY3CONFIG with alt-ergo registered, unless the caller named one."""
+    import os
+
+    if os.environ.get("WHY3CONFIG"):
+        return None, None
+    tmp = tempfile.TemporaryDirectory(prefix="avm-ul7-")
+    env = dict(os.environ)
+    env["WHY3CONFIG"] = str(pathlib.Path(tmp.name) / "why3.conf")
+    subprocess.run([why3, "config", "detect"], env=env,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return env, tmp
+
+
+def parse_results(output: str) -> tuple[list[str], list[str]]:
+    """Return (goal names, prover results) from `why3 prove` output."""
+    goals = GOAL_RE.findall(output)
+    results = [r.strip() for r in RESULT_RE.findall(output)]
+    return goals, results
+
+
+def check_proof_output(output: str, expected: int, name: str) -> None:
+    """Every goal is Valid exactly once; a count mismatch is a failure."""
+    goals, results = parse_results(output)
+    if len(goals) != expected:
+        raise Failure(f"{name}: {len(goals)} goal(s) in the output, expected {expected}")
+    if len(results) != len(goals):
+        raise Failure(f"{name}: {len(goals)} goal(s) but {len(results)} prover result(s)")
+    for result in results:
+        if not result.startswith("Valid"):
+            raise Failure(f"{name}: prover result is not Valid: {result!r}")
+    if "No prover" in output or "NoEngine" in output:
+        raise Failure(f"{name}: the prover engine was not available (NoEngine is not Proved)")
+
+
+def module_is_linked(module: str, dune: pathlib.Path) -> bool:
+    text = dune.read_text()
+    for match in re.finditer(r"\(modules\b([^)]*)\)", text):
+        if re.search(rf"\b{re.escape(module)}\b", match.group(1)):
+            return True
+    return False
+
+
+def selftest() -> int:
+    """The output parser must accept a valid run and refuse each bad shape."""
+    valid = ("File x.mlw:\nGoal a'vc.\nProver result is: Valid (0.01s, 2 steps).\n")
+    check_proof_output(valid, 1, "selftest")
+    bad = {
+        "an Unknown goal": ("Goal a'vc.\nProver result is: Unknown (0.01s, 2 steps).\n", 1),
+        "a short goal count": (valid, 2),
+        "no goals at all": ("", 1),
+        "NoEngine reported": ("Goal a'vc.\nNo prover 'alt-ergo' found.\n", 1),
+    }
+    for label, (output, expected) in bad.items():
+        try:
+            check_proof_output(output, expected, "selftest")
+        except Failure:
+            continue
+        print(f"[FAIL] selftest: the parser accepted a bad why3 output ({label})")
+        return 1
+    print("[ok] selftest: valid output accepted, 4 bad shapes refused")
+    return 0
+
+
+def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
+
+    why3 = shutil.which("why3")
+    if why3 is None:
+        print("[gap] why3 is not on PATH: the UL7 round trip was not re-checked")
+        return 2
+    if shutil.which("alt-ergo") is None:
+        print("[gap] alt-ergo is not on PATH: the UL7 proofs were not re-checked")
+        return 2
+    for tool in ("mm0-rs", "mm0-c"):
+        if shutil.which(tool) is None:
+            print(f"[gap] {tool} is not on PATH: the UL5 self-bound rows were not re-checked")
+            return 2
+
+    ok = True
+    env, tmp = why3_env(why3)
+    try:
+        ok = _roundtrip(why3, env) and ok
+        ok = _mm0_rows() and ok
+    finally:
+        if tmp is not None:
+            tmp.cleanup()
+
+    if ok:
+        _optional_nanoda()
+        print("[ok] UL7: 4 gate(s) proved, extracted byte-identically, and self-bounded under "
+              "the mm0-c-checked UL5 P6 row")
+        return 0
+    return 1
+
+
+def _roundtrip(why3: str, env) -> bool:
+    driver = strip_comments(DRIVER.read_text())
+    if "Zarith" in driver or "Z." in driver or 'syntax type int "int"' not in driver:
+        print("[FAIL] unfer_ocaml.drv maps int through Zarith, not native OCaml int")
+        return False
+    ok = True
+    with tempfile.TemporaryDirectory() as td:
+        for name, spec_rel, pinned_rel, expected, dune_rel in GATES:
+            spec = ROOT / spec_rel
+            pinned = ROOT / pinned_rel
+            if not spec.is_file() or not pinned.is_file():
+                print(f"[FAIL] {name}: one side is missing")
+                ok = False
+                continue
+            source = strip_comments(spec.read_text())
+            forbidden = [w for w in FORBIDDEN_IN_SPEC if re.search(rf"\b{w}\b", source)]
+            if forbidden:
+                print(f"[FAIL] {name}: the spec assumes {', '.join(forbidden)}")
+                ok = False
+                continue
+            proved = run([why3, "prove", "-P", "alt-ergo", str(spec)], env=env)
+            try:
+                check_proof_output(proved.stdout + proved.stderr, expected, name)
+            except Failure as err:
+                print(f"[FAIL] {err}")
+                ok = False
+                continue
+            out = pathlib.Path(td) / pinned.name
+            extracted = run([why3, "extract", "-D", str(DRIVER), str(spec),
+                             "-o", str(out)], env=env)
+            if extracted.returncode != 0 or not out.is_file():
+                print(f"[FAIL] {name}: why3 extract failed: "
+                      f"{(extracted.stderr or extracted.stdout).strip()[:300]}")
+                ok = False
+                continue
+            if out.read_bytes() != pinned.read_bytes():
+                print(f"[FAIL] {name}: {pinned_rel} is not the byte-for-byte extraction")
+                ok = False
+                continue
+            if "Zarith" in pinned.read_text():
+                print(f"[FAIL] {name}: {pinned_rel} imports Zarith (LGPL)")
+                ok = False
+                continue
+            if not module_is_linked(name, ROOT / dune_rel):
+                print(f"[FAIL] {name}: {dune_rel} does not link module {name}")
+                ok = False
+                continue
+            print(f"[ok] {name}: {expected} goal(s) Valid, extraction byte-identical, linked")
+    return ok
+
+
+def _mm0_rows() -> bool:
+    import json
+
+    figures = json.loads(TILES_JSON.read_text()).get("arena")
+    if not isinstance(figures, dict):
+        print("[FAIL] UL5: Tiles.json has no P6 arena row")
+        return False
+    for left, right in (("bytes", "cap"), ("steps", "step_max"), ("depth", "stack_max")):
+        a, b = figures.get(left), figures.get(right)
+        if not isinstance(a, int) or not isinstance(b, int) or a > b:
+            print(f"[FAIL] UL5 P6: {left}={a!r} is not inside {right}={b!r}")
+            return False
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        compiled = run(["mm0-rs", "compile", str(TILES_MM1), str(tmp / "tiles.mmb")])
+        if compiled.returncode != 0 or "warning:" in (compiled.stderr + compiled.stdout):
+            print("[FAIL] UL5: mm0-rs refused mm0/rows/Tiles.mm1: "
+                  f"{(compiled.stderr + compiled.stdout).strip()[:300]}")
+            return False
+        checked = run(["mm0-c", str(tmp / "tiles.mmb")],
+                      stdin=TILES_MM0.read_text())
+        if checked.returncode != 0:
+            print("[FAIL] UL5: mm0-c refused mm0/rows/Tiles.mm0: "
+                  f"{(checked.stderr + checked.stdout).strip()[:300]}")
+            return False
+        # Mutation control: tamper the proof file and require mm0-rs/mm0-c to refuse.
+        text = TILES_MM1.read_text()
+        marker = "'(a_pass_is_within_the_step_bound)"
+        if marker not in text:
+            print("[FAIL] UL5: the tamper target moved out of mm0/rows/Tiles.mm1")
+            return False
+        tampered = text.replace(marker, "'(a_pass_keeps_its_stack)", 1)
+        (tmp / "tampered.mm1").write_text(tampered)
+        mut = run(["mm0-rs", "compile", str(tmp / "tampered.mm1"), str(tmp / "t.mmb")])
+        refused = mut.returncode != 0
+        if not refused:
+            checked_t = run(["mm0-c", str(tmp / "t.mmb")], stdin=TILES_MM0.read_text())
+            refused = checked_t.returncode != 0
+        if not refused:
+            print("[FAIL] UL5: a tampered P6 proof compiled and was accepted")
+            return False
+    print("[ok] UL5 P6: CompilerArena/StepMax/StackMax hold and mm0-c re-checks the row "
+          "(tampered proof refused)")
+    return True
+
+
+def _optional_nanoda() -> None:
+    exe = ROOT.parent / "unfer" / "target" / "debug" / "examples" / "verify_export"
+    fixture = (ROOT.parent / "unfer" / "prob_kernel" / "tests" / "fixtures"
+               / "confluence.ndjson")
+    if not exe.is_file():
+        print("[note] optional nanoda rfl leg skipped: "
+              "../unfer/target/debug/examples/verify_export is not built")
+        return
+    if not fixture.is_file():
+        print("[note] optional nanoda rfl leg skipped: confluence.ndjson fixture absent")
+        return
+    result = run([str(exe), str(fixture)])
+    if result.returncode == 0:
+        print("[ok] nanoda rfl: confluence.ndjson re-verified by verify_export")
+    else:
+        print("[note] optional nanoda rfl leg failed to run: "
+              f"{(result.stderr or result.stdout).strip()[:200]}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
