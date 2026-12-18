@@ -122,6 +122,8 @@ fn a_complete_layout_exits_zero_and_reports_every_check() {
             // find out: absence is reported and does not decide the status.
             ("cps-worker".to_string(), false, false),
             ("cps2cell".to_string(), false, false),
+            // No staged `.avm` cells under this scratch layout.
+            ("cells".to_string(), false, true),
             ("abi".to_string(), true, true),
             // The scratch bridge/rlib are not ELF images or archives, so the
             // on-disk ABI comparison is an explained gap in the report.
