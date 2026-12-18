@@ -81,6 +81,44 @@ fn fake_front_end(dir: &Path, buffer: &[u8]) -> PathBuf {
     path
 }
 
+/// A minimal AVCE v1 container: one function named `entry`, one `ret`-sized
+/// body, no relocations or imports.
+fn avce(entry: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0x4156_4345u32.to_le_bytes()); // "AVCE"
+    b.extend_from_slice(&1u16.to_le_bytes());
+    let arch = b"aarch64";
+    b.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+    b.extend_from_slice(arch);
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+    b.extend_from_slice(entry.as_bytes());
+    let body = [0xc0u8, 0x03, 0x5f, 0xd6];
+    b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    b.extend_from_slice(&body);
+    b.extend_from_slice(&0u32.to_le_bytes()); // relocations
+    b.extend_from_slice(&0u32.to_le_bytes()); // imports
+    b
+}
+
+/// A `cps2cell` stand-in that checks its input exists and writes fixed AVCE.
+fn fake_cps2cell(dir: &Path, avce: &[u8]) -> PathBuf {
+    let path = dir.join("fake-cps2cell");
+    executable(
+        &path,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = \"--allow-all\" ] || exit 8\n\
+             shift\n\
+             [ -f \"$1\" ] || exit 9\n\
+             printf '%b' '{}' > \"$2\"\n\
+             exit 0\n",
+            octal(avce)
+        ),
+    );
+    path
+}
+
 fn project_with_provider(dir: &Path, so: &Path) -> PathBuf {
     project_with_providers(dir, &[so])
 }
@@ -305,6 +343,96 @@ fn the_bundle_identity_is_normalized_across_project_roots() {
     assert!(
         !text.contains(base.to_string_lossy().as_ref()),
         "the bundle identity must not embed the project root: {text}"
+    );
+}
+
+/// U25: umbrella builds the `.avm` cell itself from its admitted bundle's
+/// CPS (`cps2cell` → AVCE → shared cell builder), signs it with the ML-DSA-65
+/// seed, and records the requested derivation hash and capability table.
+#[test]
+fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
+    let dir = scratch("emit-cell");
+    let so = build_stageprobe(&dir);
+    let project = project_with_provider(&dir, &so);
+    let austral = fake_front_end(&dir, &cps("compute", 0, 0x01));
+    let helper = fake_cps2cell(&dir, &avce("compute"));
+    std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
+    let caps = dir.join("caps.json");
+    std::fs::write(&caps, r#"[{"kind":"fs.read","path":"/data"}]"#).unwrap();
+    let cell = dir.join("bundle.avm");
+    let seed = "44".repeat(32);
+    let drv = "55".repeat(32);
+    let out = Command::new(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--project")
+        .arg(&project)
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--expect")
+        .arg("7")
+        .arg("--emit-cell")
+        .arg(&cell)
+        .arg("--cell-seed")
+        .arg(&seed)
+        .arg("--cell-drv")
+        .arg(&drv)
+        .arg("--cell-caps")
+        .arg(&caps)
+        .arg("--cps2cell")
+        .arg(&helper)
+        .arg("--")
+        .arg(dir.join("M.aum"))
+        .output()
+        .expect("run umbrella");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(stderr(&out).contains("wrote cell"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("ML-DSA-65 pubkey"), "{}", stderr(&out));
+
+    let bytes = std::fs::read(&cell).expect("cell bytes");
+    let view = avm_manifest::cell_builder::CellView::parse(&bytes).expect("valid cell layout");
+    assert_eq!(view.version, avm_manifest::cell_builder::AVMC_VERSION);
+    assert_eq!(view.drv_hash, [0x55u8; 32]);
+    assert_eq!(
+        view.capability_table,
+        serde_json::json!([{"kind": "fs.read", "path": "/data"}])
+    );
+    assert_eq!(view.symdefs.len(), 1);
+    assert_eq!(view.symdefs[0].name, "compute");
+    assert!(view.imports.is_empty());
+    let seed_bytes = [0x44u8; 32];
+    let key = avm_manifest::signing_key_from_seed(&seed_bytes);
+    view.verify_signature(&avm_manifest::verifying_key_bytes(&key))
+        .expect("the cell trailer verifies under the requested seed");
+
+    let mut tampered = bytes.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    let view = avm_manifest::cell_builder::CellView::parse(&tampered).expect("still parses");
+    assert!(
+        view.verify_signature(&avm_manifest::verifying_key_bytes(&key))
+            .is_err(),
+        "a changed signature byte must not verify"
+    );
+
+    // The cell is a project-run artifact: without a project document the
+    // request is refused before any build or front-end stage.
+    let refused = Command::new(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--emit-cell")
+        .arg(&cell)
+        .arg("--cell-seed")
+        .arg(&seed)
+        .arg("--cell-drv")
+        .arg(&drv)
+        .arg("--")
+        .arg(dir.join("M.aum"))
+        .output()
+        .expect("run umbrella");
+    assert_eq!(refused.status.code(), Some(2), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("`--emit-cell` requires `--project <json>`"),
+        "{}",
+        stderr(&refused)
     );
 }
 

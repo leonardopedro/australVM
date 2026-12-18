@@ -11,6 +11,7 @@
 #   <prefix>/bin/cps2cell                       optional CPS-to-cell converter
 #   <prefix>/share/umbrella/rscrate             optional default provider crate
 #   <prefix>/share/umbrella/cells/<name>.avm     optional signed `.avm` cells
+#   <prefix>/share/umbrella/trust/store          optional path-anchored cell signer store
 #
 # umbrella resolves the front-end from its own executable (`<prefix>/bin/austral`)
 # and `umbrella doctor` resolves the bridge from the prefix's `lib/`, so the
@@ -20,9 +21,17 @@
 # sibling `rscrate`, so a moved prefix needs no copy beside the project. Each
 # `--cell FILE` (repeatable) is checked for the `AVMC` magic and staged at
 # `share/umbrella/cells/<basename>`; a named cell that is missing or not an
-# `.avm` cell exits 3. The two cell helpers are copied when present (or named
-# with `--cps-worker`/`--cps2cell`); they, the provider crate and the cells
-# are optional pieces, so their absence is a warning, not a failed install.
+# `.avm` cell exits 3. Each `--cell-signer HEX` (repeatable) is a hex-encoded
+# 1952-byte ML-DSA-65 verifying key, written only into the path-anchored store
+# at `share/umbrella/trust/store` as `cells/<name>.avm <key>` for staged cells.
+# `doctor` trusts a key for that cell path only; a loose key file grants
+# nothing, and a signer without a cell exits 2. The store is written mode
+# 0644 under prefix directories written mode 0755, and `doctor` refuses a
+# prefix, trust or cells directory, a store, or a cell that is group- or
+# world-writable, owned by another user, or a symbolic link. The two cell
+# helpers are copied
+# when present (or named with `--cps-worker`/`--cps2cell`); they, the provider
+# crate, the cells and the store are optional pieces, so their absence warns.
 # Nothing is compiled here and no path is recorded: the copy is the product.
 #
 # Usage:
@@ -30,12 +39,13 @@
 #                            [--bridge SO] [--adapter-rt RLIB]
 #                            [--cps-worker BIN] [--cps2cell BIN]
 #                            [--rscrate DIR] [--cell FILE]...
+#                            [--cell-signer HEX]...
 #
 # Exit: 0 installed, 2 usage, 3 a required piece is missing.
 set -euo pipefail
 
 usage() {
-  sed -n '2,34p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,42p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -48,6 +58,7 @@ cps_worker=""
 cps2cell=""
 rscrate=""
 cells=()
+cell_signers=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -78,6 +89,9 @@ while [ $# -gt 0 ]; do
     --cell)
       [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
       cells+=("$2"); shift 2 ;;
+    --cell-signer)
+      [ $# -ge 2 ] || { echo "install-umbrella: $1 needs a value" >&2; exit 2; }
+      cell_signers+=("$2"); shift 2 ;;
     -h|--help)
       usage; exit 0 ;;
     --*)
@@ -188,11 +202,34 @@ for cell in "${cells[@]+"${cells[@]}"}"; do
     exit 3
   fi
 done
+for signer in "${cell_signers[@]+"${cell_signers[@]}"}"; do
+  [ -n "$signer" ] || continue
+  signer_lower=$(printf '%s' "$signer" | tr 'A-F' 'a-f')
+  if [ "${#signer_lower}" -ne 3904 ] || ! printf '%s' "$signer_lower" | grep -Eq '^[0-9a-f]{3904}$'; then
+    echo "install-umbrella: --cell-signer must be 3904 hex chars (a 1952-byte ML-DSA-65 verifying key)" >&2
+    exit 2
+  fi
+done
+if [ "${#cell_signers[@]}" -gt 0 ] && [ "${#cells[@]}" -eq 0 ]; then
+  echo "install-umbrella: --cell-signer requires at least one --cell (trust is anchored to the cell path)" >&2
+  exit 2
+fi
+staged_cell_names=""
+for cell in "${cells[@]+"${cells[@]}"}"; do
+  [ -n "$cell" ] || continue
+  name=$(basename "$cell")
+  if printf '%s\n' "$staged_cell_names" | grep -Fxq -- "$name"; then
+    echo "install-umbrella: two --cell arguments share the basename $name (the staged path would be ambiguous)" >&2
+    exit 2
+  fi
+  staged_cell_names="$staged_cell_names"$'\n'"$name"
+done
 
 install -D -m 755 "$umbrella" "$prefix/bin/umbrella"
 install -D -m 755 "$austral" "$prefix/bin/austral"
 install -D -m 755 "$bridge" "$prefix/lib/libaustral_cranelift_bridge.so"
 install -D -m 644 "$adapter_rt" "$prefix/lib/libavm_adapter_rt.rlib"
+chmod 755 "$prefix"
 if [ -n "$cps_worker" ]; then
   install -D -m 755 "$cps_worker" "$prefix/bin/cps_worker"
 fi
@@ -208,6 +245,30 @@ for cell in "${cells[@]+"${cells[@]}"}"; do
   [ -n "$cell" ] || continue
   install -D -m 644 "$cell" "$prefix/share/umbrella/cells/$(basename "$cell")"
 done
+if [ "${#cells[@]}" -gt 0 ]; then
+  chmod 755 "$prefix/share" "$prefix/share/umbrella" "$prefix/share/umbrella/cells"
+fi
+if [ "${#cell_signers[@]}" -gt 0 ]; then
+  trust_dir="$prefix/share/umbrella/trust"
+  mkdir -p "$trust_dir"
+  chmod 755 "$prefix/share" "$prefix/share/umbrella" "$trust_dir"
+  entries="$trust_dir/.store.entries.$$"
+  : > "$entries"
+  for cell in "${cells[@]+"${cells[@]}"}"; do
+    [ -n "$cell" ] || continue
+    name=$(basename "$cell")
+    for signer in "${cell_signers[@]+"${cell_signers[@]}"}"; do
+      [ -n "$signer" ] || continue
+      signer_lower=$(printf '%s' "$signer" | tr 'A-F' 'a-f')
+      printf 'cells/%s %s\n' "$name" "$signer_lower" >> "$entries"
+    done
+  done
+  sort -u "$entries" > "$trust_dir/store"
+  rm -f "$entries"
+  sed -i '1i # umbrella cell trust store v1: <cells/NAME> <ML-DSA-65 verifying key hex>' \
+    "$trust_dir/store"
+  chmod 644 "$trust_dir/store"
+fi
 
 echo "install-umbrella: installed prefix $prefix"
 echo "  front-end       $prefix/bin/austral"
@@ -227,3 +288,6 @@ for cell in "${cells[@]+"${cells[@]}"}"; do
   [ -n "$cell" ] || continue
   echo "  cell            $prefix/share/umbrella/cells/$(basename "$cell")"
  done
+if [ "${#cell_signers[@]}" -gt 0 ]; then
+  echo "  cell trust      $prefix/share/umbrella/trust/store"
+fi

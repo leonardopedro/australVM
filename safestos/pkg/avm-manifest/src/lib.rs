@@ -37,6 +37,7 @@ use ml_dsa::{
     Verifier, VerifyingKey,
 };
 
+pub mod cell_builder;
 pub mod claim;
 pub mod evidence;
 
@@ -519,6 +520,30 @@ pub fn verifying_key_bytes(key: &SigningKey<MlDsa65>) -> Vec<u8> {
     key.verifying_key().to_bytes().as_slice().to_vec()
 }
 
+/// Sign arbitrary `message` bytes with an ML-DSA-65 key from its raw 32-byte
+/// seed and return the 3309-byte signature. The raw primitive behind artifact
+/// formats that carry an ML-DSA-65 trailer (`.avm` cells) rather than the
+/// framed claim envelope.
+pub fn sign_raw_ml_dsa65(seed: &[u8; 32], message: &[u8]) -> Vec<u8> {
+    let key = signing_key_from_seed(seed);
+    key.sign(message).to_bytes().as_slice().to_vec()
+}
+
+/// Verify a raw ML-DSA-65 signature over `message` against an encoded
+/// verifying key. Fail-closed: a wrong length or a bad signature is an error.
+pub fn verify_raw_ml_dsa65(
+    verifying_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> std::result::Result<(), ManifestError> {
+    let vk = VerifyingKey::<MlDsa65>::new_from_slice(verifying_key)
+        .map_err(|e| ManifestError::Signature(format!("invalid public key: {e}")))?;
+    let sig = Signature::<MlDsa65>::try_from(signature)
+        .map_err(|e| ManifestError::Signature(format!("invalid signature encoding: {e}")))?;
+    vk.verify(message, &sig)
+        .map_err(|e| ManifestError::Signature(format!("signature mismatch: {e}")))
+}
+
 /// Sign `manifest` in place: records the verifying key and an ML-DSA-65
 /// signature over the canonical unsigned encoding (the manifest's identity
 /// digest). A legacy format is refused rather than silently emitted with a
@@ -575,6 +600,19 @@ mod tests {
         s[0] = n;
         s[31] = 0xA5;
         s
+    }
+
+    #[test]
+    fn a_raw_ml_dsa65_signature_verifies_and_a_changed_message_fails() {
+        let seed_bytes = seed(9);
+        let message = b"AVMC\x03\x00payload bytes";
+        let signature = sign_raw_ml_dsa65(&seed_bytes, message);
+        let key = verifying_key_bytes(&signing_key_from_seed(&seed_bytes));
+        assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_LEN);
+        verify_raw_ml_dsa65(&key, message, &signature).unwrap();
+        assert!(verify_raw_ml_dsa65(&key, b"AVMC\x03\x00other bytes", &signature).is_err());
+        let other = verifying_key_bytes(&signing_key_from_seed(&seed(10)));
+        assert!(verify_raw_ml_dsa65(&other, message, &signature).is_err());
     }
 
     #[test]

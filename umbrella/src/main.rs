@@ -35,6 +35,7 @@ use austral_cranelift_bridge::{
     auth, compile_entry_i64, compile_to_function_named, cranelift_clear_error,
     cranelift_last_error, execute_function, JIT_PANIC,
 };
+use avm_manifest::cell_builder::{build_cell, parse_avce, BuildCell};
 use umbrella::{
     cache, cargo, cli, elf, frontend, interface, layout, policy, process, project, provider, trust,
     worker,
@@ -52,6 +53,46 @@ fn event(value: serde_json::Value) {
     if json_mode() {
         println!("{value}");
     }
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Locate the `cps2cell` helper the way an installed prefix or a checkout has
+/// it: an explicit flag, `AVM_CPS2CELL`, beside this binary, then `PATH`.
+fn resolve_cps2cell(explicit: Option<&std::path::Path>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    if let Some(path) = std::env::var_os("AVM_CPS2CELL") {
+        if !path.is_empty() {
+            return Ok(PathBuf::from(path));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let candidate = dir.join("cps2cell");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("cps2cell");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err("cannot find `cps2cell`: pass --cps2cell <path>, set AVM_CPS2CELL, \
+         or put it beside umbrella or on PATH"
+        .to_string())
 }
 
 /// Decode 64 hex digits into a 32-byte key seed.
@@ -832,6 +873,13 @@ fn main() {
         eprintln!("{}", cli::USAGE);
         std::process::exit(2);
     }
+    // U25: a cell is built from an admitted project run, like the D24 claim
+    // payload it carries; refuse before cargo or the front-end.
+    if cli.emit_cell.is_some() && cli.project.is_none() {
+        eprintln!("umbrella: `--emit-cell` requires `--project <json>`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
 
     // U21 bounded start: a descriptor document on its own is enough to render
     // the provider wrappers. No cargo, no front-end, no dlopen.
@@ -1433,6 +1481,101 @@ fn main() {
         );
     }
 
+    // U25: umbrella builds the signed `.avm` cell itself. The front-end's CPS
+    // becomes the bridge's AVCE container (`cps2cell`), then `avm-manifest`'s
+    // shared cell builder lays out and signs the cell with the ML-DSA-65
+    // seed. The layout and signature stay in the one shared module.
+    if let Some(path) = &cli.emit_cell {
+        let artifact = match artifacts.as_slice() {
+            [only] => only,
+            _ => die("--emit-cell needs exactly one compiled CPS bundle"),
+        };
+        let seed_hex = cli.cell_seed.as_deref().expect("validated by the parser");
+        let seed = decode_hex32(seed_hex)
+            .unwrap_or_else(|| die("`--cell-seed` is not 64 hex digits"));
+        let drv_hex = cli.cell_drv.as_deref().expect("validated by the parser");
+        let drv = decode_hex32(drv_hex)
+            .unwrap_or_else(|| die("`--cell-drv` is not 64 hex digits"));
+        let caps: serde_json::Value = match &cli.cell_caps {
+            Some(cap_path) => {
+                let text = std::fs::read_to_string(cap_path).unwrap_or_else(|e| {
+                    die(format!(
+                        "cannot read cell capability table {}: {e}",
+                        cap_path.display()
+                    ))
+                });
+                let value: serde_json::Value = serde_json::from_str(&text)
+                    .unwrap_or_else(|e| die(format!("invalid cell capability table: {e}")));
+                if !(value.is_array() || value.is_object()) {
+                    die("cell capability table must be a JSON array or object");
+                }
+                value
+            }
+            None => serde_json::json!([]),
+        };
+        let helper = resolve_cps2cell(cli.cps2cell.as_deref()).unwrap_or_else(|e| die(e));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let work = std::env::temp_dir().join(format!(
+            "umbrella-cell-{}-{nanos}",
+            std::process::id()
+        ));
+        let cps_path = work.join("bundle.cps");
+        let avce_path = work.join("bundle.avce");
+        let built: Result<(Vec<u8>, usize, usize, usize), String> = (|| {
+            std::fs::create_dir_all(&work).map_err(|e| format!("create work dir: {e}"))?;
+            std::fs::write(&cps_path, &artifact.cps)
+                .map_err(|e| format!("write CPS for cps2cell: {e}"))?;
+            let output = Command::new(&helper)
+                .arg("--allow-all")
+                .arg(&cps_path)
+                .arg(&avce_path)
+                .output()
+                .map_err(|e| format!("cannot run cps2cell {}: {e}", helper.display()))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "cps2cell {} failed ({}): {}",
+                    helper.display(),
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let avce = std::fs::read(&avce_path)
+                .map_err(|e| format!("read AVCE produced by cps2cell: {e}"))?;
+            let doc = parse_avce(&avce).map_err(|e| e.to_string())?;
+            let cell = build_cell(&BuildCell {
+                drv_hash: drv,
+                capability_table: &caps,
+                avce: &doc,
+                signing_seed: &seed,
+            })
+            .map_err(|e| e.to_string())?;
+            let functions = doc.functions.len();
+            let imports = doc.imports.len();
+            let relocs: usize = doc.functions.iter().map(|f| f.relocs.len()).sum();
+            Ok((cell, functions, imports, relocs))
+        })();
+        let _ = std::fs::remove_dir_all(&work);
+        let (cell, functions, imports, relocs) =
+            built.unwrap_or_else(|e| die(format!("--emit-cell: {e}")));
+        if let Err(e) = std::fs::write(path, &cell) {
+            die(format!("cannot write cell {}: {e}", path.display()));
+        }
+        let key = avm_manifest::signing_key_from_seed(&seed);
+        let pubkey = hex_of(&avm_manifest::verifying_key_bytes(&key));
+        eprintln!(
+            "umbrella: wrote cell {} ({} bytes, {} function(s), {} import(s), \
+             {relocs} relocation(s), drv {}, ML-DSA-65 pubkey {pubkey})",
+            path.display(),
+            cell.len(),
+            functions,
+            imports,
+            drv_hex
+        );
+    }
+
     // 2b. The typed contract is admitted above, so only now may the provider be
     //     mapped: its initializer must not run for a contract the project has
     //     not approved. `ProviderSet` is retained to the end of `main`: the JIT
@@ -1569,12 +1712,9 @@ fn main() {
     };
     // U23: a supervised run hands the worker everything the generation needs to
     // run under this document: its grants, its provider and its capabilities.
-    // A multi-module bundle is still refused because one worker loads exactly one
-    // generation.
+    // U17's `--emit-cps-bundle` lowers every source module into the one CPS
+    // generation, so a multi-module run is still one generation for the worker.
     if cli.supervised {
-        if !dependencies.is_empty() {
-            die("--supervised runs one generation, so a multi-module bundle is refused");
-        }
         let deadline = std::time::Duration::from_millis(cli.deadline_ms.unwrap_or(5000));
         let memory_bytes = cli
             .worker_memory_mb

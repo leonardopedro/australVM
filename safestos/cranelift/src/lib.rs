@@ -1861,6 +1861,10 @@ pub(crate) const RS_FFI_SYMBOLS: &[KernelSymbol] = &[
         name: "rs_cap_revoke",
         addr: crate::capstd_mod::rs_cap_revoke as *const u8,
     },
+    KernelSymbol {
+        name: "rs_cap_revoke_all",
+        addr: crate::capstd_mod::rs_cap_revoke_all as *const u8,
+    },
     // U20: bounded network capabilities. A module dials through a `Net` handle
     // and the host's policy; it never receives a socket, a name or an address
     // it can reuse under a different authority.

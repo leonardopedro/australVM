@@ -31,6 +31,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--emit-trust-record <json>] [--emit-bundle-manifest <json>]\n\
        \x20            [--claim-out <file> --claim-seed <hex32> --claim-epoch <n>\n\
        \x20             [--claim-issued-unix <n>]]\n\
+       \x20            [--emit-cell <file> --cell-seed <hex32> --cell-drv <hex32>\n\
+       \x20             [--cell-caps <json>] [--cps2cell <bin>]]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -85,6 +87,18 @@ pub struct Cli {
     pub claim_epoch: Option<u64>,
     /// Issue time inside the signed message; defaults to now.
     pub claim_issued_unix: Option<u64>,
+    /// U25: build the signed `.avm` cell for the admitted bundle in umbrella
+    /// itself (front-end CPS → `cps2cell` AVCE → shared cell builder).
+    pub emit_cell: Option<PathBuf>,
+    /// The 32-byte FIPS 204 seed for the cell signature, as 64 hex digits.
+    pub cell_seed: Option<String>,
+    /// The 32-byte derivation input hash recorded in the cell, as 64 hex digits.
+    pub cell_drv: Option<String>,
+    /// Optional Cedar capability table JSON for the cell (default `[]`).
+    pub cell_caps: Option<PathBuf>,
+    /// The `cps2cell` helper to run; otherwise the environment, the umbrella
+    /// binary's directory, or `PATH` supplies it.
+    pub cps2cell: Option<PathBuf>,
     /// U18: where the run's derived artifacts live. Left unset, a project
     /// document defaults it to `<project dir>/.umbrella-cache`; a run with no
     /// project document keeps the cache off. The key is derived from every
@@ -472,6 +486,35 @@ where
                     ))
                 })?);
             }
+            "emit-cell" => {
+                once(&mut seen, "emit-cell")?;
+                cli.emit_cell = Some(path_value(
+                    take_value("emit-cell", false)?,
+                    "emit-cell",
+                )?);
+            }
+            "cell-seed" => {
+                once(&mut seen, "cell-seed")?;
+                cli.cell_seed = Some(hex32_value(take_value("cell-seed", false)?, "cell-seed")?);
+            }
+            "cell-drv" => {
+                once(&mut seen, "cell-drv")?;
+                cli.cell_drv = Some(hex32_value(take_value("cell-drv", false)?, "cell-drv")?);
+            }
+            "cell-caps" => {
+                once(&mut seen, "cell-caps")?;
+                cli.cell_caps = Some(path_value(
+                    take_value("cell-caps", false)?,
+                    "cell-caps",
+                )?);
+            }
+            "cps2cell" => {
+                once(&mut seen, "cps2cell")?;
+                cli.cps2cell = Some(path_value(
+                    take_value("cps2cell", false)?,
+                    "cps2cell",
+                )?);
+            }
             "cache-dir" => {
                 once(&mut seen, "cache-dir")?;
                 cli.cache_dir = Some(path_value(take_value("cache-dir", false)?, "cache-dir")?);
@@ -610,6 +653,23 @@ where
             ));
         }
     }
+    if cli.cell_seed.is_some()
+        || cli.cell_drv.is_some()
+        || cli.cell_caps.is_some()
+        || cli.cps2cell.is_some()
+    {
+        if cli.emit_cell.is_none() {
+            return Err(UsageError::new(
+                "`--cell-*` and `--cps2cell` build the payload of `--emit-cell <file>`; \
+                 pass `--emit-cell` in the same run",
+            ));
+        }
+    }
+    if cli.emit_cell.is_some() && (cli.cell_seed.is_none() || cli.cell_drv.is_none()) {
+        return Err(UsageError::new(
+            "`--emit-cell` needs `--cell-seed <hex32>` and `--cell-drv <hex32>`",
+        ));
+    }
 
     Ok(Parsed {
         action: Action::Run,
@@ -632,6 +692,18 @@ fn path_value(value: OsString, flag: &str) -> Result<PathBuf, UsageError> {
         )));
     }
     Ok(PathBuf::from(value))
+}
+
+fn hex32_value(value: OsString, flag: &str) -> Result<String, UsageError> {
+    let text = value
+        .to_str()
+        .ok_or_else(|| UsageError::new(format!("`--{flag}` must be valid UTF-8")))?;
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(UsageError::new(format!(
+            "`--{flag}` wants 32 bytes as 64 hex digits"
+        )));
+    }
+    Ok(text.to_string())
 }
 
 #[cfg(test)]
@@ -1135,6 +1207,51 @@ mod tests {
             "nothex",
             "--claim-epoch",
             "7",
+            "D.aum",
+        ])
+        .unwrap_err()
+        .0
+        .contains("64 hex digits"));
+    }
+
+    #[test]
+    fn cell_options_need_emit_cell_and_the_seed_and_derivation() {
+        let hex = "42".repeat(32);
+        let cli = run(&[
+            "--project",
+            "project.json",
+            "--emit-cell",
+            "bundle.avm",
+            "--cell-seed",
+            &hex,
+            "--cell-drv",
+            &hex,
+            "--cell-caps",
+            "caps.json",
+            "--cps2cell",
+            "cps2cell",
+        ]);
+        assert_eq!(cli.emit_cell, Some(PathBuf::from("bundle.avm")));
+        assert_eq!(cli.cell_seed.as_deref(), Some(hex.as_str()));
+        assert_eq!(cli.cell_drv.as_deref(), Some(hex.as_str()));
+        assert_eq!(cli.cell_caps, Some(PathBuf::from("caps.json")));
+        assert_eq!(cli.cps2cell, Some(PathBuf::from("cps2cell")));
+
+        assert!(p(&["--cell-seed", &hex, "D.aum"])
+            .unwrap_err()
+            .0
+            .contains("pass `--emit-cell`"));
+        assert!(p(&["--emit-cell", "bundle.avm", "D.aum"])
+            .unwrap_err()
+            .0
+            .contains("needs `--cell-seed <hex32>` and `--cell-drv <hex32>`"));
+        assert!(p(&[
+            "--emit-cell",
+            "bundle.avm",
+            "--cell-seed",
+            "nothex",
+            "--cell-drv",
+            &hex,
             "D.aum",
         ])
         .unwrap_err()

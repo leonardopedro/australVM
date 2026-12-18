@@ -478,6 +478,19 @@ check_py_gap_ok "UL7b: every spec with integer arithmetic declares the A1 no-wra
 check_py_gap_ok "UL7b: the A1 no-wrap band refuses each way a spec can leave it" \
     python3 "$repo_root/scripts/check-why3-a1-range" --selftest
 
+# --- UL7: the Why3 self-extension round trip for the 4 compiler gates ------
+# The four extracted OCaml gates the compiler links (`Authorize_gate`,
+# `Npu_dma_gate`, `Cps_gate`, `LiquidMeasure`) are proved by `why3 prove`,
+# re-extracted with `unfer_ocaml.drv` and compared byte for byte, and checked
+# against the UL5 P6 self-bound row (`mm0/rows/Tiles`) re-verified by `mm0-c`.
+# The optional nanoda pure-`rfl` leg runs when the `verify_export` example is
+# built; a missing binary is a note, never a pass.
+section "UL7: the Why3 self-extension round trip for the 4 compiler gates"
+check_py_gap_ok "UL7: the 4 extracted gates prove, extract byte-identically, and fit the mm0-c-checked UL5 P6 row" \
+    python3 "$repo_root/scripts/check-ul7-roundtrip"
+check_py_gap_ok "UL7: the why3 output parser refuses an Unknown goal, a short count and an empty run" \
+    python3 "$repo_root/scripts/check-ul7-roundtrip" --selftest
+
 # --- Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5) ---
 section "Phase D: the Lean4 -> DeltaNets -> MM0 certificate (docs/lean4mm0.md §5)"
 #

@@ -42,8 +42,9 @@
 //! not exist, and the check says freshness is not comparable instead of
 //! claiming it.
 
-//! A staged `.avm` cell is reported the same way: `doctor` reads only the
-//! file's `AVMC` magic and version, never maps or executes it.
+//! A staged `.avm` cell is reported the same way: `doctor` reads its `AVMC`
+//! magic, version and ML-DSA-65 trailer, and verifies the signature when a
+//! signer key is staged, but never maps or executes it.
 
 use std::path::{Path, PathBuf};
 
@@ -461,9 +462,44 @@ pub fn diagnose(austral: &Path, adapter_rt: Result<PathBuf, String>) -> Report {
     Report { checks }
 }
 
+/// Decode a hex string (no separators) into bytes; `None` on an odd length or
+/// a non-hex character.
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
+    let raw = text.as_bytes();
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        out.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Some(out)
+}
+
 /// The `AVMC` cells staged under `<prefix>/share/umbrella/cells` when the
-/// front-end lives at `<prefix>/bin/austral`. Only the header is read: a cell
-/// is signed and executed elsewhere, so `doctor` checks its shape and stops.
+/// front-end lives at `<prefix>/bin/austral`. A cell is never mapped or
+/// executed: `doctor` reads its header and, when a path-anchored trust store
+/// exists at `<prefix>/share/umbrella/trust/store`, verifies the trailer
+/// signature against the key(s) that store binds to `cells/<name>.avm`. Each
+/// store line is `<cells/NAME> <hex-key>`; a key bound to one cell never
+/// verifies another, loose `.pub` files grant nothing, and neither the store
+/// nor a cell may be a symbolic link. On Unix the trust directory, the prefix
+/// directories between `<prefix>` and the trust directory, and the store must
+/// also be owned by the effective user and must not be group- or
+/// world-writable; a prefix or trust directory that is a symbolic link or not
+/// a directory is refused before the store is read. The cells directory and
+/// each `.avm` cell file must also be real files owned by the effective user
+/// and not group- or world-writable on Unix. With no store
+/// entry the shape check is
+/// an explained gap, not a verified cell.
 fn staged_cells_check(austral: &Path) -> Check {
     let empty = || Check {
         name: "cells",
@@ -475,36 +511,253 @@ fn staged_cells_check(austral: &Path) -> Check {
         .parent()
         .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("bin"))
         .and_then(Path::parent);
-    let Some(dir) = prefix.map(|prefix| prefix.join("share/umbrella/cells")) else {
+    let Some(prefix) = prefix else {
         return empty();
     };
-    if !dir.is_dir() {
-        return empty();
-    }
-    let mut cells: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("avm"))
-                .collect()
-        })
-        .unwrap_or_default();
-    cells.sort();
-    if cells.is_empty() {
-        return empty();
-    }
+    let dir = prefix.join("share/umbrella/cells");
+    let trust_dir = prefix.join("share/umbrella/trust");
+    let store_path = trust_dir.join("store");
     let mut problems = Vec::new();
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut read_store = true;
+    let trust_path = [
+        (prefix.to_path_buf(), "prefix directory"),
+        (prefix.join("share"), "prefix directory"),
+        (prefix.join("share/umbrella"), "prefix directory"),
+        (trust_dir.clone(), "trust directory"),
+    ];
+    for (path, what) in &trust_path {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                read_store = false;
+                problems.push(format!(
+                    "{what} {} is a symbolic link (symbolic links are refused)",
+                    path.display()
+                ));
+                break;
+            }
+            Ok(meta) if !meta.is_dir() => {
+                read_store = false;
+                problems.push(format!("{what} {} is not a directory", path.display()));
+                break;
+            }
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o022 != 0 {
+                        problems.push(format!(
+                            "{what} {} is group- or world-writable (mode {mode:03o})",
+                            path.display()
+                        ));
+                    }
+                    // SAFETY: geteuid has no preconditions and reads no memory.
+                    let euid = unsafe { libc::geteuid() };
+                    if let Some(reason) = trust_owner_problem(what, meta.uid(), euid) {
+                        problems.push(format!("{}: {reason}", path.display()));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                read_store = false;
+                break;
+            }
+            Err(error) => {
+                read_store = false;
+                problems.push(format!("{}: {error}", path.display()));
+                break;
+            }
+        }
+    }
+    if problems.is_empty() {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+            return Check {
+                name: "cells",
+                required: true,
+                ok: false,
+                detail: format!(
+                    "staged cell refused: cells directory {} is a symbolic link (symbolic links are refused)",
+                    dir.display()
+                ),
+            };
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Check {
+                name: "cells",
+                required: true,
+                ok: false,
+                detail: format!(
+                    "staged cell refused: cells directory {} is not a directory",
+                    dir.display()
+                ),
+            };
+        }
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o022 != 0 {
+                    problems.push(format!(
+                        "cells directory {} is group- or world-writable (mode {mode:03o})",
+                        dir.display()
+                    ));
+                }
+                // SAFETY: geteuid has no preconditions and reads no memory.
+                let euid = unsafe { libc::geteuid() };
+                if let Some(reason) = trust_owner_problem("cells directory", meta.uid(), euid) {
+                    problems.push(format!("{}: {reason}", dir.display()));
+                }
+            }
+        }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(),
+            Err(error) => {
+                return Check {
+                    name: "cells",
+                    required: true,
+                    ok: false,
+                    detail: format!("staged cell refused: {}: {error}", dir.display()),
+                };
+            }
+        }
+    }
+    let mut cells: Vec<PathBuf> = if problems.is_empty() {
+        std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| {
+                        path.extension().and_then(|ext| ext.to_str()) == Some("avm")
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    cells.sort();
+    if cells.is_empty() && problems.is_empty() {
+        return empty();
+    }
+    if read_store {
+        match std::fs::symlink_metadata(&store_path) {
+            Ok(meta) if !meta.file_type().is_file() => problems.push(format!(
+                "trust store {} is not a regular file",
+                store_path.display()
+            )),
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o022 != 0 {
+                        problems.push(format!(
+                            "trust store {} is group- or world-writable (mode {mode:03o})",
+                            store_path.display()
+                        ));
+                    }
+                    // SAFETY: geteuid has no preconditions and reads no memory.
+                    let euid = unsafe { libc::geteuid() };
+                    if let Some(reason) = trust_store_owner_problem(meta.uid(), euid) {
+                        problems.push(format!("{}: {reason}", store_path.display()));
+                    }
+                }
+                match std::fs::read_to_string(&store_path) {
+                    Ok(text) => parse_trust_store(&text, &store_path, &mut entries, &mut problems),
+                    Err(reason) => problems.push(format!("{}: {reason}", store_path.display())),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => problems.push(format!("{}: {error}", store_path.display())),
+        }
+    }
+    let checking_signatures = !entries.is_empty();
     let mut names = Vec::new();
     for cell in &cells {
+        let name = cell
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let relative = format!("cells/{name}");
+        match std::fs::symlink_metadata(cell) {
+            Ok(meta) if !meta.file_type().is_file() => {
+                problems.push(format!(
+                    "{} is not a regular staged cell file (symbolic links are refused)",
+                    cell.display()
+                ));
+                continue;
+            }
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o022 != 0 {
+                        problems.push(format!(
+                            "{} is group- or world-writable (mode {mode:03o})",
+                            cell.display()
+                        ));
+                    }
+                    // SAFETY: geteuid has no preconditions and reads no memory.
+                    let euid = unsafe { libc::geteuid() };
+                    if let Some(reason) = trust_owner_problem("staged cell", meta.uid(), euid) {
+                        problems.push(format!("{}: {reason}", cell.display()));
+                    }
+                }
+            }
+            Err(error) => {
+                problems.push(format!("{}: {error}", cell.display()));
+                continue;
+            }
+        }
         match std::fs::read(cell) {
             Ok(bytes) if bytes.len() >= 6 && &bytes[0..4] == b"AVMC" => {
                 let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-                if version == 2 || version == 3 {
-                    names.push(format!("{} (v{version})", cell.display()));
-                } else {
+                if version != 2 && version != 3 {
                     problems.push(format!(
                         "{} names AVMC version {version} (known: 2, 3)",
+                        cell.display()
+                    ));
+                    continue;
+                }
+                if !checking_signatures {
+                    names.push(format!("{} (v{version})", cell.display()));
+                    continue;
+                }
+                let keys: Vec<&Vec<u8>> = entries
+                    .iter()
+                    .filter(|(path, _)| path == &relative)
+                    .map(|(_, key)| key)
+                    .collect();
+                if keys.is_empty() {
+                    problems.push(format!(
+                        "{} has no trust-store entry for {relative}",
+                        cell.display()
+                    ));
+                    continue;
+                }
+                let trailer = avm_manifest::ML_DSA_65_SIGNATURE_LEN;
+                if bytes.len() < 6 + trailer {
+                    problems.push(format!(
+                        "{} is too short for a v{version} ML-DSA-65 signature trailer",
+                        cell.display()
+                    ));
+                    continue;
+                }
+                let split = bytes.len() - trailer;
+                let (signed, signature) = bytes.split_at(split);
+                if keys
+                    .iter()
+                    .any(|key| avm_manifest::verify_raw_ml_dsa65(key, signed, signature).is_ok())
+                {
+                    names.push(format!("{} (v{version}, signature verified)", cell.display()));
+                } else {
+                    problems.push(format!(
+                        "{} signature does not verify under the trust-store signer for {relative}",
                         cell.display()
                     ));
                 }
@@ -516,19 +769,105 @@ fn staged_cells_check(austral: &Path) -> Check {
             Err(reason) => problems.push(format!("{}: {reason}", cell.display())),
         }
     }
-    if problems.is_empty() {
+    if !problems.is_empty() {
+        Check {
+            name: "cells",
+            required: true,
+            ok: false,
+            detail: format!("staged cell refused: {}", problems.join("; ")),
+        }
+    } else if !checking_signatures {
+        Check {
+            name: "cells",
+            required: false,
+            ok: true,
+            detail: format!(
+                "{}; signature not checked: no path-anchored trust store at {}",
+                names.join(", "),
+                store_path.display()
+            ),
+        }
+    } else {
         Check {
             name: "cells",
             required: true,
             ok: true,
             detail: names.join(", "),
         }
+    }
+}
+
+#[cfg(unix)]
+fn trust_owner_problem(what: &str, owner: u32, euid: u32) -> Option<String> {
+    if owner == euid {
+        None
     } else {
-        Check {
-            name: "cells",
-            required: true,
-            ok: false,
-            detail: format!("staged cell refused: {}", problems.join("; ")),
+        Some(format!(
+            "{what} is owned by uid {owner}, not the effective user uid {euid}"
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn trust_store_owner_problem(owner: u32, euid: u32) -> Option<String> {
+    trust_owner_problem("trust store", owner, euid)
+}
+
+/// Parse the path-anchored trust store: comments (`#`) and blank lines are
+/// ignored, every other line is `<cells/NAME> <hex-key>` with exactly one
+/// path component under `cells/`. Any other shape is a named problem.
+fn parse_trust_store(
+    text: &str,
+    store_path: &Path,
+    entries: &mut Vec<(String, Vec<u8>)>,
+    problems: &mut Vec<String>,
+) {
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(cell), Some(key), None) = (fields.next(), fields.next(), fields.next()) else {
+            problems.push(format!(
+                "{}:{} expects `<cells/NAME> <hex-key>`",
+                store_path.display(),
+                index + 1
+            ));
+            continue;
+        };
+        let valid_path = cell.strip_prefix("cells/").is_some_and(|name| {
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.contains('/')
+                && !name.contains('\\')
+                && name.ends_with(".avm")
+        });
+        if !valid_path {
+            problems.push(format!(
+                "{}:{} names `{cell}`, not a cell path `cells/<name>.avm`",
+                store_path.display(),
+                index + 1
+            ));
+            continue;
+        }
+        match decode_hex(key) {
+            Some(bytes) if bytes.len() == avm_manifest::ML_DSA_65_VERIFYING_KEY_LEN => {
+                entries.push((cell.to_string(), bytes))
+            }
+            Some(bytes) => problems.push(format!(
+                "{}:{} holds {} bytes for {cell}, not a {}-byte ML-DSA-65 verifying key",
+                store_path.display(),
+                index + 1,
+                bytes.len(),
+                avm_manifest::ML_DSA_65_VERIFYING_KEY_LEN
+            )),
+            None => problems.push(format!(
+                "{}:{} holds a non-hex key for {cell}",
+                store_path.display(),
+                index + 1
+            )),
         }
     }
 }
@@ -898,10 +1237,254 @@ mod tests {
         std::fs::create_dir_all(&cells).unwrap();
         let good = cells.join("constant.avm");
         std::fs::write(&good, b"AVMC\x03\x00rest").unwrap();
+        // With no signer key staged, only the shape is checked: an explained
+        // gap, never a verified cell.
         let staged = staged_cells_check(&austral);
-        assert!(staged.ok && staged.required, "{staged:?}");
+        assert!(staged.ok && !staged.required, "{staged:?}");
         assert!(staged.detail.contains("constant.avm (v3)"), "{}", staged.detail);
         assert!(staged.detail.contains(&scratch.dir.display().to_string()));
+        assert!(staged.detail.contains("signature not checked"), "{}", staged.detail);
+
+        // With a signer key staged, a real ML-DSA-65 trailer is verified.
+        let seed = [7u8; 32];
+        let key = avm_manifest::verifying_key_bytes(&avm_manifest::signing_key_from_seed(&seed));
+        let trust = scratch.dir.join("share/umbrella/trust");
+        std::fs::create_dir_all(&trust).unwrap();
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let key_hex = hex(&key);
+        let payload = b"AVMC\x03\x00rest".to_vec();
+        let signature = avm_manifest::sign_raw_ml_dsa65(&seed, &payload);
+        let mut signed_cell = payload.clone();
+        signed_cell.extend_from_slice(&signature);
+        std::fs::write(&good, &signed_cell).unwrap();
+
+        // A loose `.pub` file grants no trust: only the path-anchored store does.
+        std::fs::write(trust.join("demo.pub"), &key_hex).unwrap();
+        let loose = staged_cells_check(&austral);
+        assert!(loose.ok && !loose.required, "{loose:?}");
+        assert!(loose.detail.contains("signature not checked"), "{}", loose.detail);
+
+        // A store entry naming another cell does not vouch for this one.
+        let store = trust.join("store");
+        std::fs::write(&store, format!("# trust store\ncells/other.avm {key_hex}\n")).unwrap();
+        let wrong_path = staged_cells_check(&austral);
+        assert!(wrong_path.required && !wrong_path.ok, "{wrong_path:?}");
+        assert!(
+            wrong_path.detail.contains("has no trust-store entry for cells/constant.avm"),
+            "{}",
+            wrong_path.detail
+        );
+
+        // Bound to this cell's path, the real ML-DSA-65 trailer verifies.
+        std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+        let verified = staged_cells_check(&austral);
+        assert!(verified.ok && verified.required, "{verified:?}");
+        assert!(verified.detail.contains("constant.avm (v3, signature verified)"), "{}", verified.detail);
+
+        // One changed byte in the signed payload breaks the signature, and a
+        // broken signature decides the status.
+        let mut tampered = signed_cell.clone();
+        tampered[6] ^= 0x01;
+        std::fs::write(&good, &tampered).unwrap();
+        let refused = staged_cells_check(&austral);
+        assert!(refused.required && !refused.ok, "{refused:?}");
+        assert!(refused.detail.contains("signature does not verify"), "{}", refused.detail);
+        std::fs::write(&good, &signed_cell).unwrap();
+
+        // A malformed store line or a path outside `cells/` is refused by line.
+        std::fs::write(&store, "../escape.avm deadbeef\n").unwrap();
+        let escape = staged_cells_check(&austral);
+        assert!(escape.required && !escape.ok, "{escape:?}");
+        assert!(escape.detail.contains("store:1 names `../escape.avm`"), "{}", escape.detail);
+        std::fs::write(&store, format!("cells/constant.avm {key_hex} extra\n")).unwrap();
+        let shape = staged_cells_check(&austral);
+        assert!(shape.required && !shape.ok, "{shape:?}");
+        assert!(shape.detail.contains("store:1 expects `<cells/NAME> <hex-key>`"), "{}", shape.detail);
+
+        // A group- or world-writable trust store is refused, and the same
+        // mode restored to 0644 verifies again.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let writable = staged_cells_check(&austral);
+            assert!(writable.required && !writable.ok, "{writable:?}");
+            assert!(
+                writable.detail.contains("is group- or world-writable (mode 666)"),
+                "{}",
+                writable.detail
+            );
+            assert!(!writable.detail.contains("signature verified"), "{}", writable.detail);
+            std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // A trust store owned by another user is refused.
+        #[cfg(unix)]
+        {
+            let reason = trust_store_owner_problem(1234, 5678).unwrap();
+            assert_eq!(
+                reason,
+                "trust store is owned by uid 1234, not the effective user uid 5678"
+            );
+            assert!(trust_store_owner_problem(1234, 1234).is_none());
+        }
+
+        // A group- or world-writable trust directory is refused, and a
+        // symlinked trust directory is refused before the store is read.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+            std::fs::set_permissions(&trust, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let writable_dir = staged_cells_check(&austral);
+            assert!(writable_dir.required && !writable_dir.ok, "{writable_dir:?}");
+            assert!(
+                writable_dir.detail.contains("trust directory")
+                    && writable_dir
+                        .detail
+                        .contains("is group- or world-writable (mode 777)"),
+                "{}",
+                writable_dir.detail
+            );
+            assert!(!writable_dir.detail.contains("signature verified"), "{}", writable_dir.detail);
+            std::fs::set_permissions(&trust, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let real_trust = scratch.dir.join("share/umbrella/trust-real");
+            std::fs::rename(&trust, &real_trust).unwrap();
+            std::os::unix::fs::symlink(&real_trust, &trust).unwrap();
+            let linked_dir = staged_cells_check(&austral);
+            assert!(linked_dir.required && !linked_dir.ok, "{linked_dir:?}");
+            assert!(
+                linked_dir.detail.contains("trust directory")
+                    && linked_dir.detail.contains("is a symbolic link"),
+                "{}",
+                linked_dir.detail
+            );
+            std::fs::remove_file(&trust).unwrap();
+            std::fs::rename(&real_trust, &trust).unwrap();
+            let restored = staged_cells_check(&austral);
+            assert!(restored.ok && restored.required, "{restored:?}");
+            assert!(restored.detail.contains("signature verified"), "{}", restored.detail);
+        }
+
+        // A writable or symlinked prefix directory above the trust directory
+        // is refused too.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+            let umbrella_dir = scratch.dir.join("share/umbrella");
+            std::fs::set_permissions(&umbrella_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let writable_component = staged_cells_check(&austral);
+            assert!(writable_component.required && !writable_component.ok, "{writable_component:?}");
+            assert!(
+                writable_component.detail.contains("prefix directory")
+                    && writable_component
+                        .detail
+                        .contains("is group- or world-writable (mode 777)"),
+                "{}",
+                writable_component.detail
+            );
+            std::fs::set_permissions(&umbrella_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let real_share = scratch.dir.join("share-real");
+            std::fs::rename(scratch.dir.join("share"), &real_share).unwrap();
+            std::os::unix::fs::symlink(&real_share, scratch.dir.join("share")).unwrap();
+            let linked_component = staged_cells_check(&austral);
+            assert!(linked_component.required && !linked_component.ok, "{linked_component:?}");
+            assert!(
+                linked_component.detail.contains("prefix directory")
+                    && linked_component.detail.contains("is a symbolic link"),
+                "{}",
+                linked_component.detail
+            );
+            std::fs::remove_file(scratch.dir.join("share")).unwrap();
+            std::fs::rename(&real_share, scratch.dir.join("share")).unwrap();
+            let restored_component = staged_cells_check(&austral);
+            assert!(restored_component.ok && restored_component.required, "{restored_component:?}");
+            assert!(restored_component.detail.contains("signature verified"), "{}", restored_component.detail);
+
+            let reason = trust_owner_problem("prefix directory", 1234, 5678).unwrap();
+            assert_eq!(
+                reason,
+                "prefix directory is owned by uid 1234, not the effective user uid 5678"
+            );
+        }
+
+        // A symlinked cell is not a staged regular file.
+        #[cfg(unix)]
+        {
+            std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+            let link = cells.join("link.avm");
+            std::os::unix::fs::symlink(&good, &link).unwrap();
+            let linked = staged_cells_check(&austral);
+            assert!(linked.required && !linked.ok, "{linked:?}");
+            assert!(
+                linked.detail.contains("link.avm is not a regular staged cell file"),
+                "{}",
+                linked.detail
+            );
+            std::fs::remove_file(&link).unwrap();
+        }
+
+        // The cells directory and a cell file are refused when group- or
+        // world-writable, or when the cells directory is a symbolic link.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&store, format!("cells/constant.avm {key_hex}\n")).unwrap();
+            std::fs::set_permissions(&cells, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let writable_cells = staged_cells_check(&austral);
+            assert!(writable_cells.required && !writable_cells.ok, "{writable_cells:?}");
+            assert!(
+                writable_cells.detail.contains("cells directory")
+                    && writable_cells
+                        .detail
+                        .contains("is group- or world-writable (mode 777)"),
+                "{}",
+                writable_cells.detail
+            );
+            std::fs::set_permissions(&cells, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let writable_cell = staged_cells_check(&austral);
+            assert!(writable_cell.required && !writable_cell.ok, "{writable_cell:?}");
+            assert!(
+                writable_cell
+                    .detail
+                    .contains("constant.avm is group- or world-writable (mode 666)"),
+                "{}",
+                writable_cell.detail
+            );
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let restored_cell = staged_cells_check(&austral);
+            assert!(restored_cell.ok && restored_cell.required, "{restored_cell:?}");
+
+            let real_cells = scratch.dir.join("share/umbrella/cells-real");
+            std::fs::rename(&cells, &real_cells).unwrap();
+            std::os::unix::fs::symlink(&real_cells, &cells).unwrap();
+            let linked_cells = staged_cells_check(&austral);
+            assert!(linked_cells.required && !linked_cells.ok, "{linked_cells:?}");
+            assert!(
+                linked_cells.detail.contains("cells directory")
+                    && linked_cells.detail.contains("is a symbolic link"),
+                "{}",
+                linked_cells.detail
+            );
+            std::fs::remove_file(&cells).unwrap();
+            std::fs::rename(&real_cells, &cells).unwrap();
+            let restored_cells = staged_cells_check(&austral);
+            assert!(restored_cells.ok && restored_cells.required, "{restored_cells:?}");
+
+            let reason = trust_owner_problem("staged cell", 1234, 5678).unwrap();
+            assert_eq!(
+                reason,
+                "staged cell is owned by uid 1234, not the effective user uid 5678"
+            );
+        }
 
         std::fs::write(cells.join("broken.avm"), b"NOPE\x03\x00").unwrap();
         let broken = staged_cells_check(&austral);

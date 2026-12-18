@@ -283,6 +283,226 @@ fn the_installer_refuses_a_cell_without_the_avmc_magic() {
 }
 
 #[test]
+fn the_installer_stages_a_cell_signer_and_doctor_verifies_the_trailer() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let seed = [7u8; 32];
+    let key = avm_manifest::verifying_key_bytes(&avm_manifest::signing_key_from_seed(&seed));
+    let key_hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let payload = b"AVMC\x03\x00fixture".to_vec();
+    let signature = avm_manifest::sign_raw_ml_dsa65(&seed, &payload);
+    let cell = scratch.dir.join("signed.avm");
+    let mut signed = payload.clone();
+    signed.extend_from_slice(&signature);
+    std::fs::write(&cell, &signed).unwrap();
+    let prefix = scratch.dir.join("signed-prefix");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell")
+        .arg(&cell)
+        .arg("--cell-signer")
+        .arg(&key_hex)
+        .output()
+        .expect("run the installer");
+    assert!(
+        out.status.success(),
+        "installer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = prefix.join("share/umbrella/trust/store");
+    let store_text = std::fs::read_to_string(&store).expect("staged trust store");
+    assert!(
+        store_text.contains(&format!("cells/signed.avm {key_hex}")),
+        "store path binding missing: {store_text}"
+    );
+    assert!(
+        !prefix.join("share/umbrella/trust").join(format!("{}.pub", &key_hex[..16])).exists(),
+        "a loose key file was staged beside the trust store"
+    );
+
+    let out = doctor(&prefix);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
+    assert_eq!(event["ok"], true);
+    let cells = check(&event, "cells")["detail"].as_str().unwrap();
+    assert!(cells.contains("signature verified"), "cells detail: {cells}");
+
+    // One changed byte in the signed payload breaks the trailer signature.
+    let staged_cell = prefix.join("share/umbrella/cells/signed.avm");
+    let mut tampered = std::fs::read(&staged_cell).unwrap();
+    tampered[6] ^= 0x01;
+    std::fs::write(&staged_cell, tampered).unwrap();
+    let out = doctor(&prefix);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ne!(out.status.code(), Some(0), "tampered cell accepted: {stdout}");
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
+    assert_eq!(event["ok"], false);
+    let cells = check(&event, "cells")["detail"].as_str().unwrap();
+    assert!(cells.contains("signature does not verify"), "cells detail: {cells}");
+}
+
+#[test]
+fn a_key_bound_to_one_cell_does_not_verify_another_cell() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let seed = [7u8; 32];
+    let key = avm_manifest::verifying_key_bytes(&avm_manifest::signing_key_from_seed(&seed));
+    let key_hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let payload = b"AVMC\x03\x00fixture".to_vec();
+    let signature = avm_manifest::sign_raw_ml_dsa65(&seed, &payload);
+    let signed = {
+        let mut cell = payload.clone();
+        cell.extend_from_slice(&signature);
+        cell
+    };
+    let cell = scratch.dir.join("signed.avm");
+    std::fs::write(&cell, &signed).unwrap();
+    let prefix = scratch.dir.join("anchor-prefix");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell")
+        .arg(&cell)
+        .arg("--cell-signer")
+        .arg(&key_hex)
+        .output()
+        .expect("run the installer");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // A second cell signed by the same key but with no store entry for its
+    // path is refused: the key is bound to `cells/signed.avm` only.
+    let other = prefix.join("share/umbrella/cells/other.avm");
+    std::fs::write(&other, &signed).unwrap();
+    let out = doctor(&prefix);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ne!(out.status.code(), Some(0), "unbound cell accepted: {stdout}");
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
+    let cells = check(&event, "cells")["detail"].as_str().unwrap();
+    assert!(
+        cells.contains("other.avm has no trust-store entry for cells/other.avm"),
+        "cells detail: {cells}"
+    );
+}
+
+#[test]
+fn a_loose_pub_key_file_does_not_grant_trust() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let seed = [7u8; 32];
+    let key = avm_manifest::verifying_key_bytes(&avm_manifest::signing_key_from_seed(&seed));
+    let key_hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let payload = b"AVMC\x03\x00fixture".to_vec();
+    let signature = avm_manifest::sign_raw_ml_dsa65(&seed, &payload);
+    let cell = scratch.dir.join("loose.avm");
+    let mut signed = payload.clone();
+    signed.extend_from_slice(&signature);
+    std::fs::write(&cell, &signed).unwrap();
+    let prefix = scratch.dir.join("loose-prefix");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell")
+        .arg(&cell)
+        .output()
+        .expect("run the installer");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let trust = prefix.join("share/umbrella/trust");
+    std::fs::create_dir_all(&trust).unwrap();
+    std::fs::write(trust.join(format!("{}.pub", &key_hex[..16])), &key_hex).unwrap();
+    let out = doctor(&prefix);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let event: serde_json::Value = serde_json::from_str(stdout.trim()).expect("one JSON event");
+    let cells = check(&event, "cells")["detail"].as_str().unwrap();
+    assert!(cells.contains("signature not checked"), "cells detail: {cells}");
+    assert!(!cells.contains("signature verified"), "cells detail: {cells}");
+}
+
+#[test]
+fn the_installer_refuses_a_signer_without_a_cell() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let key_hex: String = [b'a'; 3904].iter().map(|b| *b as char).collect();
+    let prefix = scratch.dir.join("signer-only");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell-signer")
+        .arg(&key_hex)
+        .output()
+        .expect("run the installer");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--cell-signer requires at least one --cell"), "{stderr}");
+    assert!(!prefix.join("bin/umbrella").exists(), "a refused install wrote nothing");
+}
+
+#[test]
+fn the_installer_refuses_a_malformed_cell_signer() {
+    let scratch = Scratch::new();
+    let (austral, bridge, rlib) = scratch.sources();
+    let prefix = scratch.dir.join("bad-signer");
+    let out = Command::new("bash")
+        .arg(installer())
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--umbrella")
+        .arg(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--bridge")
+        .arg(&bridge)
+        .arg("--adapter-rt")
+        .arg(&rlib)
+        .arg("--cell-signer")
+        .arg("not-a-key")
+        .output()
+        .expect("run the installer");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--cell-signer"), "{stderr}");
+    assert!(!prefix.join("bin/umbrella").exists(), "a refused install wrote nothing");
+}
+
+#[test]
 fn the_installer_requires_a_prefix() {
     let out = Command::new("bash")
         .arg(installer())

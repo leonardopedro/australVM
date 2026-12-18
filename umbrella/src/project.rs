@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 
 use austral_cranelift_bridge::capstd_mod::caps::{FsRights, RootGrant};
-use austral_cranelift_bridge::netstd_mod::{Endpoint, IpNet, NetPolicy};
+use austral_cranelift_bridge::netstd_mod::{ClientIdentity, Endpoint, IpNet, NetPolicy};
 use serde::Deserialize;
 
 use crate::frontend::Hardening;
@@ -188,6 +188,14 @@ pub struct NetworkCapability {
     /// means TLS is refused rather than downgraded.
     #[serde(default)]
     pub ca: Option<PathBuf>,
+    /// U23: PEM or DER client certificate chain (relative to the project
+    /// document) presented when the TLS peer requests client authentication.
+    /// Must be named together with `client_key` and requires `ca`.
+    #[serde(default)]
+    pub client_cert: Option<PathBuf>,
+    /// U23: PEM or DER PKCS#8 private key for `client_cert`.
+    #[serde(default)]
+    pub client_key: Option<PathBuf>,
     /// Connect and per-IO deadline.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
@@ -359,7 +367,11 @@ pub fn install_capabilities(
                 net.endpoints.len(),
                 net.allow_ips.join(","),
                 if net.ca.is_some() {
-                    "TLS anchor granted"
+                    if net.client_cert.is_some() && net.client_key.is_some() {
+                        "TLS anchor and client identity granted"
+                    } else {
+                        "TLS anchor granted"
+                    }
                 } else {
                     "no TLS anchor"
                 }
@@ -408,11 +420,47 @@ impl Capabilities {
             }
             None => Vec::new(),
         };
-        NetPolicy::new(
+        let client = match (&net.client_cert, &net.client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert_path = if cert_path.is_absolute() {
+                    cert_path.clone()
+                } else {
+                    base.join(cert_path)
+                };
+                let cert_bytes = std::fs::read(&cert_path).map_err(|e| {
+                    format!(
+                        "capabilities.network.client_cert {}: {e}",
+                        cert_path.display()
+                    )
+                })?;
+                let key_path = if key_path.is_absolute() {
+                    key_path.clone()
+                } else {
+                    base.join(key_path)
+                };
+                let key_bytes = std::fs::read(&key_path).map_err(|e| {
+                    format!("capabilities.network.client_key {}: {e}", key_path.display())
+                })?;
+                Some(
+                    ClientIdentity::from_bytes(&cert_bytes, &key_bytes).map_err(|e| {
+                        format!("capabilities.network client identity: {e}")
+                    })?,
+                )
+            }
+            (None, None) => None,
+            _ => {
+                return Err(
+                    "capabilities.network.client_cert and client_key must be named together"
+                        .to_string(),
+                )
+            }
+        };
+        NetPolicy::with_client_identity(
             &net.endpoints,
             &net.allow_ips,
             anchors,
             std::time::Duration::from_millis(net.timeout_ms.unwrap_or(5000)),
+            client,
         )
         .map(Some)
         .map_err(|e| format!("capabilities.network: {e}"))
@@ -551,7 +599,14 @@ pub fn parse(path: &Path, text: &str) -> Result<Project, String> {
         reject_unknown(
             network,
             "capabilities.network.",
-            &["endpoints", "allow_ips", "ca", "timeout_ms"],
+            &[
+                "endpoints",
+                "allow_ips",
+                "ca",
+                "client_cert",
+                "client_key",
+                "timeout_ms",
+            ],
             &mut unknown,
         );
     }
@@ -782,6 +837,31 @@ fn validate(path: &Path, p: &Project) -> Result<(), String> {
                 .is_some_and(|path| path.as_os_str().is_empty())
             {
                 problems.push("`capabilities.network.ca` is empty".to_string());
+            }
+            if net.client_cert.is_some() != net.client_key.is_some() {
+                problems.push(
+                    "`capabilities.network.client_cert` and `client_key` must be named together"
+                        .to_string(),
+                );
+            }
+            if net.client_cert.is_some() && net.ca.is_none() {
+                problems.push(
+                    "`capabilities.network.client_cert` needs a `ca` trust anchor".to_string(),
+                );
+            }
+            if net
+                .client_cert
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                problems.push("`capabilities.network.client_cert` is empty".to_string());
+            }
+            if net
+                .client_key
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                problems.push("`capabilities.network.client_key` is empty".to_string());
             }
         }
     }
@@ -1289,6 +1369,53 @@ mod tests {
             let error = parse(p(), &document).expect_err("malformed network capability");
             assert!(error.contains(needle), "{error}");
         }
+    }
+
+    /// U23: mTLS client identity fields are strict and paired: one without the
+    /// other, an empty path, or a client identity without a trust anchor all
+    /// fail by field, never by silently dropping the identity.
+    #[test]
+    fn a_network_client_identity_is_paired_and_needs_an_anchor() {
+        let both = WITH_NET.replace(
+            "\"ca\": \"ca.pem\"",
+            "\"ca\": \"ca.pem\", \"client_cert\": \"client.der\", \"client_key\": \"client.key\"",
+        );
+        let doc = parse(p(), &both).expect("paired client identity parses");
+        let net = doc
+            .capabilities
+            .as_ref()
+            .and_then(|caps| caps.network.as_ref())
+            .expect("network block");
+        assert_eq!(net.client_cert.as_deref(), Some(std::path::Path::new("client.der")));
+        assert_eq!(net.client_key.as_deref(), Some(std::path::Path::new("client.key")));
+        assert!(parse(p(), WITH_NET).expect("plain network block").capabilities.is_some());
+
+        let lone_cert = WITH_NET.replace(
+            "\"ca\": \"ca.pem\"",
+            "\"ca\": \"ca.pem\", \"client_cert\": \"client.der\"",
+        );
+        let error = parse(p(), &lone_cert).expect_err("lone client cert");
+        assert!(
+            error.contains("`capabilities.network.client_cert` and `client_key` must be named together"),
+            "{error}"
+        );
+        let no_anchor = WITH_NET
+            .replace("\"ca\": \"ca.pem\",", "")
+            .replace(
+                "\"allow_ips\": [\"127.0.0.0/8\", \"10.0.0.0/8\"],",
+                "\"allow_ips\": [\"127.0.0.0/8\", \"10.0.0.0/8\"], \"client_cert\": \"client.der\", \"client_key\": \"client.key\",",
+            );
+        let error = parse(p(), &no_anchor).expect_err("client identity without anchor");
+        assert!(
+            error.contains("`capabilities.network.client_cert` needs a `ca` trust anchor"),
+            "{error}"
+        );
+        let empty_cert = WITH_NET.replace(
+            "\"ca\": \"ca.pem\"",
+            "\"ca\": \"ca.pem\", \"client_cert\": \"\", \"client_key\": \"client.key\"",
+        );
+        let error = parse(p(), &empty_cert).expect_err("empty client cert path");
+        assert!(error.contains("`capabilities.network.client_cert` is empty"), "{error}");
     }
 
     /// U26: a `compile` block is the hardened profile's request. It is part of
