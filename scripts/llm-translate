@@ -1649,7 +1649,7 @@ cmd_behaviour() {
 
 # ── selftest ────────────────────────────────────────────────────────────────
 #
-# One hundred and ninety-eight rows, each a property of the loop rather than of a model: a missing
+# Two hundred and one rows, each a property of the loop rather than of a model: a missing
 # generator, a clean candidate, a changed literal, a cheat body that the
 # closed-value gate accepts and the open-body gate refuses, a compile error, a
 # missing oracle, a body outside the fragment, a repair that needs the second
@@ -1830,6 +1830,8 @@ cmd_selftest() {
     local loop_while_nested_while_ref="$fixtures/LoopWhileNestedWhile.aum"
     local loop_while_nested_while_let_rust="$fixtures/LoopWhileNestedWhileLet.rs"
     local loop_while_nested_while_let_ref="$fixtures/LoopWhileNestedWhileLet.aum"
+    local loop_while_if_nested_while_rust="$fixtures/LoopWhileIfNestedWhile.rs"
+    local loop_while_if_nested_while_ref="$fixtures/LoopWhileIfNestedWhile.aum"
     local bool_and_rust="$fixtures/BoolAnd.rs"
     local bool_or_rust="$fixtures/BoolOr.rs"
     local bool_not_rust="$fixtures/BoolNot.rs"
@@ -1952,6 +1954,8 @@ cmd_selftest() {
     [ -r "$loop_while_nested_while_ref" ] || die 2 "missing fixture: $loop_while_nested_while_ref"
     [ -r "$loop_while_nested_while_let_rust" ] || die 2 "missing fixture: $loop_while_nested_while_let_rust"
     [ -r "$loop_while_nested_while_let_ref" ] || die 2 "missing fixture: $loop_while_nested_while_let_ref"
+    [ -r "$loop_while_if_nested_while_rust" ] || die 2 "missing fixture: $loop_while_if_nested_while_rust"
+    [ -r "$loop_while_if_nested_while_ref" ] || die 2 "missing fixture: $loop_while_if_nested_while_ref"
     [ -r "$bool_and_rust" ] || die 2 "missing fixture: $bool_and_rust"
     [ -r "$bool_or_rust" ] || die 2 "missing fixture: $bool_or_rust"
     [ -r "$bool_not_rust" ] || die 2 "missing fixture: $bool_not_rust"
@@ -3303,6 +3307,19 @@ BEH_EOF
             st_ok "behaviour: a let local inside a bounded while loop nested inside a bounded while loop agrees on the input set"
         else
             st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileNestedWhileLet (rc=$rc)"
+            printf '%s\n' "$out" | sed 's/^/         /'
+        fi
+
+        # 199. M3 behavioural gate for a bounded `while` loop nested inside the
+        #      `if` arm of a bounded `while` loop.
+        out=$("$SELF" behaviour --rust "$loop_while_if_nested_while_rust" --austral "$loop_while_if_nested_while_ref" --function sum_to \
+            --inputs "0;4" 2>&1)
+        rc=$?
+        if [ "$rc" -eq 0 ] \
+            && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIfNestedWhile.rs: sum_to agrees on 2 input(s): 0 => 0; 4 => 24;'; then
+            st_ok "behaviour: a bounded while loop nested inside the if arm of a bounded while loop agrees on the input set"
+        else
+            st_no "behaviour: expected exit 0 naming the two outputs for LoopWhileIfNestedWhile (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
@@ -4855,6 +4872,39 @@ RS_EOF
                     st_ok "rust-cps control: a changed inner bound on a let in a nested bounded while is reported different, with both bodies shown"
                 else
                     st_no "rust-cps control: expected exit 1 naming let v6 = 1 in the reference body (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 200. M3 `rust-cps`: a bounded `while` loop nested inside the
+                #      `if` arm of a bounded `while` loop lowers to the
+                #      compiler's body.
+                out=$("$SELF" rust-cps --rust "$loop_while_if_nested_while_rust" --austral "$loop_while_if_nested_while_ref" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q '\[pass\].*LoopWhileIfNestedWhile.rs: sum_to lowers to the same CPS body as .*LoopWhileIfNestedWhile.aum: let v1 = 0; v1 = 0; let v2 = 0; skip; let v3 = 2; skip; let v4 = v2; skip; while (v4 <= v3) { let v5 = (v4 > 0); skip; if v5 { let v6 = 0; skip; let v7 = 2; skip; let v8 = v6; skip; while (v8 <= v7) { let v9 = (v1 + n); skip; v1 = v9; v8 = (v8 + 1) } } else { skip }; v4 = (v4 + 1) }; return v1'; then
+                    st_ok "rust-cps: a bounded while loop nested inside the if arm of a bounded while loop lowers to the compiler's body"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 200 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps: expected exit 0 naming the nested-while-in-if shape for LoopWhileIfNestedWhile.rs (rc=$rc)"
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                fi
+
+                # 201. The loop-while-if-nested-while control: a changed condition
+                #      (`i > 1`) in the reference is a different CPS body.
+                sed 's/if i > 0 then/if i > 1 then/' "$loop_while_if_nested_while_ref" > "$tmp/loop-while-if-nested-while-1.aum"
+                out=$("$SELF" rust-cps --rust "$loop_while_if_nested_while_rust" --austral "$tmp/loop-while-if-nested-while-1.aum" --function sum_to 2>&1)
+                rc=$?
+                if [ "$rc" -eq 1 ] \
+                    && printf '%s' "$out" | grep -q '\[FAIL\].*LoopWhileIfNestedWhile.rs: sum_to lowers to a different CPS body' \
+                    && printf '%s' "$out" | grep -q 'rust:.*let v5 = (v4 > 0)' \
+                    && printf '%s' "$out" | grep -q 'austral:.*let v5 = (v4 > 1)'; then
+                    st_ok "rust-cps control: a changed condition on a while nested inside the if arm of a bounded while loop is reported different, with both bodies shown"
+                elif [ "$rc" -eq 2 ] && printf '%s' "$out" | grep -q '\[gap\]'; then
+                    st_gap 'row 201 not made: logos rust-cps refuses `if` in the Rust fragment'
+                    printf '%s\n' "$out" | sed 's/^/         /'
+                else
+                    st_no "rust-cps control: expected exit 1 naming let v5 = (v4 > 1) in the reference body (rc=$rc)"
                     printf '%s\n' "$out" | sed 's/^/         /'
                 fi
             fi
