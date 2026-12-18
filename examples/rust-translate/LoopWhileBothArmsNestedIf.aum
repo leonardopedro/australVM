@@ -1,0 +1,25 @@
+module body LoopWhileBothArmsNestedIf is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 5 do
+            if i > 3 then
+                if n > 1 then
+                    total := total + n;
+                else
+                    total := total + 1;
+                end if;
+            else
+                if n > 2 then
+                    total := total + 2;
+                else
+                    total := total + 3;
+                end if;
+            end if;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4);
+    end;
+end module body.
