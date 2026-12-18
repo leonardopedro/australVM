@@ -69,6 +69,39 @@ fn infinite_loop() -> Vec<u8> {
     body
 }
 
+/// A CPS v1 module with two functions: `helper` returning `helper_body` and
+/// `entry` returning `entry_body`. This is the shape U17's `--emit-cps-bundle`
+/// writes when more than one source module is lowered into one artifact.
+fn two_function_cps(
+    helper: &str,
+    helper_body: Vec<u8>,
+    entry: &str,
+    entry_body: Vec<u8>,
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&0x43505331u32.to_le_bytes()); // magic v1
+    buf.extend_from_slice(&2u32.to_le_bytes()); // two functions
+    for (name, body) in [(helper, helper_body), (entry, entry_body)] {
+        buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // no parameters
+        buf.push(0x01); // Int64 return
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+    }
+    buf
+}
+
+/// `return <callee>()`: a tail `App` with no arguments, which is how a
+/// bundled module calls a function lowered from another source module.
+fn calls_no_args(callee: &str) -> Vec<u8> {
+    let mut body = vec![0x07, 0x04]; // Return, App
+    body.extend_from_slice(&(callee.len() as u32).to_le_bytes());
+    body.extend_from_slice(callee.as_bytes());
+    body.extend_from_slice(&0u32.to_le_bytes()); // no arguments
+    body
+}
+
 /// `return <callee>(<arg>)`: a tail `App` expression, which is how the lowered
 /// module names a mediated `rs_*` call.
 fn calls(callee: &str, arg: i64) -> Vec<u8> {
@@ -259,6 +292,17 @@ fn project_with_ca(path: &Path, ca: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Add the U23 client identity pair to the network block, relative to the
+/// document, so a peer that requests client authentication receives it.
+fn project_with_client_identity(path: &Path, cert: &str, key: &str) -> PathBuf {
+    let text = std::fs::read_to_string(path).expect("read project document");
+    let mut document: serde_json::Value = serde_json::from_str(&text).expect("parse document");
+    document["capabilities"]["network"]["client_cert"] = serde_json::json!(cert);
+    document["capabilities"]["network"]["client_key"] = serde_json::json!(key);
+    std::fs::write(path, document.to_string()).expect("rewrite project document");
+    path.to_path_buf()
+}
+
 /// A fresh CA plus one server certificate whose only SAN is `san`, written as
 /// the anchor the document trusts. Returns the anchor's path and the server's
 /// TLS config, so the test's listener is the independent TLS peer. `san` is the
@@ -331,6 +375,80 @@ fn tls_identity_with(
     )
     .expect("server TLS config");
     (anchor, Arc::new(config))
+}
+
+/// A fresh CA, a server certificate for `127.0.0.1`, and a client certificate
+/// signed by the same CA. The server config demands a client certificate from
+/// that CA, so a dial succeeds only when the client presents the identity.
+/// Returns the anchor, the demanding server config and the client DER files.
+fn mtls_identity(dir: &Path) -> (PathBuf, Arc<rustls::ServerConfig>, PathBuf, PathBuf) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose, SanType,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let ca_key = KeyPair::generate().expect("CA key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "U23 mTLS test CA");
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca = ca_params.self_signed(&ca_key).expect("CA cert");
+
+    let server_key = KeyPair::generate().expect("server key");
+    let mut server_params = CertificateParams::new(Vec::<String>::new()).expect("server params");
+    server_params
+        .distinguished_name
+        .push(DnType::CommonName, "U23 mTLS server");
+    server_params.subject_alt_names = vec![SanType::IpAddress(std::net::IpAddr::V4(
+        std::net::Ipv4Addr::LOCALHOST,
+    ))];
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let server = server_params
+        .signed_by(&server_key, &ca, &ca_key)
+        .expect("server cert");
+
+    let client_key = KeyPair::generate().expect("client key");
+    let mut client_params = CertificateParams::new(Vec::<String>::new()).expect("client params");
+    client_params
+        .distinguished_name
+        .push(DnType::CommonName, "U23 mTLS client");
+    client_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client = client_params
+        .signed_by(&client_key, &ca, &ca_key)
+        .expect("client cert");
+
+    let anchor = dir.join("mtls-ca.der");
+    std::fs::write(&anchor, ca.der().as_ref()).expect("write CA");
+    let client_cert = dir.join("mtls-client.der");
+    std::fs::write(&client_cert, client.der().as_ref()).expect("write client cert");
+    let client_key_path = dir.join("mtls-client.key");
+    std::fs::write(&client_key_path, client_key.serialize_der()).expect("write client key");
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(ca.der().as_ref().to_vec()))
+        .expect("trust client CA");
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .expect("client verifier");
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_client_cert_verifier(verifier)
+    .with_single_cert(
+        vec![CertificateDer::from(server.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+    )
+    .expect("server TLS config");
+    (anchor, Arc::new(config), client_cert, client_key_path)
 }
 
 fn project_with_missing_ca(path: &Path) -> PathBuf {
@@ -664,6 +782,71 @@ fn write_revoke_write(word: i64, opener: Vec<u8>) -> Vec<u8> {
     body
 }
 
+/// `{ let h = <opener>; write note.txt once; rs_cap_revoke_all(); write again;
+///    return the second write's code; }`.
+///
+/// Unlike `rs_cap_revoke(handle)`, the second write does not name a revoked
+/// handle: the whole capability set is withdrawn, so the same handle is
+/// refused with `-8` (`CAP_ERR_REVOKED`).
+fn write_revoke_all_write(word: i64, opener: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::new();
+    let_var(&mut body, "h", opener);
+    let_var(&mut body, "s", string_lit("note.txt"));
+    let_var(&mut body, "p", app("__slot_get", &[var("s"), int_lit(0)]));
+    let_var(&mut body, "n", app("__slot_get", &[var("s"), int_lit(8)]));
+    let_var(&mut body, "b", app("au_calloc", &[int_lit(1), int_lit(64)]));
+    store(&mut body, var("b"), int_lit(word));
+    let_var(
+        &mut body,
+        "w1",
+        app(
+            "rs_cap_write",
+            &[var("h"), var("p"), var("n"), var("b"), int_lit(8)],
+        ),
+    );
+    let_var(&mut body, "rv", app("rs_cap_revoke_all", &[]));
+    let_var(
+        &mut body,
+        "w2",
+        app(
+            "rs_cap_write",
+            &[var("h"), var("p"), var("n"), var("b"), int_lit(8)],
+        ),
+    );
+    body.push(0x07); // Return
+    body.extend(var("w2"));
+    body
+}
+
+/// `{ let h = <opener>; write note.txt once; rs_cap_revoke_all();
+///    return rs_cap_dir_open(); }`.
+///
+/// A new open after the set is revoked must be refused (`rs_cap_dir_open`
+/// maps any open error to `-5`, `CAP_ERR_REFUSED`), so the revocation is of
+/// the whole set and not only of the handle that was open.
+fn write_revoke_all_open(word: i64, opener: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::new();
+    let_var(&mut body, "h", opener);
+    let_var(&mut body, "s", string_lit("note.txt"));
+    let_var(&mut body, "p", app("__slot_get", &[var("s"), int_lit(0)]));
+    let_var(&mut body, "n", app("__slot_get", &[var("s"), int_lit(8)]));
+    let_var(&mut body, "b", app("au_calloc", &[int_lit(1), int_lit(64)]));
+    store(&mut body, var("b"), int_lit(word));
+    let_var(
+        &mut body,
+        "w1",
+        app(
+            "rs_cap_write",
+            &[var("h"), var("p"), var("n"), var("b"), int_lit(8)],
+        ),
+    );
+    let_var(&mut body, "rv", app("rs_cap_revoke_all", &[]));
+    let_var(&mut body, "h2", app("rs_cap_dir_open", &[]));
+    body.push(0x07); // Return
+    body.extend(var("h2"));
+    body
+}
+
 /// `{ let net = rs_cap_net_open(); dial 127.0.0.1:<port> (with `tls`);
 ///    write "PING"; read into a buffer; shut down; return the reply length; }`.
 fn ping_loopback(port: u16, tls: i64) -> Vec<u8> {
@@ -852,6 +1035,51 @@ fn a_supervised_run_executes_the_entry_in_a_worker() {
     assert!(
         !stderr.contains("compiled, executing"),
         "the driver must not execute the entry in-process: {stderr:?}"
+    );
+}
+
+#[test]
+fn a_supervised_run_executes_a_multi_module_bundle_in_one_worker_generation() {
+    let dir = scratch("bundle");
+    std::fs::write(
+        dir.join("Producer.aum"),
+        "module body Producer is\nend module body.\n",
+    )
+    .expect("write producer source");
+    std::fs::write(
+        dir.join("Consumer.aum"),
+        "import Producer (helper);\nmodule body Consumer is\nend module body.\n",
+    )
+    .expect("write consumer source");
+    // One bundled CPS holding both modules' functions: `compute` calls
+    // `helper`, which was lowered from the other source module. The consumer
+    // is listed first so the driver's dependency sort has to order the pair.
+    let bundle = two_function_cps("helper", returns(42), "compute", calls_no_args("helper"));
+    let austral = fake_front_end(&dir, &bundle);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_umbrella"));
+    cmd.args(["--supervised", "--deadline-ms", "5000", "--expect", "42"])
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--")
+        .arg(dir.join("Consumer.aum"))
+        .arg(dir.join("Producer.aum"));
+    let out = cmd.output().expect("run umbrella");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("RESULT 42"), "stdout was {stdout:?}");
+    assert!(
+        stderr.contains("runs in a supervised worker"),
+        "the supervised path must be the one taken: {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("compiled, executing"),
+        "the driver must not execute the bundle in-process: {stderr:?}"
     );
 }
 
@@ -1507,6 +1735,94 @@ fn a_supervised_project_run_refuses_a_revoked_capability() {
     );
 
     std::fs::remove_file(&written).expect("clear the revoked run's file");
+    let control = run(write_twice(word, app("rs_cap_dir_open", &[])));
+    let control_out = String::from_utf8_lossy(&control.stdout);
+    assert_eq!(
+        control_out.trim(),
+        "RESULT 8",
+        "without the revoke the second write lands: stderr {:?}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+}
+
+/// The whole capability set can be revoked from the module. The module writes
+/// once, calls `rs_cap_revoke_all`, then writes again through the same handle:
+/// the answer is `-8` (`CAP_ERR_REVOKED`), and the first write's bytes are still
+/// on disk. A second run writes once, revokes the set, then opens a new handle:
+/// the open itself is refused with `-5` (`CAP_ERR_REFUSED`, the code
+/// `rs_cap_dir_open` uses for any open error), so the whole set is gone and not
+/// only the first handle. The control runs the same two writes without the revoke:
+/// `RESULT 8`, which attributes both refusals to the withdrawal.
+#[test]
+fn a_supervised_project_run_refuses_a_revoked_capability_set() {
+    let dir = scratch("capability-revoke-all");
+    let word: i64 = 0x5152_5354_5556_5758;
+    let provider = provider_library(
+        &dir,
+        "add",
+        "#[no_mangle]\n\
+         pub extern \"C\" fn rs_add(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+    let project = project_document(
+        &dir,
+        "SupervisedProject",
+        &provider,
+        &["rs_cap_dir_open", "rs_cap_write", "rs_cap_revoke_all"],
+        &["rs_add"],
+        "create,write",
+    );
+    let run = |body: Vec<u8>| -> Output {
+        let austral = fake_front_end(&dir, &cps("compute", body));
+        run_script(
+            &dir,
+            &austral,
+            &[
+                "--supervised",
+                "--deadline-ms",
+                "30000",
+                "--project",
+                project.to_str().expect("project path"),
+            ],
+        )
+    };
+    let written = dir.join("state").join("note.txt");
+    let out = run(write_revoke_all_write(word, app("rs_cap_dir_open", &[])));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "a revoked set is a returned code, not a driver failure: stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert_eq!(
+        stdout.trim(),
+        "RESULT -8",
+        "the write after revoke_all uses a revoked set: {stdout:?} stderr {stderr:?}"
+    );
+    assert_eq!(
+        std::fs::read(&written).expect("the admitted write must land"),
+        word.to_le_bytes(),
+        "revocation withdraws the capability set, it does not remove what it wrote"
+    );
+
+    std::fs::remove_file(&written).expect("clear the revoked run's file");
+    let opened = run(write_revoke_all_open(word, app("rs_cap_dir_open", &[])));
+    let opened_stdout = String::from_utf8_lossy(&opened.stdout);
+    let opened_stderr = String::from_utf8_lossy(&opened.stderr);
+    assert!(
+        opened.status.success(),
+        "a refused open is a returned code, not a driver failure: stdout:\n{opened_stdout}\nstderr:\n{opened_stderr}"
+    );
+    assert_eq!(
+        opened_stdout.trim(),
+        "RESULT -5",
+        "a fresh open after revoke_all is refused: {opened_stdout:?} stderr {opened_stderr:?}"
+    );
+    assert!(
+        written.exists(),
+        "the pre-revoke write still landed before the refused open"
+    );
+
+    std::fs::remove_file(&written).expect("clear the open run's file");
     let control = run(write_twice(word, app("rs_cap_dir_open", &[])));
     let control_out = String::from_utf8_lossy(&control.stdout);
     assert_eq!(
@@ -2289,6 +2605,163 @@ fn a_supervised_project_run_refuses_an_expired_tls_peer() {
         String::from_utf8_lossy(&out.stderr)
     );
     server.join().expect("the TLS peer must observe the failed handshake");
+}
+
+/// U23 mTLS: the project document names a client certificate and key, and the
+/// worker's TLS dial presents them when the peer demands client auth. The
+/// control removes only the identity pair: the same document and the same
+/// demanding peer then make the handshake fail with `CAP_ERR_TLS` (`-10`), so
+/// the positive run's `RESULT 4` depends on the presented certificate.
+#[test]
+fn a_supervised_project_run_presents_a_client_certificate_when_the_peer_demands_it() {
+    use std::io::{Read, Write};
+
+    let dir = scratch("capability-network-mtls");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("local addr").port();
+    let (anchor, config, client_cert, client_key) = mtls_identity(&dir);
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().expect("accept the TLS dial");
+        let connection = rustls::ServerConnection::new(config).expect("server connection");
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut request = [0u8; 4];
+        stream
+            .read_exact(&mut request)
+            .expect("a client matching the required identity completes the handshake");
+        assert_eq!(&request, b"PING", "the module's bytes must arrive over mTLS");
+        stream.write_all(b"PONG").expect("reply");
+        let _ = stream.flush();
+    });
+
+    let provider = provider_library(
+        &dir,
+        "add",
+        "#[no_mangle]\n\
+         pub extern \"C\" fn rs_add(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+    let project = project_with_client_identity(
+        &project_with_ca(
+            &project_with_network(
+                &project_document(
+                    &dir,
+                    "SupervisedProject",
+                    &provider,
+                    &[
+                        "rs_cap_net_open",
+                        "rs_cap_net_dial",
+                        "rs_cap_net_write",
+                        "rs_cap_net_read",
+                        "rs_cap_net_shutdown",
+                    ],
+                    &["rs_add"],
+                    "read",
+                ),
+                port,
+            ),
+            anchor.file_name().expect("anchor name").to_str().expect("utf8"),
+        ),
+        client_cert.file_name().expect("cert name").to_str().expect("utf8"),
+        client_key.file_name().expect("key name").to_str().expect("utf8"),
+    );
+    let austral = fake_front_end(&dir, &cps("compute", ping_loopback(port, 1)));
+    let out = run_script(
+        &dir,
+        &austral,
+        &[
+            "--supervised",
+            "--deadline-ms",
+            "30000",
+            "--project",
+            project.to_str().expect("project path"),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "a completed mTLS ping is success: stderr {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "RESULT 4",
+        "the mTLS reply length is the answer: stderr {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().expect("the demanding TLS peer must complete the ping");
+
+    // Control: the same project without a client identity. The demanding peer
+    // receives no certificate, so the worker's handshake must fail with -10.
+    let control_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind control");
+    let control_port = control_listener.local_addr().expect("control addr").port();
+    let control_dir = dir.join("control");
+    std::fs::create_dir_all(&control_dir).expect("control dir");
+    let (_control_anchor, control_config, _, _) = mtls_identity(&control_dir);
+    let control_server = std::thread::spawn(move || {
+        let (socket, _) = control_listener.accept().expect("accept the control dial");
+        let connection = rustls::ServerConnection::new(control_config).expect("server connection");
+        let mut stream = rustls::StreamOwned::new(connection, socket);
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).is_err()
+    });
+    let control = project_with_ca(
+        &project_with_network(
+            &project_document(
+                &dir,
+                "SupervisedProject",
+                &provider,
+                &[
+                    "rs_cap_net_open",
+                    "rs_cap_net_dial",
+                    "rs_cap_net_write",
+                    "rs_cap_net_read",
+                    "rs_cap_net_shutdown",
+                ],
+                &["rs_add"],
+                "read",
+            ),
+            control_port,
+        ),
+        "control/mtls-ca.der",
+    );
+    let control_austral = fake_front_end(&dir, &cps("compute", ping_loopback(control_port, 1)));
+    let refused = run_script(
+        &dir,
+        &control_austral,
+        &[
+            "--supervised",
+            "--deadline-ms",
+            "30000",
+            "--project",
+            control.to_str().expect("control project path"),
+        ],
+    );
+    assert!(
+        refused.status.success(),
+        "a refused mTLS exchange is a returned code, not a driver failure: stderr {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let control_stdout = String::from_utf8_lossy(&refused.stdout);
+    let control_result = control_stdout
+        .trim()
+        .strip_prefix("RESULT ")
+        .and_then(|n| n.parse::<i64>().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "no RESULT in {control_stdout:?}, stderr {:?}",
+                String::from_utf8_lossy(&refused.stderr)
+            )
+        });
+    // The TLS 1.3 client finishes its own handshake before the server's
+    // client-auth alert reaches it, so the refusal surfaces on the first
+    // read as an error or EOF, never as the 4-byte PONG.
+    assert!(
+        control_result <= 0,
+        "a missing client identity must not complete the exchange, got {control_result}"
+    );
+    assert!(
+        control_server.join().expect("the demanding control peer exits"),
+        "the demanding peer must see the client handshake fail"
+    );
 }
 
 /// A peer that accepts the connection and then says nothing is bounded by the

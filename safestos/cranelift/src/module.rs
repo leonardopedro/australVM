@@ -66,6 +66,13 @@ pub struct ModuleManifest {
     /// directory) TLS dials verify against. Absent means TLS is refused rather
     /// than downgraded.
     pub net_ca: Option<String>,
+    /// U23: the client certificate chain (PEM or DER, relative to the module
+    /// directory) a TLS dial presents when the peer asks for client
+    /// authentication. Must be named together with `net_key`.
+    pub net_cert: Option<String>,
+    /// U23: the PKCS#8 private key for `net_cert` (PEM or DER, relative to the
+    /// module directory). Must be named together with `net_cert`.
+    pub net_key: Option<String>,
     /// `[limits] net_timeout_ms` — connect and per-IO deadline for a dialed
     /// connection (default 5 s).
     pub net_timeout_ms: Option<u64>,
@@ -443,6 +450,16 @@ impl ModuleManifest {
             .and_then(|g| g.get("net_ca"))
             .and_then(|n| n.as_str())
             .map(String::from);
+        let net_cert = v
+            .get("grants")
+            .and_then(|g| g.get("net_cert"))
+            .and_then(|n| n.as_str())
+            .map(String::from);
+        let net_key = v
+            .get("grants")
+            .and_then(|g| g.get("net_key"))
+            .and_then(|n| n.as_str())
+            .map(String::from);
         let net_timeout_ms = v
             .get("limits")
             .and_then(|l| l.get("net_timeout_ms"))
@@ -485,6 +502,8 @@ impl ModuleManifest {
             net_grants,
             net_ranges,
             net_ca,
+            net_cert,
+            net_key,
             net_timeout_ms,
             max_ms,
             max_write_bytes,
@@ -1112,13 +1131,44 @@ impl ModuleHost {
                             }
                             None => Vec::new(),
                         };
-                        crate::netstd_mod::NetPolicy::new(
+                        let client = match (
+                            &handle.manifest.net_cert,
+                            &handle.manifest.net_key,
+                        ) {
+                            (Some(cert_name), Some(key_name)) => {
+                                let cert_path = module_dir.join(cert_name);
+                                let cert_bytes = std::fs::read(&cert_path).map_err(|e| {
+                                    format!(
+                                        "cannot read network client certificate {}: {e}",
+                                        cert_path.display()
+                                    )
+                                })?;
+                                let key_path = module_dir.join(key_name);
+                                let key_bytes = std::fs::read(&key_path).map_err(|e| {
+                                    format!(
+                                        "cannot read network client key {}: {e}",
+                                        key_path.display()
+                                    )
+                                })?;
+                                Some(crate::netstd_mod::ClientIdentity::from_bytes(
+                                    &cert_bytes, &key_bytes,
+                                )?)
+                            }
+                            (None, None) => None,
+                            _ => {
+                                return Err("network client certificate and key must be named \
+                                            together (net_cert/net_key)"
+                                    .to_string())
+                            }
+                        };
+                        crate::netstd_mod::NetPolicy::with_client_identity(
                             &handle.manifest.net_grants,
                             &handle.manifest.net_ranges,
                             ca,
                             std::time::Duration::from_millis(
                                 handle.manifest.net_timeout_ms.unwrap_or(5000),
                             ),
+                            client,
                         )
                     })();
                     match built {
@@ -2136,6 +2186,13 @@ fn net_grants_do_not_escalate(old: &ModuleManifest, new: &ModuleManifest) -> Res
                 .to_string(),
         );
     }
+    if new.net_cert != old.net_cert || new.net_key != old.net_key {
+        return Err(
+            "UK-4001 swap rejected: the replacement changes the network client identity \
+             (unload and load it again instead)"
+                .to_string(),
+        );
+    }
     match (old.net_timeout_ms, new.net_timeout_ms) {
         (Some(old), None) => Err(format!(
             "UK-4001 swap rejected: new module drops the {old}-ms network deadline"
@@ -2520,6 +2577,22 @@ memory_bytes = 134217728
             error.contains("changes the network trust anchor"),
             "{error}"
         );
+
+        let with_cert = ModuleManifest::from_toml_str(
+            "[module]\nname = \"m\"\n\n[grants]\nnet = [\"127.0.0.1:8787\"]\n\
+             net_ips = [\"127.0.0.0/8\"]\nnet_ca = \"ca.pem\"\n\
+             net_cert = \"client.der\"\nnet_key = \"client.key\"\n\n\
+             [limits]\nnet_timeout_ms = 1000",
+        )
+        .expect("manifest with client identity parses");
+        assert_eq!(with_cert.net_cert.as_deref(), Some("client.der"));
+        assert_eq!(with_cert.net_key.as_deref(), Some("client.key"));
+        let error = net_grants_do_not_escalate(&narrow, &with_cert).unwrap_err();
+        assert!(
+            error.contains("changes the network client identity"),
+            "{error}"
+        );
+        assert!(net_grants_do_not_escalate(&with_cert, &with_cert).is_ok());
 
         let longer = manifest(
             "[\"127.0.0.1:8787\"]",

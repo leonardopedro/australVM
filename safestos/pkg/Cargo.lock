@@ -169,6 +169,7 @@ name = "avm-exec"
 version = "0.1.0"
 dependencies = [
  "avm-cas",
+ "avm-manifest",
  "blake3",
  "cedar-policy",
  "memmap2",

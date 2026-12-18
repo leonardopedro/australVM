@@ -2438,6 +2438,18 @@ pub extern "C" fn rs_cap_revoke(handle: i64) -> i64 {
     })
 }
 
+/// Revoke the whole capability set for the current instance. Every outstanding
+/// handle is refused with `CAP_ERR_REVOKED`, and a later open refuses too.
+/// Revocation withdraws authority; bytes already written stay written.
+#[no_mangle]
+pub extern "C" fn rs_cap_revoke_all() -> i64 {
+    contained(|| {
+        let (caps, _caller) = current()?;
+        caps.revoke_all();
+        Ok(0)
+    })
+}
+
 /// Dial an approved endpoint through a `Net` handle.
 ///
 /// # Safety

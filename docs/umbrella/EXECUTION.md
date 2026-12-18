@@ -5394,3 +5394,676 @@ scripts/umbrella-release-gate --package` → `[pass]` (Demo result
 project tree; a source outside it is outside the scope the manifest claims and
 keeps its absolute path. The `.avm` cell is still staged as a separate
 tool-built artifact, not built by umbrella.
+
+## U23 — generation identity names provider and adapter digests (2026-12-16)
+
+The worker's `generation` reply named only the entry and the bridge's CPS
+digest, so the provider and adapter cdylibs a generation binds were outside the
+identity. `umbrella/src/worker.rs` now has `cps_fingerprint` (the one bridge
+digest helper both sides call), `generation_identity(entry, cps, provider,
+adapters)` (format `entry=… cps=… provider=<sha256|none>
+adapters=<sha1,sha2|none>`) and `invoke_if_request`. `PinnedImage` records the
+sha256 of the bytes it opened, so the worker's provider digest is the mapped
+descriptor's; adapter digests come from `trust::sha256_file` after `dlopen`.
+The worker reports the full identity on `generation`, and a new `invoke-if
+<identity>` request executes only when the requested string equals the loaded
+one; a mismatch is refused before `execute`, so the entered-generation marker
+stays absent. The driver's `run_supervised` builds the admitted identity
+(provider digest is `artifact_identity.sha256`; adapter digest is the built
+crate's), prints `umbrella: worker generation identity …`, and sends `invoke-if`
+instead of `invoke`.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--lib -- worker::` → **16 passed** (the formatter/none unit test included);
+`--no-default-features --lib` → **235 passed**; `--test worker_ipc` → **20
+passed** (`the_worker_reports_the_generation_identity_it_loaded` now expects
+`provider=none adapters=none`; the new
+`the_generation_identity_names_adapter_digests_and_invoke_if_refuses_a_mismatch`
+requires the adapter digest in the reply, the wrong-identity request to be
+refused with the entered marker seen once over the whole run, and the admitted
+identity to return 7); `--test supervised` → **25 passed** (the adapter case
+asserts the identity line's adapters field is not `none`; the project case
+asserts it names the provider file's sha256). `scripts/test-umbrella` pins moved
+`SUITE_UMBRELLA_WORKER_IPC` and `ASAN_UMBRELLA_WORKER_IPC` 19 → 20 and
+`ASAN_UMBRELLA_LIB` 226 → 235 (the measured total; the lib pin had been 8
+behind the tree). **Limit:** the provider digest comes from the held
+descriptor, but the adapter digest is read from the path after `dlopen`, so a
+swap in that window is not detected; multi-module bundles and `revoke_all` stay
+open in the plan.
+
+## U16 — cross-thread callback refusal under both error policies (2026-12-16)
+
+`API06` left cross-thread error behavior under `ErrorPolicy` variations
+unmeasured. `safestos/adapter-rt/src/callbacks.rs` now has two tests for it.
+`a_wrong_thread_refusal_never_retires_a_token_under_either_error_policy` opens a
+`CallerThread` scope under `StatusWord` and again under `RetireOnPanic`, invokes
+the token from another thread, and requires `WrongThread`, zero calls, one live
+callback and a successful owner-thread call each time: a structural refusal is
+not a callback error and must not retire the token.
+`a_cross_thread_panic_is_caught_and_the_error_policy_decides_the_token` opens
+an `AnyThread` scope under both policies and runs a panicking callback on another thread: both runs require
+`Panicked` and `active() == 0`; `RetireOnPanic` then requires zero live
+callbacks, `Retired` on the owner thread and no second jump, while `StatusWord`
+keeps the callback live and the owner's next call fails with `Panicked` again.
+
+Measured: `cargo test --locked --offline --manifest-path
+safestos/adapter-rt/Cargo.toml` → **37 unit passed + 2 fuzz_status + 2
+fuzz_handle_words = 41 passed**, exit 0 (host aarch64). `scripts/test-umbrella`
+pins `MIRI_ADAPTER_RT` and `ASAN_ADAPTER_RT` 39 → 41 (and its comment's unit
+count 35 → 37). **Limit:** the Miri/ASan runs were not re-run here; only the
+plain debug test binary was measured, so the sanitizer pins are updated counts
+for the suite, not new sanitizer evidence. Module-facing callbacks still have no
+compiler pragma emission (`callback` / `subscribe` descriptor lines).
+
+## U23 — module-facing `revoke_all` (2026-12-16)
+
+The plan still listed `revoke_all` as having no module-facing verb, so the
+whole-set revocation could only be reached by unload and hot-swap. The bridge
+now exports `rs_cap_revoke_all()` (registered in `RS_FFI_SYMBOLS`, so the
+manifest gate checks the grant by name) and it calls
+`InstanceCaps::revoke_all()`.
+
+`umbrella/tests/supervised.rs` adds
+`a_supervised_project_run_refuses_a_revoked_capability_set`. The first worker
+run writes `note.txt`, calls `rs_cap_revoke_all()`, and writes again through
+the same handle: `RESULT -8` (`CAP_ERR_REVOKED`) and the first write's bytes
+stay on disk. The second run writes once, revokes the set, then calls
+`rs_cap_dir_open()`: the open is refused with `RESULT -5`
+(`CAP_ERR_REFUSED`, the code `rs_cap_dir_open` uses for every open error)
+instead of returning a handle. The control runs the same two writes without the
+revoke and returns `RESULT 8`.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--test supervised` → **26 passed**, exit 0 (host aarch64). `scripts/test-umbrella`
+pin `SUITE_UMBRELLA_SUPERVISED` moved 25 → 26. **Limit:** the fresh-open
+refusal reports `-5`, not `-8`; only the same-handle write carries
+`CAP_ERR_REVOKED`. Multi-module bundles stay open in the plan.
+
+## U23 — multi-module bundles in one supervised generation (2026-12-16)
+
+The plan still listed a multi-module bundle as refused by the supervised
+worker. That refusal keyed on the front-end emitting one CPS artifact per
+dependency prefix, but U17's `--emit-cps-bundle` lowers every source module
+into one CPS artifact, so the worker receives one bundle and
+`compile_entry_i64` compiles all of its functions into the one generation.
+The dead refusal in `umbrella/src/main.rs` is removed.
+
+`umbrella/tests/supervised.rs` adds
+`a_supervised_run_executes_a_multi_module_bundle_in_one_worker_generation`: a
+fake front end writes a two-function CPS bundle where `compute` tail-calls
+`helper`, and the driver is given `Consumer.aum` (which imports `Producer`)
+before `Producer.aum` so the dependency sort has to order the pair. The
+supervised run returns `RESULT 42` and prints the supervised-worker line with
+no in-process `compiled, executing` marker.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--test supervised` → **27 passed**, exit 0 (host aarch64). `scripts/test-umbrella`
+pin `SUITE_UMBRELLA_SUPERVISED` moved 26 → 27. **Limit:** the fixture uses a
+hand-built bundle (the real compiler's bundle is covered by U17); the worker
+still compiles one generation per process, so a new run recompiles the cached
+bundle. mTLS client auth stays open.
+
+## U25 — staged `.avm` cell signature verified by `doctor` (2026-12-16)
+
+`doctor`'s `cells` check read only the `AVMC` magic and version, so a cell
+changed after signing still read as present. `avm-manifest` now exports the
+shared raw ML-DSA-65 primitives `sign_raw_ml_dsa65` / `verify_raw_ml_dsa65`,
+and `scripts/install-umbrella --cell-signer HEX` (repeatable) validates a
+hex-encoded 1952-byte ML-DSA-65 verifying key and stages it at
+`<prefix>/share/umbrella/trust/<first-16-hex>.pub`; a malformed key exits 2
+before anything is written.
+
+When a signer key is staged, `doctor` splits each v2/v3 cell's 3309-byte
+trailer and requires the signature to verify under at least one staged key; a
+tampered cell makes the required `cells` check fail with `signature does not
+verify under any staged signer`. With no signer key staged, the shape check is
+reported as a non-required gap (`signature not checked: no signer key staged
+under ...`), never as a verified cell.
+
+The release-gate package check takes the verifying key `avm-pkg build` reports,
+passes it as `--cell-signer`, requires the moved prefix's `doctor` to report
+`signature verified`, and builds a second prefix whose staged cell is edited
+after signing and requires `doctor` to exit non-zero naming the signature
+refusal. The selftest gained the unverified-cell, accepted-tamper and
+unnamed-refusal cases and now reports **33/33**.
+
+Measured: `cargo test --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-manifest a_raw_ml_dsa65_signature` → 1 passed;
+`cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib --
+doctor::` → **13 passed**; `--test install_prefix` → **6 passed** (moved prefix,
+staged signer verifies a real cell, tampered cell refused, malformed signer
+refused); `python3 scripts/umbrella-release-gate --selftest` → **33/33**;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** trust is a staged key file under the
+prefix, not a path-anchored trust store, and the `.avm` cell is still built by
+`avm-pkg`, not by umbrella.
+
+## U23 — mTLS client authentication (2026-12-16)
+
+The bridge's TLS client config was built with `with_no_client_auth()`, so a
+worker dial could not present a client certificate when a peer demanded one.
+`netstd_mod` now defines `ClientIdentity` (a certificate chain plus PKCS#8 key,
+PEM or single DER, parsed at policy construction) and
+`NetPolicy::with_client_identity`. The client config uses
+`with_client_auth_cert` when an identity is given; an identity without a trust
+anchor is refused, never sent to an unverified server.
+
+The project document's `capabilities.network` accepts paired `client_cert` and
+`client_key` paths (relative to the document); one without the other, an empty
+path, or a client identity without `ca` is refused by field. The manifest's
+`[grants]` accepts `net_cert` and `net_key` (relative to the module directory);
+a swap that changes the client identity is refused like a trust-anchor change.
+
+`umbrella/tests/supervised.rs` adds
+`a_supervised_project_run_presents_a_client_certificate_when_the_peer_demands_it`:
+a server whose rustls config requires a client certificate from the document's
+CA accepts a TLS dial from the supervised worker, reads `PING` and replies
+`PONG` (`RESULT 4`). The control removes only the identity pair from the same
+document and dials the same demanding peer: the TLS 1.3 client finishes its own
+flight before the server's alert arrives, so the missing identity surfaces on
+the first read as an error or EOF (never `RESULT 4`) and the peer's own read
+fails.
+
+Measured: `cargo test --locked --offline --manifest-path umbrella/Cargo.toml
+--test supervised` → **28 passed**, exit 0 (host aarch64); `--lib -- project::`
+→ **24 passed**; `cargo test --locked --offline --manifest-path
+safestos/cranelift/Cargo.toml --lib -- netstd_mod::tests::a_client_identity` →
+1 passed and `-- a_swap_may_narrow_but_not_widen_network_grants` → 1 passed.
+`scripts/test-umbrella` pin `SUITE_UMBRELLA_SUPERVISED` 27 → 28. **Limit:** a
+missing client identity in TLS 1.3 is observed at the first application read
+(EOF/IO error), not as `CAP_ERR_TLS` at dial time; the manifest path is
+measured by the policy parse/swap unit tests, not by a separate live
+manifest-run fixture.
+
+## U25 — umbrella builds and signs the .avm cell (2026-12-16)
+
+Umbrella used to emit only the D24 claim payload and leave `.avm` cell
+construction to another tool. The shared cell layout moved from
+`avm-exec` to `avm-manifest` (`safestos/pkg/avm-manifest/src/cell_builder.rs`).
+`avm-exec` re-exports it, so existing callers and tests keep the
+`avm_exec::cell_builder` path. The layout now sits with the ML-DSA-65
+signature layer umbrella already uses.
+
+Umbrella accepts `--emit-cell <file>` with `--cell-seed <hex32>`,
+`--cell-drv <hex32>`, optional `--cell-caps <json>` and optional
+`--cps2cell <bin>`. It requires an admitted project run. It writes the bundle
+CPS to a private work directory, runs `cps2cell --allow-all` to capture the
+AVCE container, and calls the shared `build_cell` to lay out and sign a
+version-3 cell. `--allow-all` is a new explicit flag on `cps2cell`: the helper
+only emits code bytes and never executes a module, so execution grants stay
+with the host. The success line names the cell size, function/import/reloc
+counts, derivation hash and ML-DSA-65 verifying key.
+
+`umbrella/tests/entry.rs` adds
+`umbrella_builds_and_signs_a_cell_from_the_admitted_bundle`. The test parses
+the emitted cell with `CellView::parse`, checks the version, derivation hash,
+capability table and `compute` symbol, requires the signature to verify under
+the seed's key, requires a flipped trailer byte not to verify, and requires
+`--emit-cell` without `--project` to exit 2. The release-gate package check
+now has the moved prefix emit its cell from the real Demo run, copies that cell
+into a second prefix, and requires the installed `doctor` to report
+`signature verified`. Its selftest checks missing emission and an unverified
+detail as red.
+
+Measured (2026-12-16, host aarch64): `cargo test --locked --offline
+--manifest-path safestos/pkg/Cargo.toml -p avm-manifest cell_builder` → 4
+passed; `cargo check --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-exec` → exit 0; `cargo test --locked --offline
+--manifest-path umbrella/Cargo.toml --lib -- cli::` → 25 passed; `--test entry`
+→ 15 passed; `python3 scripts/umbrella-release-gate --selftest` → 35/35;
+`python3 scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`, umbrella-built cell verified by the installed
+doctor). Harness pin `SUITE_UMBRELLA_ENTRY` 12 → 15. **Limit:** umbrella needs
+a project document and explicit seed and derivation hash; trust remains staged
+key files; `avm-pkg build` still invokes `cps2cell` without `--allow-all`, so
+its gated-call behavior is unchanged.
+
+## U25 — path-anchored cell trust store (2026-12-16)
+
+`doctor` trusted any hex `.pub` file under `<prefix>/share/umbrella/trust/`
+for every staged cell. Trust is now anchored to a cell's path inside the
+prefix. `scripts/install-umbrella` writes
+`<prefix>/share/umbrella/trust/store` with one line per staged cell and
+signer, `cells/<name>.avm <hex-key>`, stages no `.pub` file, refuses a
+`--cell-signer` that has no `--cell` (exit 2), and refuses two `--cell`
+arguments with the same basename.
+
+`doctor` parses the store strictly: comments (`#`) and blank lines are
+ignored, every other line must be exactly `<cells/NAME> <hex-key>` with one
+path component under `cells/` and a 1952-byte ML-DSA-65 verifying key. The
+store and every cell must be regular files (symbolic links are refused). A
+staged cell with no entry for its own path fails with `has no trust-store entry
+for cells/<name>`. A signature is verified only with the key(s) bound to that
+cell's path, so a key trusted for one cell does not vouch for another; a loose
+`.pub` file grants nothing, and no store keeps the shape check as a
+non-required gap (`signature not checked: no path-anchored trust store at
+...`). The refusal detail now names the path:
+`signature does not verify under the trust-store signer for cells/<name>`.
+
+`umbrella/tests/install_prefix.rs` adds three cases: a key bound to
+`cells/signed.avm` does not verify an unlisted `cells/other.avm`; a loose
+`.pub` file grants no trust; and `--cell-signer` without `--cell` exits 2. The
+release-gate package check copies the umbrella-built cell into a prefix copy,
+requires `doctor` to refuse it before its store entry exists, appends the entry
+with the key umbrella printed, and requires the second `doctor` run to report
+`signature verified`; two selftest cases cover the unrefused unbound cell and
+a missing key binding, for **37/37**.
+
+Measured (2026-12-16, host aarch64): `bash -n scripts/install-umbrella` exit
+0; `python3 -m py_compile scripts/umbrella-release-gate` exit 0; `cargo test
+--locked --offline --manifest-path umbrella/Cargo.toml --lib -- doctor::` →
+**13 passed**; `--test install_prefix` → **9 passed**; `python3
+scripts/umbrella-release-gate --selftest` → **37/37**; `python3
+scripts/umbrella-release-gate --package` → `[pass]` (Demo result
+`-1781872834555808882`). **Limit:** the store is a plain text file in the
+prefix, so an attacker who can write the prefix can still grant trust; the
+anchor stops cross-path reuse and refuses symlinks, but it does not record
+ownership or file modes.
+
+## U25 — `avm-pkg build` capture grant (2026-12-16)
+
+`avm-pkg build` spawned `cps2cell` without `--allow-all`, so capturing a cell
+whose CPS calls a gated symbol failed even though `cps2cell` only emits code
+bytes and never executes a module. `safestos/pkg/avm-cli/src/main.rs` now passes
+`--allow-all` first, followed by the input and output paths; execution grants
+stay with the host that loads the cell. The CLI test's fake `cps2cell` records
+its arguments and handles the flag, and
+`build_compiles_an_austral_source_through_plan_and_cps` requires `--allow-all`
+to be the first argument.
+
+Measured: `cargo test --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-cli build_compiles_an_austral_source_through_plan_and_cps`
+→ 1 passed; the `build_` filter ran 15 passed and 1 failed, the failure being
+the pre-existing host hermetic-root error (`/usr/bin/sh: cannot execute:
+required file not found`).
+
+## U25 — trust-store file mode and owner check (2026-12-16)
+
+`doctor` now also refuses a path-anchored trust store on Unix that is
+group- or world-writable (it names the mode) or owned by another uid than the
+effective user. The installer writes the store mode 0644 explicitly, so a
+permissive umask cannot produce a store that `doctor` then refuses.
+`umbrella/src/doctor.rs` adds two cases to the staged-cell test: a 0666 store
+is refused with `is group- or world-writable (mode 666)` and verifies again
+after 0644 is restored, and the pure owner check names
+`owned by uid 1234, not the effective user uid 5678`.
+
+Measured (2026-12-16, host aarch64): `bash -n scripts/install-umbrella` exit
+0; `cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib --
+doctor::` → **13 passed**; `--test install_prefix` → **9 passed**; `python3
+scripts/umbrella-release-gate --selftest` → **37/37**. **Limit:** the owner
+mismatch branch is unit-tested on the pure helper only (the host cannot chown
+to another uid without root).
+
+A later slice added the same checks for the trust directory. **Limit:** a
+prefix whose parent directories (above `share/umbrella/trust`) are writable by
+others is still not checked; `doctor` checks the trust directory and the store
+file only.
+
+## U25 — trust-directory mode, owner and symlink check (2026-12-16)
+
+`doctor` now checks `<prefix>/share/umbrella/trust` before it reads the store.
+On Unix it refuses a trust directory that is group- or world-writable (it
+names the mode) or owned by another uid than the effective user, using the
+same owner check as the store. A trust directory that is a symbolic link or
+not a directory is refused, and the store is not read through it. The
+installer now writes the trust directory mode 0755 explicitly, so a permissive
+umask cannot produce a directory that `doctor` then refuses.
+
+`umbrella/src/doctor.rs` adds two cases to the staged-cell test: a 0777 trust
+directory is refused with `trust directory ... is group- or world-writable
+(mode 777)` and verifies again after 0755 is restored; a symlinked trust
+directory is refused with `is a symbolic link (symbolic links are refused)`,
+and restoring the real directory verifies the cell again.
+
+Measured (2026-12-16, host aarch64): `bash -n scripts/install-umbrella` exit
+0; `cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib --
+doctor::` → **13 passed**; `--test install_prefix` → **9 passed**; `python3
+scripts/umbrella-release-gate --selftest` → **37/37**. **Limit:** the trust
+directory owner mismatch is unit-tested on the pure helper only (the host
+cannot chown to another uid without root); parent directories above the trust
+directory are still not checked.
+
+## U25 — trust-path prefix directory check (2026-12-16)
+
+`doctor` now checks every directory between `<prefix>` and the trust store:
+`<prefix>`, `<prefix>/share`, `<prefix>/share/umbrella` and
+`<prefix>/share/umbrella/trust`. Each must be a real directory (not a symbolic
+link), owned by the effective user, and not group- or world-writable. The first
+bad component refuses the check and the store is not read. The installer now
+writes the three directories above the store mode 0755 too. The middle
+directories are named `prefix directory ...` in the detail; the trust
+directory keeps the existing `trust directory ...` wording.
+
+`umbrella/src/doctor.rs` adds cases to the staged-cell test: a 0777
+`share/umbrella` is refused with `prefix directory ... is group- or
+world-writable (mode 777)` and verifies again after 0755; a symlinked
+`share` is refused with `prefix directory ... is a symbolic link (symbolic
+links are refused)` and verifies again after it is restored; the generic owner
+helper names `prefix directory is owned by uid 1234, not the effective user
+uid 5678`.
+
+Measured (2026-12-16, host aarch64): `bash -n scripts/install-umbrella` exit
+0; `cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib --
+doctor::` → **13 passed**; `--test install_prefix` → **9 passed**; `python3
+scripts/umbrella-release-gate --selftest` → **37/37**. **Limit:** the owner
+mismatch branch is unit-tested on the pure helper only (the host cannot chown
+to another uid without root); directories above `<prefix>` (for example
+`/tmp` or the parent of the prefix) are still not checked.
+
+## U25 — cells directory and cell file check (2026-12-16)
+
+`doctor` now checks the cells directory `<prefix>/share/umbrella/cells` before
+listing it: a symbolic link or a non-directory is a refusal (`cells directory
+... is a symbolic link` / `is not a directory`). On Unix a group- or
+world-writable cells directory or staged cell file is refused (mode named),
+and the same owner check applies to both (`cells directory is owned by uid ...`
+/ `staged cell is owned by uid ...`). The installer writes `share`,
+`share/umbrella` and `share/umbrella/cells` mode 0755 when it stages a cell.
+
+`umbrella/src/doctor.rs` adds three cases to the staged-cell test: a 0777
+cells directory, a 0666 cell file (each refused and then verified after 0755 /
+0644 is restored), and a symlinked cells directory (refused and verified after
+restoration). The generic owner helper is checked with `staged cell`.
+
+Measured (2026-12-16, host aarch64): `bash -n scripts/install-umbrella` exit
+0; `cargo test --locked --offline --manifest-path umbrella/Cargo.toml --lib --
+doctor::` → **13 passed**; `--test install_prefix` → **9 passed**; `python3
+scripts/umbrella-release-gate --selftest` → **37/37**. **Limit:** the owner
+mismatch is unit-tested on the helper only (no root to chown); directories
+above `<prefix>` are still not checked.
+
+## U25 — installed doctor refuses a writable trust store (2026-12-17)
+
+`scripts/umbrella-release-gate --package` now measures the trust store mode
+check with the installed binary. It copies the moved prefix and makes
+`<prefix>/share/umbrella/trust/store` mode 0666, then requires the installed
+`doctor` to exit non-zero, report `ok: false` with a failing `cells` check, and
+name `is group- or world-writable (mode 666)`. It then restores mode 0644 and
+requires the same installed `doctor` to exit 0 and verify the staged cell
+signature again. The selftest gained three cases (an accepted writable store, a
+refusal that does not name the mode, and a restored store that still refuses)
+and now reports **40/40**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **40/40**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the new control
+changes the store mode only; a group- or world-writable trust directory or
+cells directory is still measured in `doctor` unit tests only.
+
+## U25 — installed doctor refuses writable trust and cells directories (2026-12-17)
+
+The package check's mode controls now cover all three trust-path targets.
+Copies of the moved prefix make the trust store 0666, the trust directory 0777
+and the cells directory 0777. Each copy's installed `doctor` must exit
+non-zero, report `ok: false` with a failing `cells` check, and name the
+matching `trust store`, `trust directory` or `cells directory` with its mode
+refusal (`is group- or world-writable (mode 666/777)`). Each copy's mode is
+then restored (0644 / 0755 / 0755), and the installed `doctor` must exit 0 and
+verify the staged cell signature again. The selftest gained four cases
+(accepted trust directory, accepted cells directory, a cells-directory refusal
+naming another path, and a staged-cell package with no mode controls) and now
+reports **44/44**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **44/44**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches still depend on the pure helper unit tests, because the host cannot
+chown to another uid.
+
+## U25 — installed doctor refuses symlinked trust and cells directories (2026-12-17)
+
+The package check now makes two prefix copies in which
+`<prefix>/share/umbrella/trust` or `<prefix>/share/umbrella/cells` is a
+symbolic link to the real directory beside it. The target directory still
+holds a valid store and cell. Each copy's installed `doctor` must exit
+non-zero, report `ok: false` with a failing `cells` check, and name the
+matching `trust directory` or `cells directory` and `is a symbolic link
+(symbolic links are refused)`. Then the real directory is put back, and the
+installed `doctor` must exit 0 and verify the staged cell again. The selftest
+gained four cases (accepted symlinked trust directory, a symlinked cells
+directory refusal naming another path, a restored symlinked trust directory
+that still refuses, and a staged-cell package with no symlink controls) and now
+reports **48/48**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **48/48**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** symlinks above
+`<prefix>` (for example a symlinked `<prefix>/share`) are still measured in
+`doctor` unit tests only.
+
+## U25 — installed doctor refuses symlinked prefix share directories (2026-12-17)
+
+The package check's symlink controls now also cover `<prefix>/share` and
+`<prefix>/share/umbrella`. Copies of the moved prefix make each one a symbolic
+link to the real directory beside it. Each copy's installed `doctor` must exit
+non-zero, report `ok: false` with a failing `cells` check, and name
+`prefix directory` with that link path and `is a symbolic link (symbolic links
+are refused)`. Then the real directory is put back, and the installed `doctor`
+must exit 0 and verify the staged cell again. The selftest gained three cases
+(accepted symlinked `share`, a symlinked `share` refusal that does not name the
+symlink, and accepted symlinked `share/umbrella`) and now reports **51/51**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **51/51**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the prefix root
+itself, a symbolic-link trust store file and a symbolic-link cell file are not
+yet measured by the package check.
+
+## U25 — installed doctor refuses symlinked trust store and cell files (2026-12-17)
+
+The package check now makes two prefix copies in which
+`<prefix>/share/umbrella/trust/store` or the staged cell file is a symbolic
+link to the real file beside the prefix. The target file still holds a valid
+store or cell. The store copy's installed `doctor` must exit non-zero, report
+`ok: false` with a failing `cells` check, and name `trust store` and `is not a
+regular file`. The cell copy's installed `doctor` must exit non-zero, report
+`ok: false`, and name the cell file and `is not a regular staged cell file
+(symbolic links are refused)`. Then the real file is put back, and the
+installed `doctor` must exit 0 and verify the staged cell again. The selftest
+gained four cases (accepted symlinked store file, a symlinked cell file that
+names another file, a restored symlinked cell file that still refuses, and a
+staged-cell package with no file controls) and now reports **55/55**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **55/55**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the prefix root
+itself (a symlinked `<prefix>` path) is still measured in `doctor` unit tests
+only.
+
+## U25 — installed doctor refuses a symlinked prefix root (2026-12-17)
+
+The package check now copies the moved prefix to a real directory and makes a
+symbolic link to it beside it. It runs the real installed `doctor` with
+`--austral <linked-prefix>/bin/austral`, so the prefix resolves through the
+link. That run must exit non-zero, report `ok: false` with a failing `cells`
+check, and name `prefix directory` with the linked root path and `is a
+symbolic link (symbolic links are refused)`. The link is then removed, and the
+installed `doctor` on the real prefix must exit 0 and verify the staged cell
+again. The selftest gained four cases (accepted symlinked prefix root, a
+refusal naming another root, a failed restore, and a staged-cell package
+without its symlinked-root control) and now reports **59/59**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **59/59**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured on pure helper unit tests only, because the host
+cannot chown to another uid.
+
+## U25 — installed doctor refuses a writable staged cell file (2026-12-17)
+
+The package check's mode controls now also cover the staged cell file. A copy
+of the moved prefix makes the staged `.avm` cell mode 0666, and that copy's
+installed `doctor` must exit non-zero, report `ok: false` with a failing
+`cells` check, and name the cell file with `is group- or world-writable (mode
+666)`. The copy is then restored to 0644, and the installed `doctor` must exit
+0 and verify the staged cell again. The selftest pins the file name as well as
+the mode wording, so a refusal naming another cell file is red. It gained three
+cases (accepted writable cell file, wrong cell file name, and failed restore)
+and now reports **62/62**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **62/62**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured on pure helper unit tests only, because the host
+cannot chown to another uid.
+
+## U25 — installed doctor refuses writable prefix directories (2026-12-17)
+
+The package check's mode controls now also cover the prefix directory, the
+`share` directory and the `share/umbrella` directory. A copy of the moved
+prefix makes one of those directories mode 0777, and that copy's installed
+`doctor` must exit non-zero, report `ok: false` with a failing `cells` check,
+and name `prefix directory`, that directory's path with `is group- or
+world-writable (mode 777)`. The copy is then restored to 0755, and the
+installed `doctor` must exit 0 and verify the staged cell again. The selftest
+pins the directory path as well as the mode wording, so a refusal naming
+another path is red. `scripts/install-umbrella` now sets the prefix root mode
+to 0755 explicitly, so the installed layout is deterministic. The selftest
+gained nine cases (for each directory: accepted writable mode, a refusal
+naming another path, and a failed restore) and now reports **71/71**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **71/71**; `python3 scripts/umbrella-release-gate --package` →
+`[pass]` (Demo result `-1781872834555808882`). **Limit:** the non-directory
+and owner-mismatch branches are still measured in `doctor` unit tests only.
+
+## U25 — installed doctor refuses non-directory and non-regular trust paths (2026-12-17)
+
+The package check now has six shape controls. In copies of the moved prefix,
+the `share` directory, the `share/umbrella` directory, the trust directory
+and the cells directory are each replaced by a regular file. The trust store
+and the staged cell file are each replaced by a directory. Each copy's
+installed `doctor` must exit non-zero, report `ok: false` with a failing
+`cells` check, and name the replaced path with the shape refusal (`is not a
+directory`, `is not a regular file`, or `is not a regular staged cell file
+(symbolic links are refused)`). The real entry is then put back, and the
+installed `doctor` must exit 0 and verify the staged cell again. The selftest
+pins the replaced path as well as the wording, so a refusal naming another
+path is red. `umbrella/src/doctor.rs` now checks the prefix, share, umbrella
+and trust directories before it looks up the cells directory, so a bad
+ancestor reports its own path instead of a generic cells-directory error. The
+selftest gained nineteen cases (six accepted refusals, six wrong-path
+refusals, six failed restores, and one missing shape-control list) and now
+reports **90/90**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **90/90**; `cargo build --locked --offline --manifest-path
+umbrella/Cargo.toml` exit 0; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only, and a non-directory
+prefix root is not controlled because the installed binary cannot run from
+inside a file.
+
+## U25 — installed doctor reports absent bridge, front-end, adapter runtime and trust store (2026-12-17)
+
+The package check now has four absence controls. In copies of the moved prefix
+it removes the bridge, the front-end, the adapter runtime, or the trust store.
+A missing bridge or front-end must make the installed `doctor` exit non-zero,
+report `ok: false` with a failing required check, and name the missing piece.
+The front-end control passes the missing path with `--austral`, because the
+development binary falls back to the checkout front-end when its sibling is
+absent. A missing adapter runtime or trust store must leave the installed
+`doctor` exit 0: the adapter runtime check is reported `ok: false` but not
+required, and the cells check must report `signature not checked: no
+path-anchored trust store at <path>` with no `signature verified` claim. The
+selftest pins the reported path as well as the wording, so a refusal naming
+another path is red. Each piece is then restored, and the installed `doctor`
+must exit 0 and verify the staged cell again. The selftest gained thirteen
+cases and now reports **103/103**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **103/103**; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only.
+
+## U25 — installed doctor reports absent cell helpers (2026-12-17)
+
+The package check now also has absence controls for the optional cell helpers
+when they are staged. In copies of the moved prefix it removes `bin/cps_worker`
+or `bin/cps2cell` and runs the installed `doctor` with `PATH=/usr/bin:/bin` and
+`AVM_CPS2CELL` unset, so no host copy can stand in. Each copy must exit 0,
+report `ok: true`, and carry the helper check with `required: false`,
+`ok: false`, and the full `not found (...)` hint naming how to build it or find
+it. The helper is then restored, and the installed `doctor` must exit 0 and
+verify the staged cell again. The selftest gained six cases (for each helper:
+accepted absence, wrong wording, and failed restore) and now reports
+**109/109**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **109/109**; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only.
+
+## U25 — installed doctor refuses malformed trust-store entries (2026-12-17)
+
+The package check now has four trust-store entry controls. In copies of the
+moved prefix it rewrites the staged cell's store line in four ways: a malformed
+line with one field, a path outside `cells/` (`other/<name>.avm`), a 32-byte key
+(the first 64 hex characters), and a key with a non-hex character. Each copy's
+installed `doctor` must exit non-zero, report `ok: false` with a failing `cells`
+check, name the store path and line number, and carry the matching refusal
+wording: "expects <cells/NAME> <hex-key>", "names ... not a cell path
+cells/<name>.avm", "holds 32 bytes ... not a 1952-byte ML-DSA-65 verifying
+key", or "holds a non-hex key". The original store text is then written back,
+and the installed `doctor` must exit 0 and verify the staged cell again. The
+selftest gained thirteen cases (one missing entry-control list, and for each
+entry shape: accepted exit 0, wrong store path, and failed restore) and now
+reports **122/122**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **122/122**; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only.
+
+## U25 — installed doctor refuses malformed cell headers (2026-12-17)
+
+The package check now has four staged-cell header controls. In copies of the
+moved prefix it rewrites the staged cell to: a 3-byte short header, magic `XXXX`
+with the rest unchanged, AVMC version 9 with the rest unchanged, or the valid
+6-byte header plus 10 zero bytes (a truncated signature trailer). Each copy's
+installed `doctor` must exit non-zero, report `ok: false` with a failing `cells`
+check, name the cell path, and carry the matching refusal wording: "is too
+short for an AVMC header", "has no AVMC magic", "names AVMC version 9 (known:
+2, 3)", or "is too short for a v<version> ML-DSA-65 signature trailer". The
+original cell bytes are then written back, and the installed `doctor` must exit
+0 and verify the signature again. The selftest gained thirteen cases (one
+missing header-control list, and for each shape: accepted exit 0, wrong cell
+path, and failed restore) and now reports **135/135**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **135/135**; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only.
+
+## U25 — installed doctor refuses trust-store path traversal (2026-12-17)
+
+The package check now has two more trust-store entry controls. In copies of the
+moved prefix it rewrites the staged cell's store line path to
+`cells/../<name>.avm` and to `cells/sub/<name>.avm`. Each copy's installed
+`doctor` must exit non-zero, report `ok: false` with a failing `cells` check,
+name the store path and line number, and carry the matching refusal wording:
+"names `cells/../<name>.avm`, not a cell path `cells/<name>.avm`" or "names
+`cells/sub/<name>.avm`, not a cell path `cells/<name>.avm`". The original store
+text is then written back, and the installed `doctor` must exit 0 and verify
+the staged cell again. The selftest gained six cases (for each path: accepted
+exit 0, wrong store path, and failed restore) and now reports **141/141**.
+
+Measured (2026-12-17, host aarch64): `python3 -m py_compile
+scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
+--selftest` → **141/141**; `python3 scripts/umbrella-release-gate --package`
+→ `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
+branches are still measured in `doctor` unit tests only.

@@ -249,6 +249,36 @@ impl std::fmt::Debug for NetPolicy {
     }
 }
 
+/// A client identity a TLS dial presents when the peer requests client
+/// authentication: a DER certificate chain plus a PKCS#8 private key. The host
+/// reads the files; a module never selects or sees one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    certs: Vec<Vec<u8>>,
+    key: Vec<u8>,
+}
+
+impl ClientIdentity {
+    /// Build from a certificate chain (PEM or single DER) and a PKCS#8 private
+    /// key (PEM `PRIVATE KEY` or single DER). Both are parsed here so a bad
+    /// identity is refused when the policy is constructed, not at dial time.
+    pub fn from_bytes(cert: &[u8], key: &[u8]) -> Result<Self, String> {
+        let certs = certs_from_pem(cert).map_err(|e| format!("client certificate: {e}"))?;
+        let key = private_key_from_pem(key).map_err(|e| format!("client key: {e}"))?;
+        Ok(Self { certs, key })
+    }
+
+    /// The DER certificates in the chain, leaf first.
+    pub fn certs(&self) -> &[Vec<u8>] {
+        &self.certs
+    }
+
+    /// The PKCS#8 DER private key.
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+}
+
 impl NetPolicy {
     /// Build a policy from the manifest spellings. `ca_der` is the host's trust
     /// anchor bundle already read from disk (DER certificates, PEM accepted by
@@ -259,6 +289,20 @@ impl NetPolicy {
         ranges: &[String],
         ca_der: Vec<Vec<u8>>,
         timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::with_client_identity(endpoints, ranges, ca_der, timeout, None)
+    }
+
+    /// As [`NetPolicy::new`], with an optional client identity (`mTLS`). The
+    /// identity needs a trust anchor: presenting a certificate without one
+    /// would mean no server verification, so it is refused rather than
+    /// silently ignored.
+    pub fn with_client_identity(
+        endpoints: &[String],
+        ranges: &[String],
+        ca_der: Vec<Vec<u8>>,
+        timeout: Duration,
+        client: Option<ClientIdentity>,
     ) -> Result<Self, String> {
         let mut parsed = Vec::new();
         for text in endpoints {
@@ -274,6 +318,15 @@ impl NetPolicy {
                 nets.push(net);
             }
         }
+        if ca_der.is_empty() {
+            if client.is_some() {
+                return Err(
+                    "a TLS client identity was given without a trust anchor; refusing rather than \
+                     presenting a certificate to an unverified server"
+                        .to_string(),
+                );
+            }
+        }
         let tls = if ca_der.is_empty() {
             None
         } else {
@@ -284,11 +337,27 @@ impl NetPolicy {
                     .map_err(|e| format!("trust anchor is not a certificate: {e}"))?;
             }
             let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let config = rustls::ClientConfig::builder_with_provider(provider)
+            let builder = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| format!("cannot configure TLS: {e}"))?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+                .with_root_certificates(roots);
+            let config = match &client {
+                Some(identity) => {
+                    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = identity
+                        .certs
+                        .iter()
+                        .cloned()
+                        .map(rustls::pki_types::CertificateDer::from)
+                        .collect();
+                    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                        rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key.clone()),
+                    );
+                    builder
+                        .with_client_auth_cert(certs, key)
+                        .map_err(|e| format!("client identity: {e}"))?
+                }
+                None => builder.with_no_client_auth(),
+            };
             Some(Arc::new(config))
         };
         let spec = format!("{endpoints:?} over {ranges:?}");
@@ -584,6 +653,27 @@ pub fn certs_from_pem(bytes: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     pem_blocks(bytes, "CERTIFICATE")
 }
 
+/// Read a PKCS#8 private key from a PEM `PRIVATE KEY` block or a bare DER
+/// blob. Other key encodings are refused so the caller cannot pass bytes the
+/// TLS builder would silently misread.
+pub fn private_key_from_pem(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let text = String::from_utf8_lossy(bytes);
+    if !text.contains("-----BEGIN") {
+        if bytes.is_empty() {
+            return Err("private key file is empty".to_string());
+        }
+        return Ok(bytes.to_vec());
+    }
+    let mut blocks = pem_blocks(bytes, "PRIVATE KEY")?;
+    if blocks.len() != 1 {
+        return Err(format!(
+            "private key file holds {} PEM blocks, expected 1",
+            blocks.len()
+        ));
+    }
+    Ok(blocks.remove(0))
+}
+
 /// Read every `BEGIN <label>` block in a PEM file as DER bytes. Used for the
 /// certificate bundle and, by the tests, for a PKCS#8 private key.
 pub fn pem_blocks(bytes: &[u8], label: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -756,6 +846,28 @@ mod tests {
             policy.unsupported("something-else"),
             NetError::Denied(_)
         ));
+    }
+
+    #[test]
+    fn a_client_identity_needs_a_trust_anchor_and_reads_pem_or_der_keys() {
+        // The identity itself is only parsed here; rustls validates the key
+        // when the client config is built, which needs a real anchor.
+        let identity = ClientIdentity::from_bytes(&[0x30, 0x00], &[0x30, 0x01]).unwrap();
+        assert_eq!(identity.certs(), &[vec![0x30, 0x00]][..]);
+        assert_eq!(identity.key(), &[0x30, 0x01]);
+        let pem_key = b"-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n";
+        let from_pem = ClientIdentity::from_bytes(&[0x30, 0x00], pem_key).unwrap();
+        assert_eq!(from_pem.key(), &[0x30, 0x00]);
+        assert!(ClientIdentity::from_bytes(&[0x30, 0x00], b"").is_err());
+        let error = NetPolicy::with_client_identity(
+            &["localhost:9".to_string()],
+            &[],
+            Vec::new(),
+            Duration::from_millis(50),
+            Some(identity),
+        )
+        .unwrap_err();
+        assert!(error.contains("without a trust anchor"), "{error}");
     }
 
     #[test]

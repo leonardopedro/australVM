@@ -774,6 +774,86 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_wrong_thread_refusal_never_retires_a_token_under_either_error_policy() {
+        for error in [ErrorPolicy::StatusWord, ErrorPolicy::RetireOnPanic] {
+            reset();
+            let registry = CallbackRegistry::new();
+            let mut policy = policy(Lifetime::Instance);
+            policy.error = error;
+            let scope = registry.open(policy).expect("open");
+            let value = 4i64;
+            let token = scope
+                .register(double, &value as *const i64 as *mut c_void)
+                .expect("register");
+
+            let scope = &scope;
+            let token_words = token.words();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let scope = scope;
+                    let token = CallbackToken::from_words(token_words.0, token_words.1);
+                    assert_eq!(scope.invoke(token), Err(CallbackError::WrongThread));
+                });
+            });
+            assert_eq!(scope.calls(), 0, "the wrong thread did not jump ({error:?})");
+            assert_eq!(
+                scope.live_callbacks(),
+                1,
+                "a structural refusal is not a callback error ({error:?})"
+            );
+            assert_eq!(scope.invoke(token), Ok(8), "the owning thread still may");
+        }
+    }
+
+    #[test]
+    fn a_cross_thread_panic_is_caught_and_the_error_policy_decides_the_token() {
+        for error in [ErrorPolicy::StatusWord, ErrorPolicy::RetireOnPanic] {
+            reset();
+            let registry = CallbackRegistry::new();
+            let mut policy = policy(Lifetime::Instance);
+            policy.thread = ThreadAffinity::AnyThread;
+            policy.error = error;
+            let scope = registry.open(policy).expect("open");
+            let flag = 0i64;
+            let token = scope
+                .register(boom, &flag as *const i64 as *mut c_void)
+                .expect("register");
+
+            let scope = &scope;
+            let token_words = token.words();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let scope = scope;
+                    let token = CallbackToken::from_words(token_words.0, token_words.1);
+                    assert_eq!(scope.invoke(token), Err(CallbackError::Panicked));
+                });
+            });
+            assert_eq!(scope.active(), 0, "the hop unwound its depth ({error:?})");
+            assert_eq!(scope.calls(), 1, "one call reached the callback ({error:?})");
+            match error {
+                ErrorPolicy::RetireOnPanic => {
+                    assert_eq!(scope.live_callbacks(), 0);
+                    assert_eq!(
+                        scope.invoke(token),
+                        Err(CallbackError::Retired { id: token.id() }),
+                        "the owner is refused after another thread's panic"
+                    );
+                    assert_eq!(scope.calls(), 1, "the retired call did not jump");
+                }
+                ErrorPolicy::StatusWord => {
+                    assert_eq!(scope.live_callbacks(), 1);
+                    assert_eq!(
+                        scope.invoke(token),
+                        Err(CallbackError::Panicked),
+                        "the token survives and fails again on the owner thread"
+                    );
+                    assert_eq!(scope.calls(), 2);
+                }
+            }
+        }
+    }
+
     /// A context that lets a callback re-enter the scope it belongs to.
     struct Reentry {
         scope: *const CallbackScope,

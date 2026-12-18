@@ -2879,10 +2879,18 @@ fn cps_to_avce(input: &Path, helper: &Path, runner: Option<&Runner>) -> Result<V
         .tempfile()
         .map_err(|e| format!("tempfile: {e}"))?;
     let out_path = out.path().to_path_buf();
+    // `--allow-all` is for the capture compile only: `cps2cell` emits code
+    // bytes and never executes a module, so a cell that calls a gated symbol
+    // (a kernel/adapter call) can still be packaged. Execution grants stay
+    // with the host that later loads the cell and checks its policy.
     let status = run_tool(
         runner,
         helper,
-        &[absolute(input).into(), out_path.clone().into_os_string()],
+        &[
+            "--allow-all".into(),
+            absolute(input).into(),
+            out_path.clone().into_os_string(),
+        ],
         "build the bridge (`make bridge`) or pass --cps2cell",
     )?
     .status;
@@ -6851,7 +6859,11 @@ mod tests {
         let helper = script(
             dir,
             "fake-cps2cell",
-            &format!("#!/bin/sh\ncp '{}' \"$2\"\n", avce_fixture.display()),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}'\nif [ \"$1\" = --allow-all ]; then shift; fi\ncp '{}' \"$2\"\n",
+                avce_fixture.display(),
+                argv = dir.join("cps2cell-argv.txt").display()
+            ),
         );
         let austral = script(
             dir,
@@ -6914,6 +6926,16 @@ cp '{plan}' "$PLAN"
         assert_eq!(v["sources"], serde_json::json!([src.display().to_string()]));
         assert_eq!(v["totality"], "proven");
         assert_eq!(v["arch"], "x86_64");
+
+        // The helper is given the capture-only grant and receives the input
+        // and output positions after it.
+        let helper_argv =
+            std::fs::read_to_string(ts._dir.path().join("cps2cell-argv.txt")).unwrap();
+        assert!(
+            helper_argv.lines().next() == Some("--allow-all"),
+            "cps2cell must be called with --allow-all first: {helper_argv:?}"
+        );
+        assert_eq!(helper_argv.lines().count(), 3, "{helper_argv:?}");
 
         // The compiler was driven with the CPS/plan/totality flags.
         let argv = std::fs::read_to_string(&argv_out).unwrap();

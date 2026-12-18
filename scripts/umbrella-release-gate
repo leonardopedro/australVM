@@ -264,7 +264,10 @@ def verify_package(t):
             "the moved prefix has no share/umbrella/rscrate provider crate"
         )
     if t.get("claim_rc") != 0:
-        failures.append("the moved prefix's signed claim run exited %s" % t.get("claim_rc"))
+        failures.append(
+            "the moved prefix's signed claim run exited %s: %s"
+            % (t.get("claim_rc"), (t.get("claim_stderr") or "").strip()[-400:])
+        )
     elif not (t.get("bundle_emitted") and t.get("claim_written")):
         failures.append(
             "the moved prefix's project run did not emit both the bundle manifest and its claim envelope"
@@ -303,6 +306,956 @@ def verify_package(t):
             failures.append(
                 "the moved prefix's doctor did not report the staged cell at %s" % expected
             )
+        elif t.get("staged_cell_signer") and "signature verified" not in detail:
+            failures.append(
+                "the moved prefix's doctor did not verify the staged cell's ML-DSA-65 signature"
+            )
+    if t.get("staged_cells") and not t.get("bad_cell_replaced"):
+        failures.append(
+            "the package check could not build its tampered-cell control"
+        )
+    elif t.get("bad_cell_replaced"):
+        if t.get("bad_cell_rc") == 0:
+            failures.append(
+                "a prefix whose staged cell was tampered after signing did not fail doctor"
+            )
+        bad_cell = _last_json(t.get("bad_cell_stdout", ""))
+        if not bad_cell or bad_cell.get("event") != "doctor" or bad_cell.get("ok") is not False:
+            failures.append(
+                "the tampered-cell prefix's doctor did not report `ok: false`"
+            )
+        cells_check = next(
+            (c for c in (bad_cell or {}).get("checks", []) if c.get("name") == "cells"),
+            None,
+        )
+        if (
+            not cells_check
+            or cells_check.get("ok") is not False
+            or "signature does not verify" not in cells_check.get("detail", "")
+        ):
+            failures.append(
+                "the tampered-cell prefix's doctor did not name the signature refusal"
+            )
+        staged_cell_name = (t.get("staged_cells") or ["?"])[0]
+        mode_expected = (
+            ("writable_store", "trust store", "is group- or world-writable (mode 666)", None),
+            ("writable_trust_dir", "trust directory", "is group- or world-writable (mode 777)", None),
+            ("writable_cells_dir", "cells directory", "is group- or world-writable (mode 777)", None),
+            (
+                "writable_cell_file",
+                "staged cell",
+                "is group- or world-writable (mode 666)",
+                staged_cell_name + " is group- or world-writable",
+            ),
+            (
+                "writable_prefix_dir",
+                "prefix directory",
+                "is group- or world-writable (mode 777)",
+                None,
+            ),
+            (
+                "writable_share_dir",
+                "prefix directory",
+                "is group- or world-writable (mode 777)",
+                None,
+            ),
+            (
+                "writable_umbrella_dir",
+                "prefix directory",
+                "is group- or world-writable (mode 777)",
+                None,
+            ),
+        )
+        controls = {c.get("key"): c for c in t.get("mode_controls", [])}
+        for key, what, expected_mode, expected_name in mode_expected:
+            control = controls.get(key)
+            if not control or not control.get("made"):
+                failures.append(
+                    "the package check could not make its writable-%s control"
+                    % what.replace(" ", "-")
+                )
+                continue
+            if control.get("rc") == 0:
+                failures.append(
+                    "a prefix whose %s is group- or world-writable did not fail doctor"
+                    % what
+                )
+            writable_doctor = _last_json(control.get("stdout", ""))
+            if (
+                not writable_doctor
+                or writable_doctor.get("event") != "doctor"
+                or writable_doctor.get("ok") is not False
+            ):
+                failures.append(
+                    "the writable-%s prefix's doctor did not report `ok: false`"
+                    % what.replace(" ", "-")
+                )
+            writable_cells = next(
+                (
+                    c
+                    for c in (writable_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            expected_path = control.get("target")
+            if (
+                not writable_cells
+                or writable_cells.get("ok") is not False
+                or expected_mode not in writable_cells.get("detail", "")
+                or (what + " ") not in writable_cells.get("detail", "")
+                or (expected_name and expected_name not in writable_cells.get("detail", ""))
+                or (
+                    expected_path
+                    and (expected_path + " ") not in writable_cells.get("detail", "")
+                )
+            ):
+                failures.append(
+                    "the writable-%s prefix's doctor did not name the %s mode refusal"
+                    % (what.replace(" ", "-"), what)
+                )
+            if not control.get("restored") or control.get("restore_rc") != 0:
+                failures.append(
+                    "restoring the %s's mode did not make the prefix's doctor pass"
+                    % what
+                )
+            else:
+                restored_doctor = _last_json(control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the restored-%s prefix's doctor did not verify the staged cell again"
+                        % what.replace(" ", "-")
+                    )
+        symlink_what = (
+            "symlink_trust_dir",
+            "symlink_cells_dir",
+            "symlink_share",
+            "symlink_umbrella_dir",
+        )
+        symlinks = {c.get("key"): c for c in t.get("symlink_controls", [])}
+        for key in symlink_what:
+            control = symlinks.get(key)
+            what = (control or {}).get("what") or key.replace("_", " ").replace(
+                "symlink", "", 1
+            ).strip()
+            if not control or not control.get("linked"):
+                failures.append(
+                    "the package check could not make its %s control"
+                    % key.replace("_", "-")
+                )
+                continue
+            if control.get("rc") == 0:
+                failures.append(
+                    "a prefix whose %s is a symbolic link did not fail doctor" % what
+                )
+            linked_doctor = _last_json(control.get("stdout", ""))
+            if (
+                not linked_doctor
+                or linked_doctor.get("event") != "doctor"
+                or linked_doctor.get("ok") is not False
+            ):
+                failures.append(
+                    "the symlinked-%s prefix's doctor did not report `ok: false`"
+                    % what.replace(" ", "-")
+                )
+            linked_cells = next(
+                (
+                    c
+                    for c in (linked_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            if (
+                not linked_cells
+                or linked_cells.get("ok") is not False
+                or "is a symbolic link (symbolic links are refused)"
+                not in linked_cells.get("detail", "")
+                or (what + " ") not in linked_cells.get("detail", "")
+            ):
+                failures.append(
+                    "the symlinked-%s prefix's doctor did not name the symlink refusal"
+                    % what.replace(" ", "-")
+                )
+            if not control.get("restored") or control.get("restore_rc") != 0:
+                failures.append(
+                    "restoring the symlinked %s did not make the prefix's doctor pass"
+                    % what
+                )
+            else:
+                restored_doctor = _last_json(control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the restored-%s prefix's doctor did not verify the staged cell again"
+                        % what.replace(" ", "-")
+                    )
+        file_expected = (
+            ("symlink_store_file", "trust store", "is not a regular file"),
+            (
+                "symlink_cell_file",
+                "staged cell",
+                "is not a regular staged cell file (symbolic links are refused)",
+            ),
+        )
+        files = {c.get("key"): c for c in t.get("file_controls", [])}
+        for key, what, expected in file_expected:
+            control = files.get(key)
+            if not control or not control.get("linked"):
+                failures.append(
+                    "the package check could not make its %s control"
+                    % key.replace("_", "-")
+                )
+                continue
+            if control.get("rc") == 0:
+                failures.append(
+                    "a prefix whose %s is a symbolic link did not fail doctor" % what
+                )
+            linked_doctor = _last_json(control.get("stdout", ""))
+            if (
+                not linked_doctor
+                or linked_doctor.get("event") != "doctor"
+                or linked_doctor.get("ok") is not False
+            ):
+                failures.append(
+                    "the symlinked-%s prefix's doctor did not report `ok: false`"
+                    % what.replace(" ", "-")
+                )
+            linked_cells = next(
+                (
+                    c
+                    for c in (linked_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            detail = (linked_cells or {}).get("detail", "")
+            name_marker = (
+                (t.get("staged_cells") or ["?"])[0]
+                + " is not a regular staged cell file"
+                if what == "staged cell"
+                else what + " "
+            )
+            if (
+                not linked_cells
+                or linked_cells.get("ok") is not False
+                or expected not in detail
+                or name_marker not in detail
+            ):
+                failures.append(
+                    "the symlinked-%s prefix's doctor did not name the symlink refusal"
+                    % what.replace(" ", "-")
+                )
+            if not control.get("restored") or control.get("restore_rc") != 0:
+                failures.append(
+                    "restoring the symlinked %s did not make the prefix's doctor pass"
+                    % what
+                )
+            else:
+                restored_doctor = _last_json(control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the restored-%s prefix's doctor did not verify the staged cell again"
+                        % what.replace(" ", "-")
+                    )
+        shape_expected = (
+            ("file_share", "prefix directory ", "is not a directory"),
+            ("file_umbrella_dir", "prefix directory ", "is not a directory"),
+            ("file_trust_dir", "trust directory ", "is not a directory"),
+            ("file_cells_dir", "cells directory ", "is not a directory"),
+            ("dir_store", "trust store ", "is not a regular file"),
+            (
+                "dir_cell_file",
+                "",
+                "is not a regular staged cell file (symbolic links are refused)",
+            ),
+        )
+        shapes = {c.get("key"): c for c in t.get("shape_controls", [])}
+        for key, expected_prefix, expected_suffix in shape_expected:
+            control = shapes.get(key)
+            label = key.replace("_", "-")
+            if not control or not control.get("made"):
+                failures.append(
+                    "the package check could not make its %s control" % label
+                )
+                continue
+            if control.get("rc") == 0:
+                failures.append(
+                    "a prefix with the %s replacement did not fail doctor" % label
+                )
+            shape_doctor = _last_json(control.get("stdout", ""))
+            if (
+                not shape_doctor
+                or shape_doctor.get("event") != "doctor"
+                or shape_doctor.get("ok") is not False
+            ):
+                failures.append(
+                    "the %s prefix's doctor did not report `ok: false`" % label
+                )
+            shape_cells = next(
+                (
+                    c
+                    for c in (shape_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            detail = (shape_cells or {}).get("detail", "")
+            target = control.get("target")
+            if (
+                not shape_cells
+                or shape_cells.get("ok") is not False
+                or expected_suffix not in detail
+                or (expected_prefix and expected_prefix not in detail)
+                or (target and (target + " ") not in detail)
+            ):
+                failures.append(
+                    "the %s prefix's doctor did not name the shape refusal" % label
+                )
+            if not control.get("restored") or control.get("restore_rc") != 0:
+                failures.append(
+                    "restoring the %s replacement did not make the prefix's doctor pass"
+                    % label
+                )
+            else:
+                restored_doctor = _last_json(control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the restored-%s prefix's doctor did not verify the staged cell again"
+                        % label
+                    )
+        absence_specs = [
+            (
+                "missing_bridge",
+                "bridge",
+                1,
+                "bridge",
+                os.path.join("bin", "libaustral_cranelift_bridge.so"),
+                "is missing (the front-end links it; rebuild: make bridge)",
+                False,
+            ),
+            (
+                "missing_frontend",
+                "front-end",
+                1,
+                "front-end",
+                "",
+                "is not an executable file",
+                False,
+            ),
+            (
+                "missing_adapter_runtime",
+                "adapter runtime",
+                0,
+                "adapter-runtime",
+                os.path.join("bin"),
+                "no avm-adapter-rt rlib under ",
+                False,
+            ),
+            (
+                "missing_trust_store",
+                "trust store",
+                0,
+                "cells",
+                os.path.join("share", "umbrella", "trust", "store"),
+                "signature not checked: no path-anchored trust store at ",
+                True,
+            ),
+        ]
+        for helper, key, check_name, phrase in (
+            (
+                "cps_worker",
+                "missing_cps_worker",
+                "cps-worker",
+                "not found (build it beside the front-end or in safestos/cranelift/target/release; only needed when this run spawns it)",
+            ),
+            (
+                "cps2cell",
+                "missing_cps2cell",
+                "cps2cell",
+                "not found (set AVM_CPS2CELL or run make bridge; only needed when this run spawns it)",
+            ),
+        ):
+            if helper in t.get("staged_helpers", []):
+                absence_specs.append(
+                    (
+                        key,
+                        helper,
+                        0,
+                        check_name,
+                        os.path.join("bin", helper),
+                        phrase,
+                        False,
+                    )
+                )
+        absences = {c.get("key"): c for c in t.get("absence_controls", [])}
+        for key, what, expected_rc, check_name, relative, phrase, optional_gap in absence_specs:
+            control = absences.get(key)
+            label = key.replace("_", "-")
+            if not control or not control.get("made"):
+                failures.append(
+                    "the package check could not make its %s control" % label
+                )
+                continue
+            prefix = control.get("prefix", "")
+            expected_path = (
+                control.get("target", "")
+                if key == "missing_frontend"
+                else ""
+                if key in ("missing_cps_worker", "missing_cps2cell")
+                else os.path.join(prefix, relative)
+            )
+            if control.get("rc") != expected_rc:
+                failures.append(
+                    "a prefix missing its %s exited %s, not %s"
+                    % (what, control.get("rc"), expected_rc)
+                )
+            absent_doctor = _last_json(control.get("stdout", ""))
+            if (
+                not absent_doctor
+                or absent_doctor.get("event") != "doctor"
+                or absent_doctor.get("ok") is not (expected_rc == 0)
+            ):
+                failures.append(
+                    "the %s-missing prefix's doctor did not report `ok: %s`"
+                    % (label, str(expected_rc == 0).lower())
+                )
+            absent_check = next(
+                (
+                    c
+                    for c in (absent_doctor or {}).get("checks", [])
+                    if c.get("name") == check_name
+                ),
+                None,
+            )
+            detail = (absent_check or {}).get("detail", "")
+            if optional_gap:
+                check_shape_ok = (
+                    absent_check is not None
+                    and absent_check.get("ok") is True
+                    and absent_check.get("required") is False
+                    and "signature verified" not in detail
+                )
+            else:
+                required = key in ("missing_bridge", "missing_frontend")
+                check_shape_ok = (
+                    absent_check is not None
+                    and absent_check.get("ok") is False
+                    and absent_check.get("required") is required
+                )
+            if (
+                not check_shape_ok
+                or phrase not in detail
+                or (expected_path and expected_path not in detail)
+            ):
+                failures.append(
+                    "the %s-missing prefix's doctor did not report the %s absence"
+                    % (label, what)
+                )
+            if not control.get("restored") or control.get("restore_rc") != 0:
+                failures.append(
+                    "restoring the %s did not make the prefix's doctor pass" % what
+                )
+            else:
+                restored_doctor = _last_json(control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the restored-%s prefix's doctor did not verify the staged cell again"
+                        % label
+                    )
+        if t.get("staged_cell_signer"):
+            cell_name = (t.get("staged_cells") or ["?"])[0]
+            store_specs = (
+                (
+                    "malformed_store_entry",
+                    "expects `<cells/NAME> <hex-key>`",
+                ),
+                (
+                    "wrong_store_cell_path",
+                    "names `other/%s`, not a cell path `cells/<name>.avm`"
+                    % cell_name,
+                ),
+                (
+                    "short_store_key",
+                    "holds 32 bytes for cells/%s, not a 1952-byte ML-DSA-65 verifying key"
+                    % cell_name,
+                ),
+                (
+                    "non_hex_store_key",
+                    "holds a non-hex key for cells/%s" % cell_name,
+                ),
+                (
+                    "traversal_store_cell_path",
+                    "names `cells/../%s`, not a cell path `cells/<name>.avm`"
+                    % cell_name,
+                ),
+                (
+                    "nested_store_cell_path",
+                    "names `cells/sub/%s`, not a cell path `cells/<name>.avm`"
+                    % cell_name,
+                ),
+            )
+            store_controls = {
+                c.get("key"): c for c in t.get("store_controls", [])
+            }
+            for key, phrase in store_specs:
+                label = key.replace("_", "-")
+                control = store_controls.get(key)
+                if not control or not control.get("made"):
+                    failures.append(
+                        "the package check could not make its %s control" % label
+                    )
+                    continue
+                if control.get("rc") == 0:
+                    failures.append(
+                        "a prefix whose trust store has a %s did not fail doctor"
+                        % label
+                    )
+                bad_store_doctor = _last_json(control.get("stdout", ""))
+                if (
+                    not bad_store_doctor
+                    or bad_store_doctor.get("event") != "doctor"
+                    or bad_store_doctor.get("ok") is not False
+                ):
+                    failures.append(
+                        "the %s prefix's doctor did not report `ok: false`" % label
+                    )
+                bad_store_cells = next(
+                    (
+                        c
+                        for c in (bad_store_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                detail = (bad_store_cells or {}).get("detail", "")
+                expected_prefix = str(control.get("target", ""))
+                if control.get("line") is not None:
+                    expected_prefix += ":%s" % control.get("line")
+                if (
+                    not bad_store_cells
+                    or bad_store_cells.get("ok") is not False
+                    or phrase not in detail
+                    or expected_prefix not in detail
+                ):
+                    failures.append(
+                        "the %s prefix's doctor did not name the trust-store entry refusal"
+                        % label
+                    )
+                if not control.get("restored") or control.get("restore_rc") != 0:
+                    failures.append(
+                        "restoring the %s trust store did not make the prefix's doctor pass"
+                        % label
+                    )
+                else:
+                    restored_doctor = _last_json(
+                        control.get("restore_stdout", "")
+                    )
+                    restored_cells = next(
+                        (
+                            c
+                            for c in (restored_doctor or {}).get("checks", [])
+                            if c.get("name") == "cells"
+                        ),
+                        None,
+                    )
+                    if (
+                        not restored_doctor
+                        or restored_doctor.get("ok") is not True
+                        or "signature verified"
+                        not in (restored_cells or {}).get("detail", "")
+                    ):
+                        failures.append(
+                            "the restored-%s prefix's doctor did not verify the staged cell again"
+                            % label
+                        )
+        if t.get("staged_cells"):
+            cell_name = t.get("staged_cells", ["?"])[0]
+            binding_controls = {
+                c.get("key"): c for c in t.get("store_binding_controls", [])
+            }
+            for key in ("commented_store", "decoy_store_key"):
+                label = key.replace("_", "-")
+                control = binding_controls.get(key)
+                if not control or not control.get("made"):
+                    failures.append(
+                        "the package check could not make its %s control" % label
+                    )
+                    continue
+                if control.get("rc") != 0:
+                    failures.append(
+                        "a prefix with the %s did not pass doctor (exit %s)"
+                        % (label, control.get("rc"))
+                    )
+                pass_doctor = _last_json(control.get("stdout", ""))
+                pass_cells = next(
+                    (
+                        c
+                        for c in (pass_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                detail = (pass_cells or {}).get("detail", "")
+                expected_cell = str(control.get("cell", ""))
+                if (
+                    not pass_doctor
+                    or pass_doctor.get("event") != "doctor"
+                    or pass_doctor.get("ok") is not True
+                    or not pass_cells
+                    or pass_cells.get("ok") is not True
+                    or "signature verified" not in detail
+                    or expected_cell not in detail
+                ):
+                    failures.append(
+                        "the %s prefix's doctor did not verify the staged cell"
+                        % label
+                    )
+                if not control.get("restored") or control.get("restore_rc") != 0:
+                    failures.append(
+                        "restoring the %s trust store did not make the prefix's doctor pass"
+                        % label
+                    )
+                else:
+                    restored_doctor = _last_json(
+                        control.get("restore_stdout", "")
+                    )
+                    restored_cells = next(
+                        (
+                            c
+                            for c in (restored_doctor or {}).get("checks", [])
+                            if c.get("name") == "cells"
+                        ),
+                        None,
+                    )
+                    if (
+                        not restored_doctor
+                        or restored_doctor.get("ok") is not True
+                        or "signature verified"
+                        not in (restored_cells or {}).get("detail", "")
+                    ):
+                        failures.append(
+                            "the restored-%s prefix's doctor did not verify the staged cell again"
+                            % label
+                        )
+            control = binding_controls.get("other_cell_store_entry")
+            if not control or not control.get("made"):
+                failures.append(
+                    "the package check could not make its other-cell-store-entry control"
+                )
+            else:
+                if control.get("rc") == 0:
+                    failures.append(
+                        "a store entry naming another cell still let doctor pass"
+                    )
+                bound_doctor = _last_json(control.get("stdout", ""))
+                bound_cells = next(
+                    (
+                        c
+                        for c in (bound_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                detail = (bound_cells or {}).get("detail", "")
+                phrase = "has no trust-store entry for cells/%s" % cell_name
+                expected_cell = str(control.get("cell", ""))
+                if (
+                    not bound_doctor
+                    or bound_doctor.get("event") != "doctor"
+                    or bound_doctor.get("ok") is not False
+                    or not bound_cells
+                    or bound_cells.get("ok") is not False
+                    or phrase not in detail
+                    or expected_cell not in detail
+                ):
+                    failures.append(
+                        "the other-cell-store-entry prefix's doctor did not refuse the staged cell"
+                    )
+                if not control.get("restored") or control.get("restore_rc") != 0:
+                    failures.append(
+                        "restoring the other-cell-store-entry trust store did not make the prefix's doctor pass"
+                    )
+                else:
+                    restored_doctor = _last_json(
+                        control.get("restore_stdout", "")
+                    )
+                    restored_cells = next(
+                        (
+                            c
+                            for c in (restored_doctor or {}).get("checks", [])
+                            if c.get("name") == "cells"
+                        ),
+                        None,
+                    )
+                    if (
+                        not restored_doctor
+                        or restored_doctor.get("ok") is not True
+                        or "signature verified"
+                        not in (restored_cells or {}).get("detail", "")
+                    ):
+                        failures.append(
+                            "the restored other-cell-store-entry prefix's doctor did not verify the staged cell again"
+                        )
+            header_controls = {
+                c.get("key"): c for c in t.get("header_controls", [])
+            }
+            for key in (
+                "short_cell_header",
+                "no_cell_magic",
+                "unknown_cell_version",
+                "short_signature_trailer",
+            ):
+                label = key.replace("_", "-")
+                control = header_controls.get(key)
+                if not control or not control.get("made"):
+                    failures.append(
+                        "the package check could not make its %s control" % label
+                    )
+                    continue
+                if key == "short_cell_header":
+                    phrase = "is too short for an AVMC header"
+                elif key == "no_cell_magic":
+                    phrase = "has no AVMC magic"
+                elif key == "unknown_cell_version":
+                    phrase = "names AVMC version 9 (known: 2, 3)"
+                else:
+                    phrase = (
+                        "is too short for a v%s ML-DSA-65 signature trailer"
+                        % control.get("version")
+                    )
+                if control.get("rc") == 0:
+                    failures.append(
+                        "a prefix whose cell has a %s did not fail doctor" % label
+                    )
+                bad_header_doctor = _last_json(control.get("stdout", ""))
+                if (
+                    not bad_header_doctor
+                    or bad_header_doctor.get("event") != "doctor"
+                    or bad_header_doctor.get("ok") is not False
+                ):
+                    failures.append(
+                        "the %s prefix's doctor did not report `ok: false`" % label
+                    )
+                bad_header_cells = next(
+                    (
+                        c
+                        for c in (bad_header_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                detail = (bad_header_cells or {}).get("detail", "")
+                expected_cell = str(control.get("target", ""))
+                if (
+                    not bad_header_cells
+                    or bad_header_cells.get("ok") is not False
+                    or phrase not in detail
+                    or expected_cell not in detail
+                ):
+                    failures.append(
+                        "the %s prefix's doctor did not name the cell header refusal"
+                        % label
+                    )
+                if not control.get("restored") or control.get("restore_rc") != 0:
+                    failures.append(
+                        "restoring the %s cell did not make the prefix's doctor pass"
+                        % label
+                    )
+                else:
+                    restored_doctor = _last_json(
+                        control.get("restore_stdout", "")
+                    )
+                    restored_cells = next(
+                        (
+                            c
+                            for c in (restored_doctor or {}).get("checks", [])
+                            if c.get("name") == "cells"
+                        ),
+                        None,
+                    )
+                    if (
+                        not restored_doctor
+                        or restored_doctor.get("ok") is not True
+                        or "signature verified"
+                        not in (restored_cells or {}).get("detail", "")
+                    ):
+                        failures.append(
+                            "the restored-%s prefix's doctor did not verify the staged cell again"
+                            % label
+                        )
+        prefix_control = t.get("prefix_symlink_control", {})
+        if not prefix_control.get("made"):
+            failures.append(
+                "the package check could not make its symlinked-prefix-root control"
+            )
+        else:
+            if prefix_control.get("rc") == 0:
+                failures.append(
+                    "a prefix reached through a symlinked root did not fail doctor"
+                )
+            prefix_doctor = _last_json(prefix_control.get("stdout", ""))
+            if (
+                not prefix_doctor
+                or prefix_doctor.get("event") != "doctor"
+                or prefix_doctor.get("ok") is not False
+            ):
+                failures.append(
+                    "the symlinked-prefix-root doctor did not report `ok: false`"
+                )
+            prefix_cells = next(
+                (
+                    c
+                    for c in (prefix_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            prefix_detail = (prefix_cells or {}).get("detail", "")
+            if (
+                not prefix_cells
+                or prefix_cells.get("ok") is not False
+                or "prefix directory " not in prefix_detail
+                or "is a symbolic link (symbolic links are refused)"
+                not in prefix_detail
+                or (str(prefix_control.get("prefix", "")) + " ") not in prefix_detail
+            ):
+                failures.append(
+                    "the symlinked-prefix-root doctor did not name the root symlink refusal"
+                )
+            if (
+                not prefix_control.get("restored")
+                or prefix_control.get("restore_rc") != 0
+            ):
+                failures.append(
+                    "removing the symlinked prefix root did not make doctor pass"
+                )
+            else:
+                restored_doctor = _last_json(prefix_control.get("restore_stdout", ""))
+                restored_cells = next(
+                    (
+                        c
+                        for c in (restored_doctor or {}).get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                if (
+                    not restored_doctor
+                    or restored_doctor.get("ok") is not True
+                    or "signature verified" not in (restored_cells or {}).get("detail", "")
+                ):
+                    failures.append(
+                        "the real prefix's doctor did not verify the staged cell after removing the symlinked root"
+                    )
+    if t.get("ub_cell_requested"):
+        if not t.get("ub_cell_emitted"):
+            failures.append("the moved prefix's umbrella run did not emit its .avm cell")
+        elif not t.get("ub_cell_replaced"):
+            failures.append("the package check could not stage the umbrella-built cell")
+        elif not t.get("ub_cell_key_bound"):
+            failures.append(
+                "the package check could not bind the umbrella-built cell's key to its path in the trust store"
+            )
+        elif not t.get("ub_cell_unbound_refused"):
+            failures.append(
+                "the umbrella-cell prefix trusted the umbrella-built cell before a trust-store entry bound its path"
+            )
+        else:
+            if t.get("ub_cell_doctor_rc") != 0:
+                failures.append(
+                    "a prefix staging the umbrella-built cell failed doctor (exit %s)"
+                    % t.get("ub_cell_doctor_rc")
+                )
+            ub_doctor = _last_json(t.get("ub_cell_doctor_stdout", ""))
+            if not ub_doctor or ub_doctor.get("event") != "doctor" or ub_doctor.get("ok") is not True:
+                failures.append(
+                    "the umbrella-cell prefix's doctor did not report `ok: true`"
+                )
+            ub_cells = next(
+                (
+                    c
+                    for c in (ub_doctor or {}).get("checks", [])
+                    if c.get("name") == "cells"
+                ),
+                None,
+            )
+            expected = os.path.join(
+                t.get("ub_cell_prefix", ""),
+                "share",
+                "umbrella",
+                "cells",
+                os.path.basename(t.get("ub_cell_name", "umbrella-cell.avm")),
+            )
+            detail = (ub_cells or {}).get("detail", "")
+            if (
+                not ub_cells
+                or ub_cells.get("ok") is not True
+                or "signature verified" not in detail
+                or expected not in detail
+            ):
+                failures.append(
+                    "the umbrella-cell prefix's doctor did not verify the umbrella-built cell signature"
+                )
     for helper, check_name in (("cps_worker", "cps-worker"), ("cps2cell", "cps2cell")):
         if helper not in t.get("staged_helpers", []):
             continue
@@ -362,15 +1315,17 @@ def _adapter_rlib():
 def _build_cell(work, avocado_austral, cps2cell):
     """Build a real signed `.avm` cell with the checkout's own toolchain.
 
-    Returns `(path, error)`: `(None, None)` when `avm-pkg` is not built (the
-    cell is optional, like the helpers), and `(None, message)` when the
-    toolchain is present but the build failed.
+    Returns `(path, pubkey, error)`: `(None, None, None)` when `avm-pkg` is
+    not built (the cell is optional, like the helpers), and
+    `(None, None, message)` when the toolchain is present but the build
+    failed. On success `pubkey` is the hex ML-DSA-65 verifying key the build
+    reports, the key `doctor` must verify the cell's signature trailer with.
     """
     avm_pkg = _avm_pkg()
     if not avm_pkg:
-        return None, None
+        return None, None, None
     if not cps2cell:
-        return None, "avm-pkg is built but cps2cell is missing (run: make bridge)"
+        return None, None, "avm-pkg is built but cps2cell is missing (run: make bridge)"
     source = os.path.join(ROOT, "examples", "cps-worker-cell", "Constant.aum")
     digest = hashlib.sha256(open(source, "rb").read()).hexdigest()
     plan = os.path.join(work, "plan.json")
@@ -430,11 +1385,15 @@ def _build_cell(work, avocado_austral, cps2cell):
         timeout=300,
     )
     if build.returncode != 0 or not os.path.isfile(cell):
-        return None, "avm-pkg build exited %s: %s" % (
+        return None, None, "avm-pkg build exited %s: %s" % (
             build.returncode,
             (build.stderr or build.stdout).strip()[-400:],
         )
-    return cell, None
+    built = _last_json(build.stdout) or {}
+    pubkey = built.get("pubkey")
+    if not pubkey:
+        return None, None, "avm-pkg build output did not report the cell signing key"
+    return cell, pubkey, None
 
 
 def package_check():
@@ -514,7 +1473,7 @@ def package_check():
         os.makedirs(tmp)
         os.makedirs(cache)
         os.makedirs(work)
-        cell, cell_error = _build_cell(work, austral, cps2cell)
+        cell, cell_signer, cell_error = _build_cell(work, austral, cps2cell)
         if cell_error:
             return [cell_error], "package: cell build failed"
         install_args = [
@@ -540,6 +1499,8 @@ def package_check():
             staged_helpers.append("cps2cell")
         if cell:
             install_args.extend(["--cell", cell])
+        if cell_signer:
+            install_args.extend(["--cell-signer", cell_signer])
         install = subprocess.run(
             install_args,
             stdout=subprocess.PIPE,
@@ -552,6 +1513,95 @@ def package_check():
                 "package: install failed",
             )
         os.rename(staged, moved)
+        # U25 cell signature: a copy of the prefix whose staged cell is edited
+        # after signing must make doctor fail and name the signature refusal.
+        bad_cell_prefix = os.path.join(root, "relocated", "bad-cell-prefix")
+        bad_cell_replaced = False
+        if cell:
+            shutil.copytree(moved, bad_cell_prefix)
+            staged_cell = os.path.join(
+                bad_cell_prefix, "share", "umbrella", "cells", os.path.basename(cell)
+            )
+            data = bytearray(open(staged_cell, "rb").read())
+            if len(data) > 16:
+                data[10] ^= 0x01
+                with open(staged_cell, "wb") as handle:
+                    handle.write(data)
+                bad_cell_replaced = True
+        # U25 trust-path modes: copies of the moved prefix whose trust store,
+        # trust directory, cells directory or staged cell file is group- or
+        # world-writable must make the installed doctor refuse by mode;
+        # restoring the mode must verify the staged cell again.
+        mode_controls = []
+        if cell:
+            for key, relative, mode, restore_mode in (
+                (
+                    "writable_store",
+                    os.path.join("share", "umbrella", "trust", "store"),
+                    0o666,
+                    0o644,
+                ),
+                (
+                    "writable_trust_dir",
+                    os.path.join("share", "umbrella", "trust"),
+                    0o777,
+                    0o755,
+                ),
+                (
+                    "writable_cells_dir",
+                    os.path.join("share", "umbrella", "cells"),
+                    0o777,
+                    0o755,
+                ),
+                (
+                    "writable_cell_file",
+                    os.path.join(
+                        "share", "umbrella", "cells", os.path.basename(cell)
+                    ),
+                    0o666,
+                    0o644,
+                ),
+                (
+                    "writable_prefix_dir",
+                    "",
+                    0o777,
+                    0o755,
+                ),
+                (
+                    "writable_share_dir",
+                    "share",
+                    0o777,
+                    0o755,
+                ),
+                (
+                    "writable_umbrella_dir",
+                    os.path.join("share", "umbrella"),
+                    0o777,
+                    0o755,
+                ),
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                target = (
+                    os.path.join(prefix_copy, relative) if relative else prefix_copy
+                )
+                made = os.path.exists(target)
+                if made:
+                    os.chmod(target, mode)
+                mode_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "target": target,
+                        "restore_mode": restore_mode,
+                        "made": made,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
         # PKG02's on-disk half: a second prefix whose adapter runtime names
         # scalar ABI 9 (same-length byte rewrite, so the ELF is still valid)
         # must make doctor exit non-zero and name the mismatch.
@@ -632,6 +1682,687 @@ def package_check():
             if bad_abi_replaced
             else None
         )
+        bad_cell_doctor = (
+            subprocess.run(
+                [os.path.join(bad_cell_prefix, "bin", "umbrella"), "--json", "doctor"],
+                cwd=bad_cell_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            if bad_cell_replaced
+            else None
+        )
+        for control in mode_controls:
+            if not control["made"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            os.chmod(control["target"], control["restore_mode"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 trust-path shapes: copies whose share directory, umbrella
+        # directory, trust directory or cells directory is a regular file,
+        # or whose store or staged cell file is a directory, must make the
+        # installed doctor refuse by shape; restoring the real entry must
+        # verify the staged cell again.
+        shape_controls = []
+        if cell:
+            cell_name = os.path.basename(cell)
+            for key, relative, replacement in (
+                ("file_share", "share", "file"),
+                ("file_umbrella_dir", os.path.join("share", "umbrella"), "file"),
+                (
+                    "file_trust_dir",
+                    os.path.join("share", "umbrella", "trust"),
+                    "file",
+                ),
+                (
+                    "file_cells_dir",
+                    os.path.join("share", "umbrella", "cells"),
+                    "file",
+                ),
+                (
+                    "dir_store",
+                    os.path.join("share", "umbrella", "trust", "store"),
+                    "dir",
+                ),
+                (
+                    "dir_cell_file",
+                    os.path.join("share", "umbrella", "cells", cell_name),
+                    "dir",
+                ),
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                target = os.path.join(prefix_copy, relative)
+                real = target + ".real"
+                made = False
+                if os.path.lexists(target):
+                    os.rename(target, real)
+                    if replacement == "file":
+                        with open(target, "w") as handle:
+                            handle.write("not a directory\n")
+                    else:
+                        os.mkdir(target)
+                    made = True
+                shape_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "target": target,
+                        "real": real,
+                        "replacement": replacement,
+                        "made": made,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in shape_controls:
+            if not control["made"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            if control["replacement"] == "file":
+                os.unlink(control["target"])
+            else:
+                os.rmdir(control["target"])
+            os.rename(control["real"], control["target"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 absent pieces: copies without the bridge, the front-end, the
+        # adapter runtime or the trust store must be reported as missing by
+        # the installed doctor (required pieces fail, optional pieces are an
+        # explained gap), and restoring the piece must verify the cell again.
+        absence_controls = []
+        if cell:
+            absence_targets = [
+                (
+                    "missing_bridge",
+                    os.path.join("lib", "libaustral_cranelift_bridge.so"),
+                ),
+                ("missing_frontend", os.path.join("bin", "austral")),
+                (
+                    "missing_adapter_runtime",
+                    os.path.join("lib", "libavm_adapter_rt.rlib"),
+                ),
+                ("missing_trust_store", os.path.join("share", "umbrella", "trust")),
+            ]
+            for helper, key in (
+                ("cps_worker", "missing_cps_worker"),
+                ("cps2cell", "missing_cps2cell"),
+            ):
+                if os.path.isfile(os.path.join(moved, "bin", helper)):
+                    absence_targets.append((key, os.path.join("bin", helper)))
+            for key, relative in absence_targets:
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                target = os.path.join(prefix_copy, relative)
+                real = target + ".real"
+                made = False
+                if os.path.lexists(target):
+                    os.rename(target, real)
+                    made = True
+                absence_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "target": target,
+                        "real": real,
+                        "made": made,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in absence_controls:
+            if not control["made"]:
+                continue
+            doctor_command = [
+                os.path.join(control["prefix"], "bin", "umbrella"),
+                "--json",
+                "doctor",
+            ]
+            if control["key"] == "missing_frontend":
+                doctor_command = [
+                    os.path.join(control["prefix"], "bin", "umbrella"),
+                    "--austral",
+                    control["target"],
+                    "--json",
+                    "doctor",
+                ]
+            doctor_env = env
+            if control["key"] in ("missing_cps_worker", "missing_cps2cell"):
+                doctor_env = dict(env)
+                doctor_env.pop("AVM_CPS2CELL", None)
+                doctor_env["PATH"] = "/usr/bin:/bin"
+            control["doctor"] = subprocess.run(
+                doctor_command,
+                cwd=control["prefix"],
+                env=doctor_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            os.rename(control["real"], control["target"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 trust-store entry shape: copies of the moved prefix whose store
+        # entry is malformed, names another path, holds a short key or holds a
+        # non-hex key must make the installed doctor refuse the entry and name
+        # the store line; restoring the store must verify the staged cell again.
+        store_controls = []
+        if cell and cell_signer:
+            cell_name = os.path.basename(cell)
+            for key, mutation in (
+                ("malformed_store_entry", "malformed"),
+                ("wrong_store_cell_path", "wrong_path"),
+                ("short_store_key", "short_key"),
+                ("non_hex_store_key", "non_hex_key"),
+                ("traversal_store_cell_path", "traversal"),
+                ("nested_store_cell_path", "nested"),
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                store = os.path.join(
+                    prefix_copy, "share", "umbrella", "trust", "store"
+                )
+                original = open(store, "r", encoding="utf-8").read()
+                lines = original.splitlines()
+                entry_index = next(
+                    (
+                        i
+                        for i, line in enumerate(lines)
+                        if line.strip() and not line.strip().startswith("#")
+                    ),
+                    None,
+                )
+                made = False
+                if entry_index is not None:
+                    fields = lines[entry_index].split()
+                    if len(fields) == 2:
+                        stored_path, stored_key = fields
+                        mutated = list(lines)
+                        if mutation == "malformed":
+                            mutated[entry_index] = stored_path
+                        elif mutation == "wrong_path":
+                            mutated[entry_index] = "other/%s %s" % (
+                                cell_name,
+                                stored_key,
+                            )
+                        elif mutation == "short_key":
+                            mutated[entry_index] = "%s %s" % (
+                                stored_path,
+                                stored_key[:64],
+                            )
+                        elif mutation == "non_hex_key":
+                            mutated[entry_index] = "%s zz%s" % (
+                                stored_path,
+                                stored_key[2:],
+                            )
+                        elif mutation == "traversal":
+                            mutated[entry_index] = "cells/../%s %s" % (
+                                cell_name,
+                                stored_key,
+                            )
+                        elif mutation == "nested":
+                            mutated[entry_index] = "cells/sub/%s %s" % (
+                                cell_name,
+                                stored_key,
+                            )
+                        with open(store, "w", encoding="utf-8") as handle:
+                            handle.write("\n".join(mutated) + "\n")
+                        made = True
+                store_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "store": store,
+                        "target": store,
+                        "line": entry_index + 1 if entry_index is not None else None,
+                        "original": original,
+                        "made": made,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in store_controls:
+            if not control["made"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            with open(control["store"], "w", encoding="utf-8") as handle:
+                handle.write(control["original"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 trust-store binding controls: a store with comments and blank
+        # lines, and a store with a wrong valid-length key beside the real one,
+        # must both verify; a store whose only entry names another cell must
+        # refuse the staged cell. Restoring the original must verify again.
+        store_binding_controls = []
+        if cell and cell_signer:
+            cell_name = os.path.basename(cell)
+            for key in (
+                "commented_store",
+                "decoy_store_key",
+                "other_cell_store_entry",
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                store = os.path.join(
+                    prefix_copy, "share", "umbrella", "trust", "store"
+                )
+                original = open(store, "r", encoding="utf-8").read()
+                lines = original.splitlines()
+                entry_index = next(
+                    (
+                        i
+                        for i, line in enumerate(lines)
+                        if line.strip() and not line.strip().startswith("#")
+                    ),
+                    None,
+                )
+                made = False
+                if entry_index is not None:
+                    fields = lines[entry_index].split()
+                    if len(fields) == 2 and len(fields[1]) % 2 == 0:
+                        stored_path, stored_key = fields
+                        mutated = list(lines)
+                        if key == "commented_store":
+                            mutated = ["# leading comment", ""] + mutated
+                        elif key == "decoy_store_key":
+                            mutated.insert(
+                                entry_index,
+                                "%s %s"
+                                % (stored_path, "00" * (len(stored_key) // 2)),
+                            )
+                        elif key == "other_cell_store_entry":
+                            mutated[entry_index] = "cells/other.avm %s" % stored_key
+                        with open(store, "w", encoding="utf-8") as handle:
+                            handle.write("\n".join(mutated) + "\n")
+                        made = True
+                store_binding_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "store": store,
+                        "target": store,
+                        "cell": os.path.join(
+                            prefix_copy,
+                            "share",
+                            "umbrella",
+                            "cells",
+                            cell_name,
+                        ),
+                        "original": original,
+                        "made": made,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in store_binding_controls:
+            if not control["made"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            with open(control["store"], "w", encoding="utf-8") as handle:
+                handle.write(control["original"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 cell header shape: copies whose staged cell has a short header,
+        # bad magic, unknown AVMC version or a truncated signature trailer must
+        # make the installed doctor refuse the file and name it; restoring the
+        # original cell must verify the signature again.
+        header_controls = []
+        if cell:
+            cell_name = os.path.basename(cell)
+            original_bytes = open(cell, "rb").read()
+            cell_version = (
+                int.from_bytes(original_bytes[4:6], "little")
+                if len(original_bytes) >= 6
+                else 3
+            )
+            for key in (
+                "short_cell_header",
+                "no_cell_magic",
+                "unknown_cell_version",
+                "short_signature_trailer",
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                staged_cell = os.path.join(
+                    prefix_copy, "share", "umbrella", "cells", cell_name
+                )
+                mutated = original_bytes
+                if key == "short_cell_header":
+                    mutated = original_bytes[:3]
+                elif key == "no_cell_magic":
+                    mutated = b"XXXX" + original_bytes[4:]
+                elif key == "unknown_cell_version":
+                    mutated = (
+                        original_bytes[:4] + (9).to_bytes(2, "little") + original_bytes[6:]
+                    )
+                elif key == "short_signature_trailer":
+                    mutated = original_bytes[:6] + b"\0" * 10
+                with open(staged_cell, "wb") as handle:
+                    handle.write(mutated)
+                header_controls.append(
+                    {
+                        "key": key,
+                        "prefix": prefix_copy,
+                        "cell": staged_cell,
+                        "target": staged_cell,
+                        "original": original_bytes,
+                        "version": cell_version,
+                        "made": True,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in header_controls:
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            with open(control["cell"], "wb") as handle:
+                handle.write(control["original"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 trust-path symlinks: copies whose trust directory or cells
+        # directory is a symbolic link to the real directory must make the
+        # installed doctor refuse the link even though the target verifies;
+        # restoring the real directory must verify the staged cell again.
+        symlink_controls = []
+        if cell:
+            for key, relative, what in (
+                (
+                    "symlink_trust_dir",
+                    os.path.join("share", "umbrella", "trust"),
+                    "trust directory",
+                ),
+                (
+                    "symlink_cells_dir",
+                    os.path.join("share", "umbrella", "cells"),
+                    "cells directory",
+                ),
+                (
+                    "symlink_share",
+                    "share",
+                    "prefix directory",
+                ),
+                (
+                    "symlink_umbrella_dir",
+                    os.path.join("share", "umbrella"),
+                    "prefix directory",
+                ),
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                target = os.path.join(prefix_copy, relative)
+                real = target + ".real"
+                linked = False
+                if os.path.isdir(target) and not os.path.islink(target):
+                    os.rename(target, real)
+                    os.symlink(os.path.basename(real), target)
+                    linked = True
+                symlink_controls.append(
+                    {
+                        "key": key,
+                        "what": what,
+                        "prefix": prefix_copy,
+                        "target": target,
+                        "real": real,
+                        "linked": linked,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in symlink_controls:
+            if not control["linked"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            os.unlink(control["target"])
+            os.rename(control["real"], control["target"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 trust-path file symlinks: copies whose trust store or staged cell
+        # file is a symbolic link to the real file must make the installed
+        # doctor refuse the link even though the target verifies; restoring the
+        # real file must verify the staged cell again.
+        file_controls = []
+        if cell:
+            cell_name = os.path.basename(cell)
+            for key, relative, what, real_name in (
+                (
+                    "symlink_store_file",
+                    os.path.join("share", "umbrella", "trust", "store"),
+                    "trust store",
+                    "store.real",
+                ),
+                (
+                    "symlink_cell_file",
+                    os.path.join("share", "umbrella", "cells", cell_name),
+                    "staged cell",
+                    "cell.real",
+                ),
+            ):
+                prefix_copy = os.path.join(
+                    root, "relocated", key.replace("_", "-") + "-prefix"
+                )
+                shutil.copytree(moved, prefix_copy)
+                target = os.path.join(prefix_copy, relative)
+                real = os.path.join(prefix_copy, real_name)
+                linked = False
+                if os.path.isfile(target) and not os.path.islink(target):
+                    os.rename(target, real)
+                    os.symlink(os.path.relpath(real, os.path.dirname(target)), target)
+                    linked = True
+                file_controls.append(
+                    {
+                        "key": key,
+                        "what": what,
+                        "prefix": prefix_copy,
+                        "target": target,
+                        "real": real,
+                        "linked": linked,
+                        "restored": False,
+                        "doctor": None,
+                        "restore_doctor": None,
+                    }
+                )
+        for control in file_controls:
+            if not control["linked"]:
+                continue
+            control["doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            os.unlink(control["target"])
+            os.rename(control["real"], control["target"])
+            control["restored"] = True
+            control["restore_doctor"] = subprocess.run(
+                [os.path.join(control["prefix"], "bin", "umbrella"), "--json", "doctor"],
+                cwd=control["prefix"],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+        # U25 prefix root symlink: a prefix reached through a symlinked root
+        # path must make the installed doctor refuse the root itself, even
+        # though the real prefix beside it verifies; removing the link must
+        # leave the real prefix verifying.
+        prefix_symlink = {
+            "made": False,
+            "prefix": "",
+            "doctor": None,
+            "restored": False,
+            "restore_doctor": None,
+        }
+        if cell:
+            real_prefix = os.path.join(
+                root, "relocated", "symlink-prefix-root-target-prefix"
+            )
+            link_prefix = os.path.join(
+                root, "relocated", "symlink-prefix-root-prefix"
+            )
+            shutil.copytree(moved, real_prefix)
+            os.symlink(os.path.basename(real_prefix), link_prefix)
+            prefix_symlink["made"] = True
+            prefix_symlink["prefix"] = link_prefix
+            prefix_symlink["doctor"] = subprocess.run(
+                [
+                    os.path.join(real_prefix, "bin", "umbrella"),
+                    "--austral",
+                    os.path.join(link_prefix, "bin", "austral"),
+                    "--json",
+                    "doctor",
+                ],
+                cwd=link_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            os.unlink(link_prefix)
+            prefix_symlink["restored"] = True
+            prefix_symlink["restore_doctor"] = subprocess.run(
+                [
+                    os.path.join(real_prefix, "bin", "umbrella"),
+                    "--json",
+                    "doctor",
+                ],
+                cwd=real_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
         demo = run(
             [
                 "--json",
@@ -662,6 +2393,9 @@ def package_check():
         claim_seed = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         claim_epoch = 3
         claim_issued = 1765800000
+        ub_cell = os.path.join(project, "umbrella-cell.avm")
+        ub_cell_drv = "ab" * 32
+        ub_cell_requested = bool(cell and cell_signer and cps2cell)
         claim_project = os.path.join(project, "project.json")
         project_document = None
         if demo_provider and os.path.isfile(demo_provider.get("path", "")):
@@ -690,30 +2424,112 @@ def package_check():
                 json.dump(project_document, handle)
         claim_run = None
         if project_document is not None:
-            claim_run = run(
-                [
-                    "--json",
-                    "--cache-dir",
-                    cache,
-                    "--project",
-                    "project.json",
-                    "--entry",
-                    "compute",
-                    "--expect",
-                    str(DEMO_RESULT),
-                    "--emit-bundle-manifest",
-                    "bundle.json",
-                    "--claim-out",
-                    "bundle.claim",
-                    "--claim-seed",
+            claim_args = [
+                "--json",
+                "--cache-dir",
+                cache,
+                "--project",
+                "project.json",
+                "--entry",
+                "compute",
+                "--expect",
+                str(DEMO_RESULT),
+                "--emit-bundle-manifest",
+                "bundle.json",
+                "--claim-out",
+                "bundle.claim",
+                "--claim-seed",
+                claim_seed,
+                "--claim-epoch",
+                str(claim_epoch),
+                "--claim-issued-unix",
+                str(claim_issued),
+            ]
+            if ub_cell_requested:
+                claim_args.extend([
+                    "--emit-cell",
+                    "umbrella-cell.avm",
+                    "--cell-seed",
                     claim_seed,
-                    "--claim-epoch",
-                    str(claim_epoch),
-                    "--claim-issued-unix",
-                    str(claim_issued),
-                    "Demo.aum",
-                ],
-                project,
+                    "--cell-drv",
+                    ub_cell_drv,
+                    "--cps2cell",
+                    os.path.join(moved, "bin", "cps2cell"),
+                ])
+            claim_args.append("Demo.aum")
+            claim_run = run(claim_args, project)
+        # U25: the umbrella-built cell is staged in a copy of the moved prefix
+        # and must be accepted by the installed doctor's signature check.
+        ub_cell_prefix = os.path.join(root, "relocated", "umbrella-cell-prefix")
+        ub_cell_replaced = False
+        ub_cell_unbound_doctor = None
+        ub_cell_unbound_refused = False
+        ub_cell_key_bound = False
+        ub_cell_doctor = None
+        if ub_cell_requested and os.path.isfile(ub_cell) and cell:
+            shutil.copytree(moved, ub_cell_prefix)
+            shutil.copyfile(
+                ub_cell,
+                os.path.join(
+                    ub_cell_prefix, "share", "umbrella", "cells", os.path.basename(ub_cell)
+                ),
+            )
+            ub_cell_replaced = True
+            # Path-anchored trust: the moved prefix's store binds only
+            # `cells/constant.avm`, so the new cell path is refused until it
+            # has an entry of its own.
+            ub_cell_unbound_doctor = subprocess.run(
+                [os.path.join(ub_cell_prefix, "bin", "umbrella"), "--json", "doctor"],
+                cwd=ub_cell_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
+            )
+            if ub_cell_unbound_doctor.returncode != 0:
+                unbound = _last_json(ub_cell_unbound_doctor.stdout) or {}
+                unbound_cells = next(
+                    (
+                        c
+                        for c in unbound.get("checks", [])
+                        if c.get("name") == "cells"
+                    ),
+                    None,
+                )
+                expected = "has no trust-store entry for cells/%s" % os.path.basename(
+                    ub_cell
+                )
+                if (
+                    unbound_cells
+                    and unbound_cells.get("ok") is False
+                    and expected in unbound_cells.get("detail", "")
+                ):
+                    ub_cell_unbound_refused = True
+            ub_cell_key = None
+            if claim_run is not None:
+                match = re.search(
+                    r"ML-DSA-65 pubkey ([0-9a-f]{3904})", claim_run.stderr or ""
+                )
+                if match:
+                    ub_cell_key = match.group(1)
+            if ub_cell_key:
+                store = os.path.join(
+                    ub_cell_prefix, "share", "umbrella", "trust", "store"
+                )
+                with open(store, "a") as handle:
+                    handle.write(
+                        "cells/%s %s\n" % (os.path.basename(ub_cell), ub_cell_key)
+                    )
+                ub_cell_key_bound = True
+            ub_cell_doctor = subprocess.run(
+                [os.path.join(ub_cell_prefix, "bin", "umbrella"), "--json", "doctor"],
+                cwd=ub_cell_prefix,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=1800,
             )
         # PKG03: the same project tree in another root must give the same
         # normalized bundle identity. The second copy names its project and
@@ -859,6 +2675,176 @@ def package_check():
             "moved_prefix": moved,
             "staged_rscrate": os.path.isfile(staged_rscrate),
             "staged_cells": [os.path.basename(cell)] if cell else [],
+            "prefix_symlink_control": {
+                "made": prefix_symlink["made"],
+                "prefix": prefix_symlink["prefix"],
+                "rc": prefix_symlink["doctor"].returncode
+                if prefix_symlink["doctor"]
+                else None,
+                "stdout": prefix_symlink["doctor"].stdout
+                if prefix_symlink["doctor"]
+                else "",
+                "restored": prefix_symlink["restored"],
+                "restore_rc": prefix_symlink["restore_doctor"].returncode
+                if prefix_symlink["restore_doctor"]
+                else None,
+                "restore_stdout": prefix_symlink["restore_doctor"].stdout
+                if prefix_symlink["restore_doctor"]
+                else "",
+            },
+            "staged_cell_signer": bool(cell_signer),
+            "bad_cell_replaced": bad_cell_replaced,
+            "bad_cell_rc": bad_cell_doctor.returncode if bad_cell_doctor else None,
+            "bad_cell_stdout": bad_cell_doctor.stdout if bad_cell_doctor else "",
+            "mode_controls": [
+                {
+                    "key": control["key"],
+                    "target": control["target"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in mode_controls
+            ],
+            "shape_controls": [
+                {
+                    "key": control["key"],
+                    "target": control["target"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in shape_controls
+            ],
+            "absence_controls": [
+                {
+                    "key": control["key"],
+                    "prefix": control["prefix"],
+                    "target": control["target"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in absence_controls
+            ],
+            "store_controls": [
+                {
+                    "key": control["key"],
+                    "target": control["target"],
+                    "line": control["line"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in store_controls
+            ],
+            "store_binding_controls": [
+                {
+                    "key": control["key"],
+                    "target": control["target"],
+                    "cell": control["cell"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in store_binding_controls
+            ],
+            "header_controls": [
+                {
+                    "key": control["key"],
+                    "target": control["target"],
+                    "version": control["version"],
+                    "made": control["made"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in header_controls
+            ],
+            "symlink_controls": [
+                {
+                    "key": control["key"],
+                    "what": control["what"],
+                    "linked": control["linked"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in symlink_controls
+            ],
+            "file_controls": [
+                {
+                    "key": control["key"],
+                    "what": control["what"],
+                    "linked": control["linked"],
+                    "rc": control["doctor"].returncode if control["doctor"] else None,
+                    "stdout": control["doctor"].stdout if control["doctor"] else "",
+                    "restored": control["restored"],
+                    "restore_rc": control["restore_doctor"].returncode
+                    if control["restore_doctor"]
+                    else None,
+                    "restore_stdout": control["restore_doctor"].stdout
+                    if control["restore_doctor"]
+                    else "",
+                }
+                for control in file_controls
+            ],
+            "ub_cell_requested": ub_cell_requested,
+            "ub_cell_name": os.path.basename(ub_cell),
+            "ub_cell_emitted": os.path.isfile(ub_cell),
+            "ub_cell_replaced": ub_cell_replaced,
+            "ub_cell_key_bound": ub_cell_key_bound,
+            "ub_cell_unbound_refused": ub_cell_unbound_refused,
+            "ub_cell_doctor_rc": ub_cell_doctor.returncode if ub_cell_doctor else None,
+            "ub_cell_doctor_stdout": ub_cell_doctor.stdout if ub_cell_doctor else "",
+            "ub_cell_prefix": ub_cell_prefix if ub_cell_replaced else "",
             "bad_abi_replaced": bad_abi_replaced,
             "bad_abi_rc": bad_doctor.returncode if bad_doctor else None,
             "bad_abi_stdout": bad_doctor.stdout if bad_doctor else "",
@@ -1150,15 +3136,634 @@ def selftest():
     def good_cell_package():
         transcript = good_package()
         transcript["staged_cells"] = ["constant.avm"]
+        transcript["staged_cell_signer"] = True
+        transcript["staged_helpers"] = ["cps_worker", "cps2cell"]
         transcript["moved_prefix"] = "/moved/prefix"
         transcript["doctor_stdout"] = json.dumps(
             {
                 "event": "doctor",
                 "ok": True,
                 "checks": [
+                    {"name": "cps-worker", "detail": "/moved/prefix/bin/cps_worker"},
+                    {"name": "cps2cell", "detail": "/moved/prefix/bin/cps2cell"},
                     {
                         "name": "cells",
-                        "detail": "/moved/prefix/share/umbrella/cells/constant.avm (v3)",
+                        "ok": True,
+                        "detail": "/moved/prefix/share/umbrella/cells/constant.avm (v3, signature verified)",
+                    },
+                ],
+            }
+        )
+        transcript["bad_cell_replaced"] = True
+        transcript["bad_cell_rc"] = 1
+        transcript["bad_cell_stdout"] = json.dumps(
+            {
+                "event": "doctor",
+                "ok": False,
+                "checks": [
+                    {
+                        "name": "cells",
+                        "ok": False,
+                        "detail": "/prefix/share/umbrella/cells/constant.avm signature does not verify under the trust-store signer for cells/constant.avm",
+                    }
+                ],
+            }
+        )
+        transcript["mode_controls"] = [
+            {
+                "key": "writable_store",
+                "target": "/prefix/share/umbrella/trust/store",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: trust store /prefix/share/umbrella/trust/store is group- or world-writable (mode 666)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_trust_dir",
+                "target": "/prefix/share/umbrella/trust",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: trust directory /prefix/share/umbrella/trust is group- or world-writable (mode 777)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_cells_dir",
+                "target": "/prefix/share/umbrella/cells",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: cells directory /prefix/share/umbrella/cells is group- or world-writable (mode 777)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_cell_file",
+                "target": "/prefix/share/umbrella/cells/constant.avm",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: /prefix/share/umbrella/cells/constant.avm is group- or world-writable (mode 666)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_prefix_dir",
+                "target": "/prefix",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: prefix directory /prefix is group- or world-writable (mode 777)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_share_dir",
+                "target": "/prefix/share",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: prefix directory /prefix/share is group- or world-writable (mode 777)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "writable_umbrella_dir",
+                "target": "/prefix/share/umbrella",
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: prefix directory /prefix/share/umbrella is group- or world-writable (mode 777)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+        ]
+        transcript["symlink_controls"] = [
+            {
+                "key": "symlink_trust_dir",
+                "what": "trust directory",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: trust directory /prefix/share/umbrella/trust is a symbolic link (symbolic links are refused)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "symlink_cells_dir",
+                "what": "cells directory",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: cells directory /prefix/share/umbrella/cells is a symbolic link (symbolic links are refused)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "symlink_share",
+                "what": "prefix directory",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: prefix directory /prefix/share is a symbolic link (symbolic links are refused)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "symlink_umbrella_dir",
+                "what": "prefix directory",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: prefix directory /prefix/share/umbrella is a symbolic link (symbolic links are refused)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+        ]
+        transcript["file_controls"] = [
+            {
+                "key": "symlink_store_file",
+                "what": "trust store",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: trust store /prefix/share/umbrella/trust/store is not a regular file",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+            {
+                "key": "symlink_cell_file",
+                "what": "staged cell",
+                "linked": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: /prefix/share/umbrella/cells/constant.avm is not a regular staged cell file (symbolic links are refused)",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            },
+        ]
+        transcript["shape_controls"] = [
+            {
+                "key": key,
+                "target": target,
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: " + detail,
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            }
+            for key, target, detail in (
+                (
+                    "file_share",
+                    "/prefix/share",
+                    "prefix directory /prefix/share is not a directory",
+                ),
+                (
+                    "file_umbrella_dir",
+                    "/prefix/share/umbrella",
+                    "prefix directory /prefix/share/umbrella is not a directory",
+                ),
+                (
+                    "file_trust_dir",
+                    "/prefix/share/umbrella/trust",
+                    "trust directory /prefix/share/umbrella/trust is not a directory",
+                ),
+                (
+                    "file_cells_dir",
+                    "/prefix/share/umbrella/cells",
+                    "cells directory /prefix/share/umbrella/cells is not a directory",
+                ),
+                (
+                    "dir_store",
+                    "/prefix/share/umbrella/trust/store",
+                    "trust store /prefix/share/umbrella/trust/store is not a regular file",
+                ),
+                (
+                    "dir_cell_file",
+                    "/prefix/share/umbrella/cells/constant.avm",
+                    "/prefix/share/umbrella/cells/constant.avm is not a regular staged cell file (symbolic links are refused)",
+                ),
+            )
+        ]
+        transcript["absence_controls"] = [
+            {
+                "key": key,
+                "prefix": "/prefix",
+                "target": target,
+                "made": True,
+                "rc": rc,
+                "stdout": json.dumps({"event": "doctor", "ok": ok, "checks": [check]}),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            }
+            for key, target, rc, ok, check in (
+                (
+                    "missing_bridge",
+                    "/prefix/lib/libaustral_cranelift_bridge.so",
+                    1,
+                    False,
+                    {
+                        "name": "bridge",
+                        "required": True,
+                        "ok": False,
+                        "detail": "/prefix/bin/libaustral_cranelift_bridge.so is missing (the front-end links it; rebuild: make bridge)",
+                    },
+                ),
+                (
+                    "missing_frontend",
+                    "/prefix/bin/austral",
+                    1,
+                    False,
+                    {
+                        "name": "front-end",
+                        "required": True,
+                        "ok": False,
+                        "detail": "/prefix/bin/austral is not an executable file (set --austral or AUSTRAL_BIN, or build it: make all)",
+                    },
+                ),
+                (
+                    "missing_adapter_runtime",
+                    "/prefix/lib/libavm_adapter_rt.rlib",
+                    0,
+                    True,
+                    {
+                        "name": "adapter-runtime",
+                        "required": False,
+                        "ok": False,
+                        "detail": "no avm-adapter-rt rlib under /prefix/bin; set UMBRELLA_ADAPTER_RT_RLIB or build umbrella so cargo stages the artifact (only needed for --build-wrappers)",
+                    },
+                ),
+                (
+                    "missing_trust_store",
+                    "/prefix/share/umbrella/trust",
+                    0,
+                    True,
+                    {
+                        "name": "cells",
+                        "required": False,
+                        "ok": True,
+                        "detail": "/prefix/share/umbrella/cells/constant.avm (v3); signature not checked: no path-anchored trust store at /prefix/share/umbrella/trust/store",
+                    },
+                ),
+                (
+                    "missing_cps_worker",
+                    "/prefix/bin/cps_worker",
+                    0,
+                    True,
+                    {
+                        "name": "cps-worker",
+                        "required": False,
+                        "ok": False,
+                        "detail": "not found (build it beside the front-end or in safestos/cranelift/target/release; only needed when this run spawns it)",
+                    },
+                ),
+                (
+                    "missing_cps2cell",
+                    "/prefix/bin/cps2cell",
+                    0,
+                    True,
+                    {
+                        "name": "cps2cell",
+                        "required": False,
+                        "ok": False,
+                        "detail": "not found (set AVM_CPS2CELL or run make bridge; only needed when this run spawns it)",
+                    },
+                ),
+            )
+        ]
+        transcript["store_controls"] = [
+            {
+                "key": key,
+                "target": "/prefix/share/umbrella/trust/store",
+                "line": 2,
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: /prefix/share/umbrella/trust/store:2 "
+                                + phrase,
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            }
+            for key, phrase in (
+                (
+                    "malformed_store_entry",
+                    "expects `<cells/NAME> <hex-key>`",
+                ),
+                (
+                    "wrong_store_cell_path",
+                    "names `other/constant.avm`, not a cell path `cells/<name>.avm`",
+                ),
+                (
+                    "short_store_key",
+                    "holds 32 bytes for cells/constant.avm, not a 1952-byte ML-DSA-65 verifying key",
+                ),
+                (
+                    "non_hex_store_key",
+                    "holds a non-hex key for cells/constant.avm",
+                ),
+                (
+                    "traversal_store_cell_path",
+                    "names `cells/../constant.avm`, not a cell path `cells/<name>.avm`",
+                ),
+                (
+                    "nested_store_cell_path",
+                    "names `cells/sub/constant.avm`, not a cell path `cells/<name>.avm`",
+                ),
+            )
+        ]
+        transcript["store_binding_controls"] = [
+            {
+                "key": key,
+                "target": "/prefix/share/umbrella/trust/store",
+                "cell": "/moved/prefix/share/umbrella/cells/constant.avm",
+                "made": True,
+                "rc": 0 if key != "other_cell_store_entry" else 1,
+                "stdout": transcript["doctor_stdout"]
+                if key != "other_cell_store_entry"
+                else json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: /moved/prefix/share/umbrella/cells/constant.avm has no trust-store entry for cells/constant.avm",
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            }
+            for key in (
+                "commented_store",
+                "decoy_store_key",
+                "other_cell_store_entry",
+            )
+        ]
+        transcript["header_controls"] = [
+            {
+                "key": key,
+                "target": "/prefix/share/umbrella/cells/constant.avm",
+                "version": 3,
+                "made": True,
+                "rc": 1,
+                "stdout": json.dumps(
+                    {
+                        "event": "doctor",
+                        "ok": False,
+                        "checks": [
+                            {
+                                "name": "cells",
+                                "ok": False,
+                                "detail": "staged cell refused: /prefix/share/umbrella/cells/constant.avm "
+                                + phrase,
+                            }
+                        ],
+                    }
+                ),
+                "restored": True,
+                "restore_rc": 0,
+                "restore_stdout": transcript["doctor_stdout"],
+            }
+            for key, phrase in (
+                ("short_cell_header", "is too short for an AVMC header"),
+                ("no_cell_magic", "has no AVMC magic"),
+                (
+                    "unknown_cell_version",
+                    "names AVMC version 9 (known: 2, 3)",
+                ),
+                (
+                    "short_signature_trailer",
+                    "is too short for a v3 ML-DSA-65 signature trailer",
+                ),
+            )
+        ]
+        transcript["prefix_symlink_control"] = {
+            "made": True,
+            "prefix": "/relocated/symlink-prefix-root-prefix",
+            "rc": 1,
+            "stdout": json.dumps(
+                {
+                    "event": "doctor",
+                    "ok": False,
+                    "checks": [
+                        {
+                            "name": "cells",
+                            "ok": False,
+                            "detail": "staged cell refused: prefix directory /relocated/symlink-prefix-root-prefix is a symbolic link (symbolic links are refused)",
+                        }
+                    ],
+                }
+            ),
+            "restored": True,
+            "restore_rc": 0,
+            "restore_stdout": transcript["doctor_stdout"],
+        }
+        transcript["ub_cell_requested"] = True
+        transcript["ub_cell_name"] = "umbrella-cell.avm"
+        transcript["ub_cell_emitted"] = True
+        transcript["ub_cell_replaced"] = True
+        transcript["ub_cell_key_bound"] = True
+        transcript["ub_cell_unbound_refused"] = True
+        transcript["ub_cell_prefix"] = "/umb/prefix"
+        transcript["ub_cell_doctor_rc"] = 0
+        transcript["ub_cell_doctor_stdout"] = json.dumps(
+            {
+                "event": "doctor",
+                "ok": True,
+                "checks": [
+                    {
+                        "name": "cells",
+                        "ok": True,
+                        "detail": "/umb/prefix/share/umbrella/cells/umbrella-cell.avm (v3, signature verified)",
                     }
                 ],
             }
@@ -1166,7 +3771,7 @@ def selftest():
         return transcript
 
     checks.append(
-        ("a package with a staged cell passes", verify_package(good_cell_package()) == [])
+        ("a package with a signed staged cell passes", verify_package(good_cell_package()) == [])
     )
     cell_missing = good_cell_package()
     cell_missing["doctor_stdout"] = json.dumps(
@@ -1176,6 +3781,683 @@ def selftest():
         (
             "a moved prefix whose doctor omits a staged cell is red",
             bool(verify_package(cell_missing)),
+        )
+    )
+    cell_unverified = good_cell_package()
+    cell_unverified["doctor_stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": True,
+            "checks": [
+                {
+                    "name": "cells",
+                    "detail": "/moved/prefix/share/umbrella/cells/constant.avm (v3)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a staged cell whose signature doctor did not verify is red",
+            bool(verify_package(cell_unverified)),
+        )
+    )
+    cell_tamper_ok = good_cell_package()
+    cell_tamper_ok["bad_cell_rc"] = 0
+    checks.append(
+        (
+            "a tampered staged cell doctor accepts is red",
+            bool(verify_package(cell_tamper_ok)),
+        )
+    )
+    cell_tamper_unexplained = good_cell_package()
+    cell_tamper_unexplained["bad_cell_stdout"] = json.dumps(
+        {"event": "doctor", "ok": False, "checks": []}
+    )
+    checks.append(
+        (
+            "a tampered staged cell doctor refuses without naming the signature is red",
+            bool(verify_package(cell_tamper_unexplained)),
+        )
+    )
+    writable_store_ok = good_cell_package()
+    writable_store_ok["mode_controls"][0]["rc"] = 0
+    checks.append(
+        (
+            "a writable trust store doctor accepts is red",
+            bool(verify_package(writable_store_ok)),
+        )
+    )
+    writable_store_unnamed = good_cell_package()
+    writable_store_unnamed["mode_controls"][0]["stdout"] = json.dumps(
+        {"event": "doctor", "ok": False, "checks": []}
+    )
+    checks.append(
+        (
+            "a writable trust store doctor refuses without naming the mode is red",
+            bool(verify_package(writable_store_unnamed)),
+        )
+    )
+    writable_store_restore_failed = good_cell_package()
+    writable_store_restore_failed["mode_controls"][0]["restore_rc"] = 1
+    checks.append(
+        (
+            "a restored trust store doctor still refuses is red",
+            bool(verify_package(writable_store_restore_failed)),
+        )
+    )
+    writable_trust_dir_ok = good_cell_package()
+    writable_trust_dir_ok["mode_controls"][1]["rc"] = 0
+    checks.append(
+        (
+            "a writable trust directory doctor accepts is red",
+            bool(verify_package(writable_trust_dir_ok)),
+        )
+    )
+    writable_cells_dir_ok = good_cell_package()
+    writable_cells_dir_ok["mode_controls"][2]["rc"] = 0
+    checks.append(
+        (
+            "a writable cells directory doctor accepts is red",
+            bool(verify_package(writable_cells_dir_ok)),
+        )
+    )
+    writable_cells_dir_wrong = good_cell_package()
+    writable_cells_dir_wrong["mode_controls"][2]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: trust store /prefix/share/umbrella/trust/store is group- or world-writable (mode 666)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a writable cells directory doctor that names another path is red",
+            bool(verify_package(writable_cells_dir_wrong)),
+        )
+    )
+    writable_controls_missing = good_cell_package()
+    writable_controls_missing["mode_controls"] = []
+    checks.append(
+        (
+            "a staged-cell package without its mode controls is red",
+            bool(verify_package(writable_controls_missing)),
+        )
+    )
+    writable_cell_file_ok = good_cell_package()
+    writable_cell_file_ok["mode_controls"][3]["rc"] = 0
+    checks.append(
+        (
+            "a writable staged cell file doctor accepts is red",
+            bool(verify_package(writable_cell_file_ok)),
+        )
+    )
+    writable_cell_file_wrong = good_cell_package()
+    writable_cell_file_wrong["mode_controls"][3]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: /prefix/share/umbrella/cells/other.avm is group- or world-writable (mode 666)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a writable staged cell file doctor that names another path is red",
+            bool(verify_package(writable_cell_file_wrong)),
+        )
+    )
+    writable_cell_file_restore_failed = good_cell_package()
+    writable_cell_file_restore_failed["mode_controls"][3]["restore_rc"] = 1
+    checks.append(
+        (
+            "a restored staged cell file doctor still refuses is red",
+            bool(verify_package(writable_cell_file_restore_failed)),
+        )
+    )
+    for index, label, path in (
+        (4, "prefix directory", "/prefix"),
+        (5, "prefix share directory", "/prefix/share"),
+        (6, "share umbrella directory", "/prefix/share/umbrella"),
+    ):
+        accepted = good_cell_package()
+        accepted["mode_controls"][index]["rc"] = 0
+        checks.append(
+            (
+                "a writable %s doctor accepts is red" % label,
+                bool(verify_package(accepted)),
+            )
+        )
+        wrong = good_cell_package()
+        wrong["mode_controls"][index]["stdout"] = json.dumps(
+            {
+                "event": "doctor",
+                "ok": False,
+                "checks": [
+                    {
+                        "name": "cells",
+                        "ok": False,
+                        "detail": "staged cell refused: prefix directory /prefix/other is group- or world-writable (mode 777)",
+                    }
+                ],
+            }
+        )
+        checks.append(
+            (
+                "a writable %s doctor that names another path is red" % label,
+                bool(verify_package(wrong)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["mode_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s doctor still refuses is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    shape_controls_missing = good_cell_package()
+    shape_controls_missing["shape_controls"] = []
+    checks.append(
+        (
+            "a staged-cell package without its shape controls is red",
+            bool(verify_package(shape_controls_missing)),
+        )
+    )
+    for index, label in enumerate(
+        (
+            "share file",
+            "umbrella file",
+            "trust directory file",
+            "cells directory file",
+            "trust store directory",
+            "staged cell directory",
+        )
+    ):
+        accepted = good_cell_package()
+        accepted["shape_controls"][index]["rc"] = 0
+        checks.append(
+            (
+                "a %s shape control doctor accepts is red" % label,
+                bool(verify_package(accepted)),
+            )
+        )
+        wrong = good_cell_package()
+        wrong_detail = json.dumps(
+            {
+                "event": "doctor",
+                "ok": False,
+                "checks": [
+                    {
+                        "name": "cells",
+                        "ok": False,
+                        "detail": "staged cell refused: prefix directory /prefix/other is not a directory",
+                    }
+                ],
+            }
+        )
+        wrong["shape_controls"][index]["stdout"] = wrong_detail
+        checks.append(
+            (
+                "a %s shape control doctor that names another path is red" % label,
+                bool(verify_package(wrong)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["shape_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s shape control doctor still refuses is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    absence_controls_missing = good_cell_package()
+    absence_controls_missing["absence_controls"] = []
+    checks.append(
+        (
+            "a staged-cell package without its absence controls is red",
+            bool(verify_package(absence_controls_missing)),
+        )
+    )
+    for index, label, wrong_detail in (
+        (
+            0,
+            "missing bridge",
+            "/prefix/other/libaustral_cranelift_bridge.so is missing (the front-end links it; rebuild: make bridge)",
+        ),
+        (
+            1,
+            "missing front-end",
+            "/prefix/other/austral is not an executable file (set --austral or AUSTRAL_BIN, or build it: make all)",
+        ),
+        (
+            2,
+            "missing adapter runtime",
+            "no avm-adapter-rt rlib under /prefix/other; set UMBRELLA_ADAPTER_RT_RLIB or build umbrella so cargo stages the artifact (only needed for --build-wrappers)",
+        ),
+        (
+            3,
+            "missing trust store",
+            "/prefix/share/umbrella/cells/constant.avm (v3); signature not checked: no path-anchored trust store at /prefix/share/umbrella/trust/other-store",
+        ),
+        (
+            4,
+            "missing cps_worker",
+            "not found (build it beside the front-end; only needed when this run spawns it)",
+        ),
+        (
+            5,
+            "missing cps2cell",
+            "not found (set AVM_CPS2CELL; only needed when this run spawns it)",
+        ),
+    ):
+        accepted = good_cell_package()
+        accepted["absence_controls"][index]["stdout"] = json.dumps(
+            {"event": "doctor", "ok": True, "checks": []}
+        )
+        checks.append(
+            (
+                "a %s absence doctor accepts is red" % label,
+                bool(verify_package(accepted)),
+            )
+        )
+        wrong = good_cell_package()
+        payload = json.loads(wrong["absence_controls"][index]["stdout"])
+        payload["checks"][0]["detail"] = wrong_detail
+        wrong["absence_controls"][index]["stdout"] = json.dumps(payload)
+        checks.append(
+            (
+                "a %s absence doctor that names another path is red" % label,
+                bool(verify_package(wrong)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["absence_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s absence doctor still refuses is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    store_controls_missing = good_cell_package()
+    store_controls_missing["store_controls"] = []
+    checks.append(
+        (
+            "a signed-cell package without its trust-store entry controls is red",
+            bool(verify_package(store_controls_missing)),
+        )
+    )
+    for index, label in (
+        (0, "malformed store entry"),
+        (1, "wrong store cell path"),
+        (2, "short store key"),
+        (3, "non-hex store key"),
+        (4, "traversal store cell path"),
+        (5, "nested store cell path"),
+    ):
+        accepted = good_cell_package()
+        accepted["store_controls"][index]["rc"] = 0
+        checks.append(
+            (
+                "a %s doctor that exits 0 is red" % label,
+                bool(verify_package(accepted)),
+            )
+        )
+        wrong = good_cell_package()
+        payload = json.loads(wrong["store_controls"][index]["stdout"])
+        payload["checks"][0]["detail"] = payload["checks"][0]["detail"].replace(
+            "/prefix/share/umbrella/trust/store", "/prefix/other/store"
+        )
+        wrong["store_controls"][index]["stdout"] = json.dumps(payload)
+        checks.append(
+            (
+                "a %s doctor that names another store path is red" % label,
+                bool(verify_package(wrong)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["store_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s trust store doctor still refuses is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    binding_controls_missing = good_cell_package()
+    binding_controls_missing["store_binding_controls"] = []
+    checks.append(
+        (
+            "a signed-cell package without its trust-store binding controls is red",
+            bool(verify_package(binding_controls_missing)),
+        )
+    )
+    for index, label in (
+        (0, "commented store"),
+        (1, "decoy store key"),
+    ):
+        failed = good_cell_package()
+        failed["store_binding_controls"][index]["rc"] = 1
+        checks.append(
+            (
+                "a %s doctor that exits 1 is red" % label,
+                bool(verify_package(failed)),
+            )
+        )
+        unverified = good_cell_package()
+        payload = json.loads(unverified["store_binding_controls"][index]["stdout"])
+        payload["checks"] = [
+            dict(c, detail=c["detail"].replace("signature verified", "verification skipped"))
+            if c.get("name") == "cells"
+            else c
+            for c in payload["checks"]
+        ]
+        unverified["store_binding_controls"][index]["stdout"] = json.dumps(payload)
+        checks.append(
+            (
+                "a %s doctor that did not verify the signature is red" % label,
+                bool(verify_package(unverified)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["store_binding_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s doctor that exits 1 is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    other_cell_accepted = good_cell_package()
+    other_cell_accepted["store_binding_controls"][2]["rc"] = 0
+    checks.append(
+        (
+            "an other-cell-store-entry doctor that exits 0 is red",
+            bool(verify_package(other_cell_accepted)),
+        )
+    )
+    other_cell_wrong = good_cell_package()
+    payload = json.loads(other_cell_wrong["store_binding_controls"][2]["stdout"])
+    payload["checks"][0]["detail"] = payload["checks"][0]["detail"].replace(
+        "has no trust-store entry", "is bound"
+    )
+    other_cell_wrong["store_binding_controls"][2]["stdout"] = json.dumps(payload)
+    checks.append(
+        (
+            "an other-cell-store-entry doctor that does not name the missing entry is red",
+            bool(verify_package(other_cell_wrong)),
+        )
+    )
+    other_cell_restore = good_cell_package()
+    other_cell_restore["store_binding_controls"][2]["restore_rc"] = 1
+    checks.append(
+        (
+            "a restored other-cell-store-entry doctor that exits 1 is red",
+            bool(verify_package(other_cell_restore)),
+        )
+    )
+    header_controls_missing = good_cell_package()
+    header_controls_missing["header_controls"] = []
+    checks.append(
+        (
+            "a signed-cell package without its cell-header controls is red",
+            bool(verify_package(header_controls_missing)),
+        )
+    )
+    for index, label in (
+        (0, "short cell header"),
+        (1, "bad cell magic"),
+        (2, "unknown cell version"),
+        (3, "short signature trailer"),
+    ):
+        accepted = good_cell_package()
+        accepted["header_controls"][index]["rc"] = 0
+        checks.append(
+            (
+                "a %s doctor that exits 0 is red" % label,
+                bool(verify_package(accepted)),
+            )
+        )
+        wrong = good_cell_package()
+        payload = json.loads(wrong["header_controls"][index]["stdout"])
+        payload["checks"][0]["detail"] = payload["checks"][0]["detail"].replace(
+            "/prefix/share/umbrella/cells/constant.avm",
+            "/prefix/other/constant.avm",
+        )
+        wrong["header_controls"][index]["stdout"] = json.dumps(payload)
+        checks.append(
+            (
+                "a %s doctor that names another cell path is red" % label,
+                bool(verify_package(wrong)),
+            )
+        )
+        restore_failed = good_cell_package()
+        restore_failed["header_controls"][index]["restore_rc"] = 1
+        checks.append(
+            (
+                "a restored %s cell doctor still refuses is red" % label,
+                bool(verify_package(restore_failed)),
+            )
+        )
+    symlink_trust_dir_ok = good_cell_package()
+    symlink_trust_dir_ok["symlink_controls"][0]["rc"] = 0
+    checks.append(
+        (
+            "a symlinked trust directory doctor accepts is red",
+            bool(verify_package(symlink_trust_dir_ok)),
+        )
+    )
+    symlink_cells_dir_unnamed = good_cell_package()
+    symlink_cells_dir_unnamed["symlink_controls"][1]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: trust directory /prefix/share/umbrella/trust is a symbolic link (symbolic links are refused)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a symlinked cells directory doctor that names another path is red",
+            bool(verify_package(symlink_cells_dir_unnamed)),
+        )
+    )
+    symlink_trust_dir_restore_failed = good_cell_package()
+    symlink_trust_dir_restore_failed["symlink_controls"][0]["restore_rc"] = 1
+    checks.append(
+        (
+            "a restored symlinked trust directory doctor still refuses is red",
+            bool(verify_package(symlink_trust_dir_restore_failed)),
+        )
+    )
+    symlink_controls_missing = good_cell_package()
+    symlink_controls_missing["symlink_controls"] = []
+    checks.append(
+        (
+            "a staged-cell package without its symlink controls is red",
+            bool(verify_package(symlink_controls_missing)),
+        )
+    )
+    symlink_share_ok = good_cell_package()
+    symlink_share_ok["symlink_controls"][2]["rc"] = 0
+    checks.append(
+        (
+            "a symlinked prefix share directory doctor accepts is red",
+            bool(verify_package(symlink_share_ok)),
+        )
+    )
+    symlink_share_unnamed = good_cell_package()
+    symlink_share_unnamed["symlink_controls"][2]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: prefix directory /prefix/share is group- or world-writable (mode 777)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a symlinked prefix share directory doctor that does not name the symlink is red",
+            bool(verify_package(symlink_share_unnamed)),
+        )
+    )
+    symlink_umbrella_dir_ok = good_cell_package()
+    symlink_umbrella_dir_ok["symlink_controls"][3]["rc"] = 0
+    checks.append(
+        (
+            "a symlinked share umbrella directory doctor accepts is red",
+            bool(verify_package(symlink_umbrella_dir_ok)),
+        )
+    )
+    symlink_store_file_ok = good_cell_package()
+    symlink_store_file_ok["file_controls"][0]["rc"] = 0
+    checks.append(
+        (
+            "a symlinked trust store file doctor accepts is red",
+            bool(verify_package(symlink_store_file_ok)),
+        )
+    )
+    symlink_cell_file_wrong = good_cell_package()
+    symlink_cell_file_wrong["file_controls"][1]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: /prefix/share/umbrella/cells/other.avm is not a regular staged cell file (symbolic links are refused)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a symlinked cell file doctor that names another file is red",
+            bool(verify_package(symlink_cell_file_wrong)),
+        )
+    )
+    symlink_cell_file_restore_failed = good_cell_package()
+    symlink_cell_file_restore_failed["file_controls"][1]["restore_rc"] = 1
+    checks.append(
+        (
+            "a restored symlinked cell file doctor still refuses is red",
+            bool(verify_package(symlink_cell_file_restore_failed)),
+        )
+    )
+    file_controls_missing = good_cell_package()
+    file_controls_missing["file_controls"] = []
+    checks.append(
+        (
+            "a staged-cell package without its file controls is red",
+            bool(verify_package(file_controls_missing)),
+        )
+    )
+    prefix_symlink_ok = good_cell_package()
+    prefix_symlink_ok["prefix_symlink_control"]["rc"] = 0
+    checks.append(
+        (
+            "a symlinked prefix root doctor accepts is red",
+            bool(verify_package(prefix_symlink_ok)),
+        )
+    )
+    prefix_symlink_wrong = good_cell_package()
+    prefix_symlink_wrong["prefix_symlink_control"]["stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": False,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": False,
+                    "detail": "staged cell refused: prefix directory /relocated/other-prefix is a symbolic link (symbolic links are refused)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "a symlinked prefix root doctor that names another root is red",
+            bool(verify_package(prefix_symlink_wrong)),
+        )
+    )
+    prefix_symlink_restore_failed = good_cell_package()
+    prefix_symlink_restore_failed["prefix_symlink_control"]["restore_rc"] = 1
+    checks.append(
+        (
+            "a prefix whose doctor still refuses after removing the symlinked root is red",
+            bool(verify_package(prefix_symlink_restore_failed)),
+        )
+    )
+    prefix_symlink_missing = good_cell_package()
+    prefix_symlink_missing["prefix_symlink_control"] = {"made": False}
+    checks.append(
+        (
+            "a staged-cell package without its symlinked-root control is red",
+            bool(verify_package(prefix_symlink_missing)),
+        )
+    )
+    ub_cell_missing = good_cell_package()
+    ub_cell_missing["ub_cell_emitted"] = False
+    checks.append(
+        (
+            "a package whose umbrella run emitted no .avm cell is red",
+            bool(verify_package(ub_cell_missing)),
+        )
+    )
+    ub_cell_unverified = good_cell_package()
+    ub_cell_unverified["ub_cell_doctor_stdout"] = json.dumps(
+        {
+            "event": "doctor",
+            "ok": True,
+            "checks": [
+                {
+                    "name": "cells",
+                    "ok": True,
+                    "detail": "/umb/prefix/share/umbrella/cells/umbrella-cell.avm (v3)",
+                }
+            ],
+        }
+    )
+    checks.append(
+        (
+            "an umbrella-built cell doctor did not verify is red",
+            bool(verify_package(ub_cell_unverified)),
+        )
+    )
+    ub_cell_unbound = good_cell_package()
+    ub_cell_unbound["ub_cell_unbound_refused"] = False
+    checks.append(
+        (
+            "an umbrella-cell prefix that trusts the cell before a path entry is red",
+            bool(verify_package(ub_cell_unbound)),
+        )
+    )
+    ub_cell_unbound_key = good_cell_package()
+    ub_cell_unbound_key["ub_cell_key_bound"] = False
+    checks.append(
+        (
+            "an umbrella-cell package that never bound the cell key is red",
+            bool(verify_package(ub_cell_unbound_key)),
         )
     )
     checks.append(
