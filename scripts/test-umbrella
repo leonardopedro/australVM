@@ -454,12 +454,8 @@ SUITES = {
     "SUITE_UMBRELLA_ENTRY": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "entry"],
-<<<<<<< HEAD
         # 14 existing + U25's umbrella-built signed `.avm` cell case (15).
         15,
-=======
-        14,
->>>>>>> 79fdebd5e06a6cc82ffec5042d2ad8899415ef77
         False,
     ),
     # U05 bullet 3: a real Cargo stream from the fixture workspace (proc-macro
@@ -483,11 +479,7 @@ SUITES = {
     "SUITE_UMBRELLA_INSTALL_PREFIX": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "install_prefix"],
-<<<<<<< HEAD
         9,
-=======
-        4,
->>>>>>> 79fdebd5e06a6cc82ffec5042d2ad8899415ef77
         False,
     ),
     "SUITE_UMBRELLA_CARGO": (
