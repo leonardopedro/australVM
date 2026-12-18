@@ -21,11 +21,15 @@
 #   ui_mount nodes=2   the description frame became a two-node tree
 #   ui_patch id=1      the patch named a node the mount had issued
 #
-# Then the negative leg on the same module bytes: a deployment with no style
-# rule for the token the tree asks for (`--ui-style`/`--ui-theme` both absent)
-# must refuse the mount with `LFI-7140` and report no `ui_mount`.
+# Then two negative legs on the same page:
+#   - a deployment with no style rule for the token the tree asks for
+#     (`--ui-style`/`--ui-theme` both absent) must refuse the mount with
+#     `LFI-7140` and report no `ui_mount`;
+#   - `RingFrameBadPatch.aum` (entry `badMain`) pushes a valid description and a
+#     patch for node 11, which the mount never issues: the host must refuse the
+#     patch with `LFI-7141` and report no `ui_patch`.
 #
-# Exit: 0 both legs hold, 1 a check failed, 2 a required tool is absent.
+# Exit: 0 every leg holds, 1 a check failed, 2 a required tool is absent.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,7 +77,7 @@ TOML
 AVM_SANDBOX_BASE="${AVM_SANDBOX_BASE:-268435456}" \
 AVM_SANDBOX_LIMIT="${AVM_SANDBOX_LIMIT:-8388608}" \
 LD_LIBRARY_PATH="$(dirname "$BRIDGE"):$ROOT${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    "$AUSTRAL" compile "$HERE/Ring.aui,$HERE/Ring.aum" "$HERE/RingFrameDemo.aum" \
+    "$AUSTRAL" compile "$HERE/Ring.aui,$HERE/Ring.aum" "$HERE/RingFrameDemo.aum" "$HERE/RingFrameBadPatch.aum" \
     --entrypoint=Example.RingFrameDemo:main \
     --use-cps-jit --emit-cps-only --emit-cps-bundle \
     --emit-cps="$SCRATCH/module.cps" \
@@ -127,4 +131,30 @@ if grep -q '"event":"ui_mount"' "$SCRATCH/refused.json"; then
     exit 1
 fi
 
-echo "ui_mount nodes=2, ui_patch id=1 (no style rule: refused LFI-7140)"
+# Negative leg 2: the same host and page, but the module pushes a patch for a
+# node the mount did not issue. The drain is refused as a whole (`LFI-7141`):
+# neither the patch nor the description ahead of it is reported as applied.
+if "$MODHOST" host "$SCRATCH" --allow-ring --ring-page --call badMain \
+    --ui-style fg=7 --ui-theme fg --json > "$SCRATCH/badpatch.json" 2> "$SCRATCH/badpatch.log"; then
+    echo "lfi-ring: the host applied a patch for a node it never issued" >&2
+    cat "$SCRATCH/badpatch.json" >&2
+    exit 1
+fi
+if ! grep -q 'LFI-7141' "$SCRATCH/badpatch.json"; then
+    echo "lfi-ring: the bad-patch run did not name LFI-7141" >&2
+    cat "$SCRATCH/badpatch.json" >&2
+    cat "$SCRATCH/badpatch.log" >&2
+    exit 1
+fi
+if grep -q '"event":"ui_patch"' "$SCRATCH/badpatch.json"; then
+    echo "lfi-ring: a refused patch still reported an applied patch" >&2
+    cat "$SCRATCH/badpatch.json" >&2
+    exit 1
+fi
+if grep -q '"event":"ui_mount"' "$SCRATCH/badpatch.json"; then
+    echo "lfi-ring: a refused drain still reported a mounted tree" >&2
+    cat "$SCRATCH/badpatch.json" >&2
+    exit 1
+fi
+
+echo "ui_mount nodes=2, ui_patch id=1 (no style rule: refused LFI-7140; bad node 11: refused LFI-7141)"

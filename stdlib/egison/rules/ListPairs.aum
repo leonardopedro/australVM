@@ -9,6 +9,9 @@
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
+pragma Unsafe_Module;
+
+import Austral.Memory (Pointer);
 import Egison.Core (
     Target,
     Pair,
@@ -24,7 +27,8 @@ import Egison.Core (
     SumOf,
     ChecksumOf,
     get,
-    release
+    release,
+    addressOf
 );
 import Egison.Producer (
     Producer,
@@ -39,6 +43,7 @@ module body Egison.Rules.ListPairs is
         position: Index;
         inner: Index;
         strategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -54,6 +59,7 @@ module body Egison.Rules.ListPairs is
             position => 0,
             inner => 1,
             strategy => strategy,
+            breadth => isBreadthFirst(strategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -68,7 +74,7 @@ module body Egison.Rules.ListPairs is
 
     generic [R: Region]
     function advanceRow(cursor: &![Cursor, R]): Bool is
-        if isBreadthFirst(cursor->strategy) then
+        if cursor->breadth then
             var i: Index := cursor->position;
             var span: Index := cursor->inner;
             if span = 0 then
@@ -76,9 +82,10 @@ module body Egison.Rules.ListPairs is
             else
                 skip;
             end if;
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
             while (i + span) < cursor->count do
-                let left: Int64 := get(cursor->target, i);
-                let right: Int64 := get(cursor->target, i + span);
+                let left: Int64 := readable[i];
+                let right: Int64 := readable[i + span];
                 var next: Index := i + 1;
                 var nextSpan: Index := span;
                 if (next + nextSpan) >= cursor->count then
@@ -99,31 +106,25 @@ module body Egison.Rules.ListPairs is
             skip;
         end if;
         var i: Index := cursor->position;
-        var found: Bool := false;
-        var searching: Bool := true;
-        while searching do
-            if ((i + 2) > cursor->count) then
-                searching := false;
-                cursor->position := cursor->count;
-            else
-                let left: Int64 := get(cursor->target, i);
-                let j: Index := cursor->inner;
-                let right: Int64 := get(cursor->target, j);
-                let nextInner: Index := j + 1;
-                if nextInner >= cursor->count then
-                    cursor->position := i + 1;
-                    cursor->inner := i + 2;
-                else
-                    cursor->position := i;
-                    cursor->inner := nextInner;
-                end if;
-                cursor->left := left;
-                cursor->right := right;
-                found := true;
-                searching := false;
-            end if;
-        end while;
-        return found;
+        if (i + 2) > cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let left: Int64 := readable[i];
+        let j: Index := cursor->inner;
+        let right: Int64 := readable[j];
+        let nextInner: Index := j + 1;
+        if nextInner >= cursor->count then
+            cursor->position := i + 1;
+            cursor->inner := i + 2;
+        else
+            cursor->position := i;
+            cursor->inner := nextInner;
+        end if;
+        cursor->left := left;
+        cursor->right := right;
+        return true;
     end;
 
     generic [R: Region]
@@ -150,19 +151,59 @@ module body Egison.Rules.ListPairs is
         cursor->position := 0 : Index;
         cursor->inner := 1 : Index;
         cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
         cursor->left := 0 : Int64;
         cursor->right := 0 : Int64;
         return nil;
     end;
 
+    generic [R: Region]
+    function rewindFrom(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy, offset: Index): Unit is
+        cursor->count := count;
+        cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
+        cursor->left := 0 : Int64;
+        cursor->right := 0 : Int64;
+        cursor->position := offset;
+        if cursor->breadth then
+            cursor->inner := 1 : Index;
+        else
+            cursor->inner := offset + 1;
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function rewindAdjacent(cursor: &![Cursor, R], count: Index, offset: Index): Unit is
+        cursor->count := count;
+        cursor->position := offset;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function advanceAdjacentRow(cursor: &![Cursor, R]): Bool is
+        let i: Index := cursor->position;
+        if (i + 1) >= cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let left: Int64 := readable[i];
+        let right: Int64 := readable[i + 1];
+        cursor->position := i + 1;
+        cursor->left := left;
+        cursor->right := right;
+        return true;
+    end;
+
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
         release(target);
         return nil;
     end;
 
     function finishKeeping(cursor: Cursor): Target is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
         return target;
     end;
 
@@ -196,7 +237,6 @@ module body Egison.Rules.ListPairs is
                         total := total + (c.left + c.right);
                     when ChecksumOf do
                         total := total * 131;
-                        total := total - ((total / 1000000007) * 1000000007);
                         total := total + ((c.left * 31) + c.right);
                         total := total - ((total / 1000000007) * 1000000007);
                 end case;
@@ -214,7 +254,6 @@ module body Egison.Rules.ListPairs is
                             total := total + (left + right);
                         when ChecksumOf do
                             total := total * 131;
-                            total := total - ((total / 1000000007) * 1000000007);
                             total := total + ((left * 31) + right);
                             total := total - ((total / 1000000007) * 1000000007);
                     end case;
@@ -245,7 +284,7 @@ module body Egison.Rules.ListPairs is
         seriesIndex: Int64;
         seriesSum: Int64;
         seriesReach: Int64;
-        seriesStrategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -257,7 +296,7 @@ module body Egison.Rules.ListPairs is
             seriesIndex => 0 : Int64,
             seriesSum => 1 : Int64,
             seriesReach => 1 : Int64,
-            seriesStrategy => seriesStrategy,
+            breadth => isBreadthFirst(seriesStrategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -275,7 +314,7 @@ module body Egison.Rules.ListPairs is
     function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
-        if isBreadthFirst(cursor->seriesStrategy) then
+        if cursor->breadth then
             while (i + i) >= sum do
                 sum := sum + (1 : Int64);
                 i := 0 : Int64;
@@ -317,7 +356,7 @@ module body Egison.Rules.ListPairs is
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, breadth: Bool, left: Int64, right: Int64 } := cursor;
         return nil;
     end;
 

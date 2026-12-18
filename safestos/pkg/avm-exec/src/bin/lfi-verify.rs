@@ -393,6 +393,1040 @@ fn fixtures() -> Vec<Fixture> {
             vec![],
             Expect::Refuse("copied from x18"),
         ),
+        // The other spellings of a copy (`orr Xd, Xn, xzr` and the full-width
+        // bitfield move behind `lsr #0`) carry the same address to a branch.
+        single(
+            "branch-through-an-orr-copy-of-the-arena-base",
+            "aarch64",
+            // orr x5, x21, xzr; br x5
+            &[BTI_C, 0xAA1F_02A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-bitfield-copy-of-the-arena-base",
+            "aarch64",
+            // lsr x5, x21, #0; br x5
+            &[BTI_C, 0xD340_FEA5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-logical-copy-of-the-arena-base",
+            "aarch64",
+            // and x5, x21, x21; br x5
+            &[BTI_C, 0x8A15_02A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-an-extract-copy-of-the-arena-base",
+            "aarch64",
+            // extr x5, x20, x21, #0 (copies x21, the second source); br x5
+            &[BTI_C, 0x93D5_0285, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-an-eor-copy-of-the-arena-base",
+            "aarch64",
+            // eor x5, x21, xzr; br x5
+            &[BTI_C, 0xCA1F_02A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-shifted-zero-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, xzr, lsl #1; br x5
+            &[BTI_C, 0x8B1F_06A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-an-al-select-copy-of-the-arena-base",
+            "aarch64",
+            // csel x5, x21, x20, al; br x5 (the condition is always true)
+            &[BTI_C, 0x9A94_E2A5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-multiply-add-copy-of-the-arena-base",
+            "aarch64",
+            // madd x5, x20, xzr, x21; br x5 (a zero factor copies the addend)
+            &[BTI_C, 0x9B1F_5685, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "store-through-a-conditional-select-copy-of-the-arena-base",
+            "aarch64",
+            // csel x5, x21, x21, eq; str x5, [x0]
+            &[BTI_C, 0x9A95_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-an-nv-select-copy-of-the-arena-base",
+            "aarch64",
+            // csneg x5, x21, x20, nv; str x5, [x0] (the condition is always true)
+            &[BTI_C, 0xDA94_F6A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-multiply-sub-copy-of-the-arena-base",
+            "aarch64",
+            // msub x5, xzr, x20, x21; str x5, [x0] (a zero factor copies the addend)
+            &[BTI_C, 0x9B14_D7E5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        // A vector register is not modelled by the pass, so a move into one
+        // is refused at the move: `fmov`/`ins`/`dup` (general) and the SVE
+        // scalar `dup`/`insr`.
+        single(
+            "branch-through-a-vector-copy-of-the-arena-base",
+            "aarch64",
+            // mov x5, x21; fmov d0, x5; str d0, [x0]; ldr x6, [x0]; br x6
+            &[BTI_C, 0xAA15_03E5, 0x9E67_00A0, 0xFD00_0000, 0xF940_0006, 0xD61F_00C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `fmov` of x5"),
+        ),
+        single(
+            "store-through-a-vector-dup-of-the-arena-base",
+            "aarch64",
+            // dup v0.2d, x21; str q0, [x0]
+            &[BTI_C, 0x4E08_0EA0, 0x3D80_0000],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `dup` of x21"),
+        ),
+        single(
+            "store-through-an-sve-vector-copy-of-the-arena-base",
+            "aarch64",
+            // mov z0.d, x21 (SVE dup scalar); ret
+            &[BTI_C, 0x05E0_3AA0, 0xD65F_03C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `dup (SVE)` of x21"),
+        ),
+        single(
+            "store-through-an-sve-insr-of-the-arena-base",
+            "aarch64",
+            // insr z0.d, x21; ret
+            &[BTI_C, 0x05E4_3AA0, 0xD65F_03C0],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a `insr (SVE)` of x21"),
+        ),
+        // A plain load or store that writes another register no longer clears
+        // the copy provenance: `ldr x6, [x0]` writes x6 only, and a store writes
+        // no general register but may alias a tracked slot, so an unrelated
+        // load or store between the copy and the branch does not launder it.
+        single(
+            "branch-through-a-copy-after-an-unrelated-load",
+            "aarch64",
+            // mov x5, x21; ldr x6, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF940_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-post-index-load",
+            "aarch64",
+            // mov x5, x21; ldr x6, [x0], #8; br x5 (writes x6 and x0, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF840_8406, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unrelated-store",
+            "aarch64",
+            // mov x5, x21; str x0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF900_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pair-load",
+            "aarch64",
+            // mov x5, x21; ldp x6, x7, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xA940_1C06, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-prefetch",
+            "aarch64",
+            // mov x5, x21; prfm pldl1keep, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF980_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unscaled-prefetch",
+            "aarch64",
+            // mov x5, x21; prfum pldl1keep, [x0, #8]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xF880_8000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD920_0820, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-post-index-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x1], #16; br x5 (writes x1, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xD920_1420, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-writeback-memory-tag-store",
+            "aarch64",
+            // mov x5, x21; stg x0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD920_14A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-load",
+            "aarch64",
+            // mov x5, x21; ldg x6, [x0]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD960_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-load-multiple",
+            "aarch64",
+            // mov x5, x21; ldgm x6, [x0]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD9E0_0006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-memory-tag-load-write",
+            "aarch64",
+            // mov x5, x21; ldg x5, [x0]; br x5 (Rt overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD960_0005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-acquire-load",
+            "aarch64",
+            // mov x5, x21; ldapur x6, [x0, #8]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xD940_8006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-release-store",
+            "aarch64",
+            // mov x5, x21; stlur x0, [x1, #8]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xD900_8020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-unprivileged-acquire-load-write",
+            "aarch64",
+            // mov x5, x21; ldapur x5, [x0, #8]; br x5 (Rt overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xD940_8005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-64-byte-store",
+            "aarch64",
+            // mov x5, x21; st64b x8, [x1]; br x5 (block x8..x15)
+            &[BTI_C, 0xAA15_03E5, 0xF83F_9028, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-64-byte-load",
+            "aarch64",
+            // mov x5, x21; ld64b x6, [x0]; br x5 (writes x6..x13)
+            &[BTI_C, 0xAA15_03E5, 0xF83F_D006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-64-byte-store-write",
+            "aarch64",
+            // mov x5, x21; st64bv x5, x8, [x1]; br x5 (status overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xF825_B028, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-64-byte-load-write",
+            "aarch64",
+            // mov x5, x21; ld64b x5, [x0]; br x5 (writes x5..x12)
+            &[BTI_C, 0xAA15_03E5, 0xF83F_D005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x0]; br x5 (a vector load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x3DC0_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-store",
+            "aarch64",
+            // mov x5, x21; str q0, [x1]; br x5 (a vector store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x3D80_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-post-index-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x0], #16; br x5 (write-back writes x0, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_0400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pre-index-vector-store",
+            "aarch64",
+            // mov x5, x21; str q0, [x1, #16]!; br x5 (write-back writes x1, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x3C81_0C20, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-pre-index-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x5, #16]!; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_0CA0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-structure-vector-load",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.16b}, [x0]; br x5 (a structure load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x4C40_7000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-structure-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.16b}, [x5], #16; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x4CDF_70A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-single-structure-vector-store",
+            "aarch64",
+            // mov x5, x21; st1 {v0.b}[0], [x1]; br x5 (a structure store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x0D00_0020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-single-structure-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1 {v0.b}[0], [x5], #1; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x0DDF_00A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-replicate-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ld1r {v0.16b}, [x5], x1; br x5 (post-index writes x5)
+            &[BTI_C, 0xAA15_03E5, 0x4DC1_C0A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-pair-load",
+            "aarch64",
+            // mov x5, x21; ldp q0, q1, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xAD40_0400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-load",
+            "aarch64",
+            // mov x5, x21; ld1b {z0.b}, p0/z, [x0]; br x5 (an SVE load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xA400_A000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-store",
+            "aarch64",
+            // mov x5, x21; st1b {z0.b}, p0, [x1]; br x5 (an SVE store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE400_E020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-tile-load",
+            "aarch64",
+            // mov x5, x21; ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1]; br x5
+            // (an SME ZA load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE001_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-tile-store",
+            "aarch64",
+            // mov x5, x21; st1b {za0h.b[w12, 0]}, p0, [x0, x1]; br x5
+            // (an SME ZA store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE021_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-multi-vector-load",
+            "aarch64",
+            // mov x5, x21; ld1q {za10v.q[w15, 0]}, p4/z, [x11, x24, lsl #4]; br x5
+            // (an SME ZA multi-vector load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE1D8_F16A, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-multi-vector-store",
+            "aarch64",
+            // mov x5, x21; st1q {za12v.q[w13, 0]}, p4, [x3, x4, lsl #4]; br x5
+            // (an SME ZA multi-vector store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE1E4_B06C, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-load",
+            "aarch64",
+            // mov x5, x21; ldr za[w15, 12], [x10, #12, mul vl]; br x5
+            // (an SME ZA array load writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE100_614C, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-store",
+            "aarch64",
+            // mov x5, x21; str za[w12, 1], [x9, #1, mul vl]; br x5
+            // (an SME ZA array store writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xE120_0121, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sme-outer-product",
+            "aarch64",
+            // mov x5, x21; fmopa za0.s, p4/m, p0/m, z17.s, z1.s; br x5
+            // (an SME outer product writes ZA and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x8081_1220, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-za-array-vector-move",
+            "aarch64",
+            // mov x5, x21; mov z2.s, p0/m, za3h.s[w12, 3]; br x5
+            // (a ZA array vector move writes Z and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xC082_01E2, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-zt0-from-gpr",
+            "aarch64",
+            // mov x5, x21; movt zt0[8], x12; br x5 (writes ZT0, reads x12)
+            &[BTI_C, 0xAA15_03E5, 0xC04E_13EC, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-zt0-from-vector",
+            "aarch64",
+            // mov x5, x21; movt zt0[0, mul vl], z4; br x5 (writes ZT0)
+            &[BTI_C, 0xAA15_03E5, 0xC04F_03E4, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-movt-from-zt0-write",
+            "aarch64",
+            // mov x5, x21; movt x5, zt0[16] (the transfer overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xC04C_23E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-load",
+            "aarch64",
+            // mov x5, x21; ldr z0, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x8580_4000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-store",
+            "aarch64",
+            // mov x5, x21; str z0, [x1]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xE580_4020, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-gather-load",
+            "aarch64",
+            // mov x5, x21; ld1w {z0.s}, p0/z, [x0, z1.s, uxtw]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x8501_4000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-prefetch",
+            "aarch64",
+            // mov x5, x21; prfb pldl1keep, p0, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0x85C0_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-scalar-count",
+            "aarch64",
+            // mov x5, x21; cntb x6; br x5 (an SVE scalar count writes x6 only)
+            &[BTI_C, 0xAA15_03E5, 0x0420_E3E6, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-predicate-count",
+            "aarch64",
+            // mov x5, x21; cntp x6, p0, p1.b; br x5
+            &[BTI_C, 0xAA15_03E5, 0x2520_8026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-last-element",
+            "aarch64",
+            // mov x5, x21; lasta x6, p0, z1.d; br x5
+            &[BTI_C, 0xAA15_03E5, 0x05E0_A026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-address-add",
+            "aarch64",
+            // mov x5, x21; addvl x6, x7, #1; br x5
+            &[BTI_C, 0xAA15_03E5, 0x0427_5026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-zero-address-add",
+            "aarch64",
+            // mov x5, x21; addvl x6, x5, #0; br x6 (zero immediate is a copy)
+            &[BTI_C, 0xAA15_03E5, 0x0425_5006, 0xD61F_00C0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-conditional-terminate",
+            "aarch64",
+            // mov x5, x21; ctermeq x6, x7; br x5 (flags only, no GPR write)
+            &[BTI_C, 0xAA15_03E5, 0x25E7_20C0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-arithmetic",
+            "aarch64",
+            // mov x5, x21; add z0.b, z0.b, z1.b; br x5 (SVE vector arithmetic writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x0421_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-predicate-form",
+            "aarch64",
+            // mov x5, x21; whilelt p0.s, x0, x1; br x5 (SVE predicate form writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x25A1_1400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-vector-read",
+            "aarch64",
+            // mov x5, x21; index z0.d, x5, x1; br x5 (reads the copy, writes a vector)
+            &[BTI_C, 0xAA15_03E5, 0x04E1_4CA0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-simd-vector-arithmetic",
+            "aarch64",
+            // mov x5, x21; add v0.4s, v0.4s, v1.4s; br x5 (writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x4EA1_8400, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-scalar-fp-form",
+            "aarch64",
+            // mov x5, x21; fadd d0, d1, d2; br x5 (writes no GPR)
+            &[BTI_C, 0xAA15_03E5, 0x1E62_2820, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-to-gpr-move",
+            "aarch64",
+            // mov x5, x21; mov x6, v0.d[0] (umov writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x4E08_3C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-to-gpr-move-write",
+            "aarch64",
+            // mov x5, x21; mov x5, v0.d[0] (the move overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x4E08_3C25, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-fp-to-gpr-conversion",
+            "aarch64",
+            // mov x5, x21; fcvtzs x6, d1 (writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E78_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-fp-to-gpr-conversion-write",
+            "aarch64",
+            // mov x5, x21; fcvtzs x5, d1 (the conversion overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E78_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-fixed-point-conversion",
+            "aarch64",
+            // mov x5, x21; fcvtzs x6, d1, #8 (writes x6, not x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E58_E026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-fixed-point-conversion-write",
+            "aarch64",
+            // mov x5, x21; fcvtzs x5, d1, #8 (overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9E58_E025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-add-with-carry",
+            "aarch64",
+            // mov x5, x21; adc x6, x1, x2; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0x9A02_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-add-with-carry-write",
+            "aarch64",
+            // mov x5, x21; adc x5, x1, x2 (the carry add overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0x9A02_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-conditional-compare",
+            "aarch64",
+            // mov x5, x21; ccmp x0, x1, #0, eq; br x5 (writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0xFA41_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-flag-manipulation",
+            "aarch64",
+            // mov x5, x21; rmif x6, #4, #0; br x5 (reads x6, writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0xBA02_04C0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-setf",
+            "aarch64",
+            // mov x5, x21; setf8 w6; br x5 (writes the flags only)
+            &[BTI_C, 0xAA15_03E5, 0x3A00_08CD, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-chkfeat",
+            "aarch64",
+            // mov x5, x21; chkfeat x16; br x5 (writes x16, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xD503_251F, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-chkfeat-write",
+            "aarch64",
+            // mov x16, x21; chkfeat x16 (the status replaces the copy); br x16
+            &[BTI_C, 0xAA15_03F0, 0xD503_251F, 0xD61F_0200],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-pop",
+            "aarch64",
+            // mov x5, x21; gcspopm x6 (writes x6); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7726, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-pop-write",
+            "aarch64",
+            // mov x5, x21; gcspopm x5 (the pop overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7725, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-switch",
+            "aarch64",
+            // mov x5, x21; gcsss2 x6 (writes x6); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7766, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-switch-write",
+            "aarch64",
+            // mov x5, x21; gcsss2 x5 (the switch overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7765, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-gcs-push",
+            "aarch64",
+            // mov x5, x21; gcspushm x6 (stores to the guarded stack, writes no GPR); br x5
+            &[BTI_C, 0xAA15_03E5, 0xD50B_7706, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load",
+            "aarch64",
+            // mov x5, x21; ldraa x6, [x0]; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0406, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-write",
+            "aarch64",
+            // mov x5, x21; ldraa x5, [x0] (the load overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xF820_0405, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-b",
+            "aarch64",
+            // mov x5, x21; ldrab x6, [x1, #8]; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF8A0_1426, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-authenticated-load-writeback",
+            "aarch64",
+            // mov x5, x21; ldrab x6, [x5, #8]! (write-back overwrites x5); br x5
+            &[BTI_C, 0xAA15_03E5, 0xF8A0_1CA6, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-acquire-load",
+            "aarch64",
+            // mov x5, x21; ldapr x6, [x0]; br x5 (writes x6, not x5)
+            &[BTI_C, 0xAA15_03E5, 0xF8BF_C006, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-acquire-load-write",
+            "aarch64",
+            // mov x5, x21; ldapr x5, [x0] (the load overwrites the copy); br x5
+            &[BTI_C, 0xAA15_03E5, 0xF8BF_C005, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-break",
+            "aarch64",
+            // mov x5, x21; brk #0; br x5 (a trap writes no general register)
+            &[BTI_C, 0xAA15_03E5, 0xD420_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-halt",
+            "aarch64",
+            // mov x5, x21; hlt #0; br x5 (a monitor call writes no general register)
+            &[BTI_C, 0xAA15_03E5, 0xD440_0000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-scalar-write",
+            "aarch64",
+            // mov x5, x21; cntb x5; br x5 (the count overwrites the copy)
+            &[BTI_C, 0xAA15_03E5, 0x0420_E3E5, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-sve-address-add-write",
+            "aarch64",
+            // mov x5, x21; addvl x5, x7, #1; br x5 (writes a new address)
+            &[BTI_C, 0xAA15_03E5, 0x0427_5025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-load-write",
+            "aarch64",
+            // mov x5, x21; ldr q0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3CC1_04A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-vector-store-write",
+            "aarch64",
+            // mov x5, x21; str q0, [x5], #16; br x5 (write-back overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0x3C81_04A0, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-exclusive-load",
+            "aarch64",
+            // mov x5, x21; ldxr x6, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xC85F_7C06, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-load-acquire",
+            "aarch64",
+            // mov x5, x21; ldar x6, [x0]; br x5
+            &[BTI_C, 0xAA15_03E5, 0xC8DF_FC06, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-exclusive-store",
+            "aarch64",
+            // mov x5, x21; stxr w6, x0, [x1]; br x5 (status writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xC806_7C20, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-exclusive-status-write",
+            "aarch64",
+            // mov x5, x21; stxr w5, x0, [x1]; br x5 (status overwrites x5)
+            &[BTI_C, 0xAA15_03E5, 0xC805_7C20, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-an-atomic-load",
+            "aarch64",
+            // mov x5, x21; ldadd x0, x6, [x1]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-atomic-swap",
+            "aarch64",
+            // mov x5, x21; swp x0, x6, [x1]; br x5 (Rt writes x6)
+            &[BTI_C, 0xAA15_03E5, 0xF820_8026, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap",
+            "aarch64",
+            // mov x5, x21; cas x0, x6, [x1]; br x5 (Ws writes x0)
+            &[BTI_C, 0xAA15_03E5, 0xC8A0_7C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap-pair",
+            "aarch64",
+            // mov x5, x21; casp x0, x1, x6, x7, [x2]; br x5 (Ws pair writes x0, x1)
+            &[BTI_C, 0xAA15_03E5, 0x4820_7C46, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-atomic-destination-write",
+            "aarch64",
+            // mov x5, x21; ldadd x0, x5, [x1]; br x5 (Rt writes x5)
+            &[BTI_C, 0xAA15_03E5, 0xF820_0025, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
+            "branch-through-a-copy-after-a-compare-swap-write",
+            "aarch64",
+            // mov x5, x21; cas x5, x6, [x1]; br x5 (Ws writes x5)
+            &[BTI_C, 0xAA15_03E5, 0xC8A5_7C26, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
         single(
             "branch-through-copied-other-register",
             "aarch64",
@@ -459,6 +1493,60 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("contains a store of x"),
         ),
         single(
+            "store-through-an-add-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, #0; str x5, [x0]
+            &[BTI_C, 0x9100_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-variable-shift-copy-of-the-arena-base",
+            "aarch64",
+            // lsl x5, x21, xzr; str x5, [x0]
+            &[BTI_C, 0x9ADF_22A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-rotate-copy-of-the-arena-base",
+            "aarch64",
+            // ror x5, x21, #0; str x5, [x0]
+            &[BTI_C, 0x93D5_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-bic-copy-of-the-arena-base",
+            "aarch64",
+            // bic x5, x21, xzr; str x5, [x0]
+            &[BTI_C, 0x8A3F_02A5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-an-extended-zero-copy-of-the-arena-base",
+            "aarch64",
+            // add x5, x21, xzr, uxtx #3; str x5, [x0]
+            &[BTI_C, 0x8B3F_6EA5, 0xF900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-through-a-narrowed-mov-of-the-arena-base",
+            "aarch64",
+            // mov w5, w21; strb w5, [x0]
+            &[BTI_C, 0x2A15_03E5, 0x3900_0005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
             "store-narrowed-arena-base-to-memory",
             "aarch64",
             // mov x5, x21; strb w5, [x0]
@@ -472,6 +1560,60 @@ fn fixtures() -> Vec<Fixture> {
             "aarch64",
             // mov x5, x21; stlr x5, [x0]
             &[BTI_C, 0xAA15_03E5, 0xC89F_FC05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-release-unprivileged-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stlur x5, [x0, #8]
+            &[BTI_C, 0xAA15_03E5, 0xD900_8005],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-64-byte-block-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; st64b x0, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF83F_9000],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-memory-tag-pair-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stgp x5, x6, [x0]
+            &[BTI_C, 0xAA15_03E5, 0x6900_1805],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-exclusive-pair-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; stxp w6, x5, x7, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC826_1C05],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-atomic-swap-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; swp x5, x7, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xF825_8007],
+            vec![],
+            vec![],
+            Expect::Refuse("contains a store of x"),
+        ),
+        single(
+            "store-compare-swap-arena-base-to-memory",
+            "aarch64",
+            // mov x5, x21; cas x0, x5, [x0]
+            &[BTI_C, 0xAA15_03E5, 0xC8A0_7C05],
             vec![],
             vec![],
             Expect::Refuse("contains a store of x"),

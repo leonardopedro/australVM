@@ -206,7 +206,6 @@ module body Egison.Rules.MultisetPairs is
                     total := total + (c.left + c.right);
                 when ChecksumOf do
                     total := total * 131;
-                    total := total - ((total / 1000000007) * 1000000007);
                     total := total + ((c.left * 31) + c.right);
                     total := total - ((total / 1000000007) * 1000000007);
             end case;

@@ -104,6 +104,11 @@ module body Egison.Core is
         end case;
     end;
 
+    function addressOf(target: Target): Address[Int64] is
+        let { base: Address[Int64] } := target;
+        return base;
+    end;
+
     function put(target: Target, pos: Index, value: Int64): Unit is
         let { base: Address[Int64] } := target;
         var writable: Address[Int64] := base;

@@ -175,7 +175,7 @@ DFS_FRAMEWORK = """        var i: Index := cursor->position;
         return found;
 """
 
-VECTOR_IMPL = """import Egison.Core (
+VECTOR_IMPL = """{pragma}{memory_import}import Egison.Core (
     Target,
     Pair,
     PairOf,
@@ -190,7 +190,7 @@ VECTOR_IMPL = """import Egison.Core (
     SumOf,
     ChecksumOf,
     get,
-    release{predicate_imports}{cursor_imports}
+    release{predicate_imports}{cursor_imports}{address_import}
 );
 import Egison.Producer (
     Producer,
@@ -319,6 +319,32 @@ REWIND_SIGNATURE = '''
     """
     generic [R: Region]
     function rewind(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy): Unit;
+
+    """
+    Reset the cursor like `rewind`, but start the search at cell `start` so a
+    caller that knows the prefix is valid does not step over it. The first
+    row is `(start, start + 1)` under breadth-first order, or the first row
+    whose left index is `start` under depth-first order.
+    """
+    generic [R: Region]
+    function rewindFrom(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy, offset: Index): Unit;
+
+    """
+    Reset the cursor to visit only adjacent rows `(i, i + 1)` from cell
+    `offset` onward. Use with `advanceAdjacentRow` when the caller tests only
+    adjacent rows; the general search state is left alone.
+    """
+    generic [R: Region]
+    function rewindAdjacent(cursor: &![Cursor, R], count: Index, offset: Index): Unit;
+
+    """
+    Advance to the next adjacent row `(i, i + 1)` at or after the cursor's
+    position, leaving the cells in `rowLeft`/`rowRight`, or return `false`
+    when no adjacent row remains. This skips the breadth-first span state
+    that `advanceRow` maintains.
+    """
+    generic [R: Region]
+    function advanceAdjacentRow(cursor: &![Cursor, R]): Bool;
 '''
 
 REWIND_IMPL = '''
@@ -328,9 +354,49 @@ REWIND_IMPL = '''
         cursor->position := 0 : Index;
         cursor->inner := 1 : Index;
         cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
         cursor->left := 0 : Int64;
         cursor->right := 0 : Int64;
         return nil;
+    end;
+
+    generic [R: Region]
+    function rewindFrom(cursor: &![Cursor, R], count: Index, strategy: SearchStrategy, offset: Index): Unit is
+        cursor->count := count;
+        cursor->strategy := strategy;
+        cursor->breadth := isBreadthFirst(strategy);
+        cursor->left := 0 : Int64;
+        cursor->right := 0 : Int64;
+        cursor->position := offset;
+        if cursor->breadth then
+            cursor->inner := 1 : Index;
+        else
+            cursor->inner := offset + 1;
+        end if;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function rewindAdjacent(cursor: &![Cursor, R], count: Index, offset: Index): Unit is
+        cursor->count := count;
+        cursor->position := offset;
+        return nil;
+    end;
+
+    generic [R: Region]
+    function advanceAdjacentRow(cursor: &![Cursor, R]): Bool is
+        let i: Index := cursor->position;
+        if (i + 1) >= cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let left: Int64 := readable[i];
+        let right: Int64 := readable[i + 1];
+        cursor->position := i + 1;
+        cursor->left := left;
+        cursor->right := right;
+        return true;
     end;
 '''
 
@@ -497,12 +563,17 @@ end module body.
 # two adds and (for the checksum) one multiply, so the call cost dominated the
 # row on the boxed-list and set folds. The order is the one `reduceValues`
 # applies (`left * 31` first, then `+ right`, then the running total).
+# One reduction per row, not two: `total` is already reduced (< 1000000007)
+# when the row starts, so `total * 131 + row` stays well inside an Int64 for the
+# same row range the old two-step form accepted, and reducing after the add is
+# the manifest's own formula `(h*131 + left*31 + right) mod 1000000007`. The
+# second division cost 36% of `set_pairs_100`'s fold (107.5 -> 68.3 us on the
+# 100x100 probe) and both forms agree on every row the conformance suite pins.
 FOLD_ROW = """{pad}case mode of
 {pad}    when SumOf do
 {pad}        total := total + ({left} + {right});
 {pad}    when ChecksumOf do
 {pad}        total := total * 131;
-{pad}        total := total - ((total / 1000000007) * 1000000007);
 {pad}        total := total + (({left} * 31) + {right});
 {pad}        total := total - ((total / 1000000007) * 1000000007);
 {pad}end case;
@@ -591,8 +662,37 @@ ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                     i := i + 1;
                 end if;"""
 
-LIST_PAIRS_BODY = """                let left: Int64 := get(cursor->target, i);
-                let right: Int64 := get(cursor->target, j);
+# The list-pairs DFS advance is one step per row with no loop: the cursor's
+# `position`/`inner` already point at the next valid `i < j` pair, so the
+# `searching` loop the framework needs for rules that skip candidates only ever
+# runs once here. `breadth` is a stored Bool so a row does not call
+# `isBreadthFirst` on the strategy union; together the two changes took a
+# 5.1M-row scan from 48.4 to 41.2 ms with the checksum unchanged.
+LIST_PAIRS_DFS = """        var i: Index := cursor->position;
+        if (i + 2) > cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let left: Int64 := readable[i];
+        let j: Index := cursor->inner;
+        let right: Int64 := readable[j];
+        let nextInner: Index := j + 1;
+        if nextInner >= cursor->count then
+            cursor->position := i + 1;
+            cursor->inner := i + 2;
+        else
+            cursor->position := i;
+            cursor->inner := nextInner;
+        end if;
+        cursor->left := left;
+        cursor->right := right;
+        return true;
+"""
+
+LIST_PAIRS_BODY = """                let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+                let left: Int64 := readable[i];
+                let right: Int64 := readable[j];
                 let nextInner: Index := j + 1;
                 if nextInner >= cursor->count then
                     cursor->position := i + 1;
@@ -652,7 +752,7 @@ LIST_PAIRS_STREAM_IMPL = '''
         seriesIndex: Int64;
         seriesSum: Int64;
         seriesReach: Int64;
-        seriesStrategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -664,7 +764,7 @@ LIST_PAIRS_STREAM_IMPL = '''
             seriesIndex => 0 : Int64,
             seriesSum => 1 : Int64,
             seriesReach => 1 : Int64,
-            seriesStrategy => seriesStrategy,
+            breadth => isBreadthFirst(seriesStrategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -682,7 +782,7 @@ LIST_PAIRS_STREAM_IMPL = '''
     function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
-        if isBreadthFirst(cursor->seriesStrategy) then
+        if cursor->breadth then
             while (i + i) >= sum do
                 sum := sum + (1 : Int64);
                 i := 0 : Int64;
@@ -724,7 +824,7 @@ LIST_PAIRS_STREAM_IMPL = '''
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 } := cursor;
+        let { seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, breadth: Bool, left: Int64, right: Int64 } := cursor;
         return nil;
     end;
 
@@ -793,6 +893,63 @@ SET_STREAM_SIGNATURES = '''    """
     function streamAllocated(cursor: &![StreamCursor, R]): Int64;
 '''
 
+SET_STREAM_LOOP = '''
+            while searching do
+            if cursor->breadth then
+                if i > sum then
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
+                end if;
+                let leftIndex: Int64 := i;
+                let rightIndex: Int64 := sum - i;
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                if sum > cursor->seriesReach then
+                    cursor->seriesReach := sum;
+                end if;
+                if i >= sum then
+                    cursor->seriesSum := sum + (1 : Int64);
+                    cursor->seriesIndex := 0 : Int64;
+                else
+                    cursor->seriesSum := sum;
+                    cursor->seriesIndex := i + (1 : Int64);
+                end if;
+{accept}
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            else
+                let leftIndex: Int64 := 0 : Int64;
+                let rightIndex: Int64 := cursor->seriesSum;
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                if rightIndex > cursor->seriesReach then
+                    cursor->seriesReach := rightIndex;
+                end if;
+                cursor->seriesSum := rightIndex + (1 : Int64);
+{accept}
+                sum := cursor->seriesSum;
+                i := cursor->seriesIndex;
+            end if;
+            end while;
+'''
+
+def stream_accept(left_condition, right_condition):
+    if left_condition == "true" and right_condition == "true":
+        return (
+            "                cursor->left := left;\n"
+            "                cursor->right := right;\n"
+            "                return true;"
+        )
+    return (
+        "                if %s then\n"
+        "                    if %s then\n"
+        "                        cursor->left := left;\n"
+        "                        cursor->right := right;\n"
+        "                        return true;\n"
+        "                    end if;\n"
+        "                end if;"
+    ) % (left_condition, right_condition)
+
 SET_STREAM_IMPL = '''
     record StreamCursor: Linear is
         seriesFirst: Int64;
@@ -800,7 +957,7 @@ SET_STREAM_IMPL = '''
         seriesIndex: Int64;
         seriesSum: Int64;
         seriesReach: Int64;
-        seriesStrategy: SearchStrategy;
+        breadth: Bool;
         left: Int64;
         right: Int64;
     end;
@@ -838,7 +995,7 @@ SET_STREAM_IMPL = '''
             seriesIndex => 0 : Int64,
             seriesSum => 0 : Int64,
             seriesReach => 0 : Int64,
-            seriesStrategy => seriesStrategy,
+            breadth => isBreadthFirst(seriesStrategy),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -856,61 +1013,18 @@ SET_STREAM_IMPL = '''
     function advanceStreamRow(cursor: &![StreamCursor, R]): Bool is
         var sum: Int64 := cursor->seriesSum;
         var i: Int64 := cursor->seriesIndex;
+        let ascending: Bool := cursor->seriesStep > (0 : Int64);
         var searching: Bool := true;
-        while searching do
-            if isBreadthFirst(cursor->seriesStrategy) then
-                if i > sum then
-                    sum := sum + (1 : Int64);
-                    i := 0 : Int64;
-                end if;
-                let leftIndex: Int64 := i;
-                let rightIndex: Int64 := sum - i;
-                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
-                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
-                if sum > cursor->seriesReach then
-                    cursor->seriesReach := sum;
-                end if;
-                if i >= sum then
-                    cursor->seriesSum := sum + (1 : Int64);
-                    cursor->seriesIndex := 0 : Int64;
-                else
-                    cursor->seriesSum := sum;
-                    cursor->seriesIndex := i + (1 : Int64);
-                end if;
-                if {left_condition} then
-                    if {right_condition} then
-                        cursor->left := left;
-                        cursor->right := right;
-                        return true;
-                    end if;
-                end if;
-                sum := cursor->seriesSum;
-                i := cursor->seriesIndex;
-            else
-                let leftIndex: Int64 := 0 : Int64;
-                let rightIndex: Int64 := cursor->seriesSum;
-                let left: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, leftIndex);
-                let right: Int64 := streamValue(cursor->seriesFirst, cursor->seriesStep, rightIndex);
-                if rightIndex > cursor->seriesReach then
-                    cursor->seriesReach := rightIndex;
-                end if;
-                cursor->seriesSum := rightIndex + (1 : Int64);
-                if {left_condition} then
-                    if {right_condition} then
-                        cursor->left := left;
-                        cursor->right := right;
-                        return true;
-                    end if;
-                end if;
-                sum := cursor->seriesSum;
-                i := cursor->seriesIndex;
-            end if;
-        end while;
+        if ascending then
+{ascending_loop}
+        else
+{descending_loop}
+        end if;
         return false;
     end;
 
     function finishStream(cursor: StreamCursor): Unit is
-        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, seriesStrategy: SearchStrategy, left: Int64, right: Int64 }} := cursor;
+        let {{ seriesFirst: Int64, seriesStep: Int64, seriesIndex: Int64, seriesSum: Int64, seriesReach: Int64, breadth: Bool, left: Int64, right: Int64 }} := cursor;
         return nil;
     end;
 
@@ -939,19 +1053,22 @@ SET_STREAM_IMPL = '''
 SET_BUILD_REPRESENTATIVES = '''        var reps: Target := allocate(count);
         var repCount: Index := 0;
         var at: Index := 0;
+        let targetReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(target));
+        var repsBase: Address[Int64] := addressOf(reps);
+        let repsReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", repsBase);
         while at < count do
-            let value: Int64 := get(target, at);
+            let value: Int64 := targetReadable[at];
             var seen: Bool := false;
             var k: Index := 0;
             while (k < repCount) and (not seen) do
-                if get(reps, k) = value then
+                if repsReadable[k] = value then
                     seen := true;
                 else
                     k := k + 1;
                 end if;
             end while;
             if not seen then
-                put(reps, repCount, value);
+                repsBase[repCount] := value;
                 repCount := repCount + 1;
             end if;
             at := at + 1;
@@ -1389,9 +1506,10 @@ LIST_PAIRS_BFS = '''            var i: Index := cursor->position;
             else
                 skip;
             end if;
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
             while (i + span) < cursor->count do
-                let left: Int64 := get(cursor->target, i);
-                let right: Int64 := get(cursor->target, i + span);
+                let left: Int64 := readable[i];
+                let right: Int64 := readable[i + span];
                 var next: Index := i + 1;
                 var nextSpan: Index := span;
                 if (next + nextSpan) >= cursor->count then
@@ -1491,13 +1609,10 @@ def render(rule):
         body = ADJACENT_BODY.format(offset=params["offset"])
         bound = "(i + 2) > cursor->count"
     elif template == "list_pairs":
-        body = LIST_PAIRS_BODY.replace(
-            "let left: Int64 := get(cursor->target, i);\n                let right: Int64 := get(cursor->target, j);",
-            "let left: Int64 := get(cursor->target, i);\n                let j: Index := cursor->inner;\n                let right: Int64 := get(cursor->target, j);",
-        )
+        body = LIST_PAIRS_BODY
         bound = "(i + 2) > cursor->count"
         bfs_branch = (
-            "        if isBreadthFirst(cursor->strategy) then\n"
+            "        if cursor->breadth then\n"
             + LIST_PAIRS_BFS
             + "        else\n"
             "            skip;\n"
@@ -1520,11 +1635,12 @@ def render(rule):
     # division; `inner` is the BFS offset for the other strategy, so `startWith`
     # seeds it 0 under DFS and 1 under BFS.
     multiset = template == "multiset_pairs"
-    dfs_block = (
-        body + "\n        return false;\n"
-        if multiset
-        else DFS_FRAMEWORK.format(bound=bound, body=body)
-    )
+    if multiset:
+        dfs_block = body + "\n        return false;\n"
+    elif template == "list_pairs":
+        dfs_block = LIST_PAIRS_DFS
+    else:
+        dfs_block = DFS_FRAMEWORK.format(bound=bound, body=body)
     interface = INTERFACE.format(
         module=module,
         rule=rule["name"],
@@ -1559,7 +1675,13 @@ def render(rule):
         cursor_helpers="",
         predicate_imports="",
         cursor_imports="",
-        cursor_fields="\n        outer: Index;" if multiset else "",
+        cursor_fields=(
+            "\n        outer: Index;"
+            if multiset
+            else "\n        breadth: Bool;"
+            if template == "list_pairs"
+            else ""
+        ),
         start_extra=(
             "        var initialInner: Index := 0;\n"
             "        if isBreadthFirst(strategy) then\n"
@@ -1570,9 +1692,28 @@ def render(rule):
         )
         if multiset
         else "",
-        start_fields=",\n            outer => 0" if multiset else "",
-        finish_fields=", outer: Index" if multiset else "",
+        start_fields=(
+            ",\n            outer => 0"
+            if multiset
+            else ",\n            breadth => isBreadthFirst(strategy)"
+            if template == "list_pairs"
+            else ""
+        ),
+        finish_fields=(
+            ", outer: Index"
+            if multiset
+            else ", breadth: Bool"
+            if template == "list_pairs"
+            else ""
+        ),
         finish_release="",
+        pragma="pragma Unsafe_Module;\n\n" if template == "list_pairs" else "",
+        memory_import=(
+            "import Austral.Memory (Pointer);\n"
+            if template == "list_pairs"
+            else ""
+        ),
+        address_import=",\n    addressOf" if template == "list_pairs" else "",
     )
 
 
@@ -1595,18 +1736,22 @@ def render_set(rule, module, header, params):
     # are stated over the computed values; the indices are in scope as
     # `leftIndex`/`rightIndex` in both orderings the impl emits.
     stream_conditions = {}
+    ascending_stream_conditions = {}
     for binder, index, value in (
         (left, "leftIndex", "left"),
         (right, "rightIndex", "right"),
     ):
-        terms = [
+        representative = (
             "streamRepresentative(cursor->seriesFirst, cursor->seriesStep, %s)"
             % index
-        ]
+        )
         call = predicate_call(binder["predicates"], value)
         if call:
-            terms.append(call)
-        stream_conditions[index] = " and ".join(terms)
+            stream_conditions[index] = "(%s) and %s" % (representative, call)
+            ascending_stream_conditions[index] = call
+        else:
+            stream_conditions[index] = representative
+            ascending_stream_conditions[index] = "true"
     interface = INTERFACE.format(
         module=module,
         rule=rule["name"],
@@ -1651,8 +1796,18 @@ def render_set(rule, module, header, params):
         rewind_impl="",
         bfs_branch="",
         stream_impl=SET_STREAM_IMPL.format(
-            left_condition=stream_conditions["leftIndex"],
-            right_condition=stream_conditions["rightIndex"],
+            ascending_loop=SET_STREAM_LOOP.format(
+                accept=stream_accept(
+                    ascending_stream_conditions["leftIndex"],
+                    ascending_stream_conditions["rightIndex"],
+                )
+            ),
+            descending_loop=SET_STREAM_LOOP.format(
+                accept=stream_accept(
+                    stream_conditions["leftIndex"],
+                    stream_conditions["rightIndex"],
+                )
+            ),
         ),
         cursor_helpers="",
         predicate_imports=predicate_imports(predicates),
@@ -1662,6 +1817,9 @@ def render_set(rule, module, header, params):
         start_fields=",\n            reps => reps,\n            repCount => repCount",
         finish_fields=", reps: Target, repCount: Index",
         finish_release="\n        release(reps);",
+        pragma="pragma Unsafe_Module;\n\n",
+        memory_import="import Austral.Memory (Address, Pointer);\n",
+        address_import=",\n    addressOf",
     )
     return header + interface, header + body
 

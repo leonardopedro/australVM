@@ -13,6 +13,11 @@ bootstrap 95% interval published. This script is that job:
     the Austral side (`scripts/egison-bench`'s own measurement path) once, in
     an order that alternates between pairs, so a load drift that favours one
     implementation cannot tilt every sample the same way;
+  * both sides run pinned to one CPU, as the plan's "one pinned reference CPU"
+    asks. Unpinned, the client/server pipe round trip alternates between a
+    ~6 µs same-core switch and a ~35 µs cross-core wake-up, which hides the
+    small cases' own work; the CPU (first allowed by default, or `--cpu N`) is
+    recorded in the report;
   * the comparator's checksums are compared with the manifest on every run,
     so a timing is never published next to a differential disagreement;
   * a case's statistic is the median of its per-pair ratios; a family's is the
@@ -33,7 +38,7 @@ lower bound and they are excluded from the interval, as in
 Usage:
   scripts/egison-reference [--comparator PATH] [--manifest PATH]
                            [--pairs N] [--bootstrap N] [--seed N]
-                           [--write PATH] [--require] [--quiet]
+                           [--cpu N] [--write PATH] [--require] [--quiet]
 """
 
 import argparse
@@ -83,13 +88,36 @@ def percentile(sorted_values, fraction):
     return sorted_values[index]
 
 
-def run_comparator(path, rows, quiet):
+def pinned_cpu(requested=None):
+    """The one reference CPU both implementations run on (see the plan)."""
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    allowed = sorted(os.sched_getaffinity(0))
+    if requested is not None:
+        if requested not in allowed:
+            raise ValueError("CPU %d is not allowed here (allowed: %s)" % (requested, allowed))
+        return requested
+    return allowed[0] if allowed else None
+
+
+def pin_child(cpu):
+    if cpu is None:
+        return None
+
+    def set_affinity():
+        os.sched_setaffinity(0, {cpu})
+
+    return set_affinity
+
+
+def run_comparator(path, rows, quiet, cpu=None):
     result = subprocess.run(
         [path, "--iterations", "1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         timeout=1800,
+        preexec_fn=pin_child(cpu),
     )
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
@@ -115,10 +143,19 @@ def run_comparator(path, rows, quiet):
     )
 
 
-def run_austral(rows, quiet):
+def run_austral(rows, quiet, cpu=None):
     buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
-        results, failures = bench.measure(rows, 1)
+    # The driver and the JIT servers it spawns share the pinned CPU: the child
+    # inherits the affinity mask from this process.
+    previous = os.sched_getaffinity(0) if cpu is not None and hasattr(os, "sched_setaffinity") else None
+    if previous is not None:
+        os.sched_setaffinity(0, {cpu})
+    try:
+        with contextlib.redirect_stdout(buffer):
+            results, failures = bench.measure(rows, 1)
+    finally:
+        if previous is not None:
+            os.sched_setaffinity(0, previous)
     if failures:
         raise RuntimeError("the Austral benchmark reported %d failure(s)" % failures)
     if not quiet:
@@ -261,11 +298,13 @@ def write_report(path, manifest, rows, samples, series, medians, means, overall,
         ),
         "# Method: %d pairs, alternating implementation order, one process-isolated"
         % args.pairs,
-        "#   first-evaluation run each; a case's statistic is the median of its",
-        "#   per-pair ratios, a family's the geometric mean of its case medians, and",
-        "#   the overall figure weights the families equally. A manifest row with an",
-        "#   `entry_batch` is timed as that many operations over one prebuilt input,",
-        "#   recorded per operation (target construction outside the timer).",
+        "#   first-evaluation run each, both sides pinned to CPU %s (plan: one pinned"
+        % (facts["cpu"] if facts["cpu"] is not None else "unpinned"),
+        "#   reference CPU); a case's statistic is the median of its per-pair ratios,",
+        "#   a family's the geometric mean of its case medians, and the overall",
+        "#   figure weights the families equally. A manifest row with an `entry_batch`",
+        "#   is timed as that many operations over one prebuilt input, recorded per",
+        "#   operation (target construction outside the timer).",
         "# Interval: percentile bootstrap over pair indices, %d resamples, seed %d,"
         % (args.bootstrap, args.seed),
         "#   the same resample applied to every case (paired).",
@@ -368,6 +407,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=20, help="paired samples (plan minimum: 20)")
     parser.add_argument("--bootstrap", type=int, default=10000)
     parser.add_argument("--seed", type=int, default=20261212)
+    parser.add_argument("--cpu", type=int, help="reference CPU both sides run pinned to (default: first allowed)")
     parser.add_argument("--write", help="write the raw pairs and summary here")
     parser.add_argument("--require", action="store_true", help="a missing comparator is exit 2")
     parser.add_argument(
@@ -406,7 +446,13 @@ def main():
         return 2
 
     rows, skipped = compare.comparable_rows(manifest)
+    try:
+        cpu = pinned_cpu(args.cpu)
+    except (ValueError, OSError) as error:
+        print("FAIL E5 reference: %s" % error)
+        return 2
     facts = load_facts()
+    facts["cpu"] = cpu
     digest = comparator_digest(comparator)
     started = time.perf_counter()
     samples = []
@@ -417,11 +463,11 @@ def main():
             if not args.quiet:
                 print("pair %d/%d (%s first)" % (index + 1, args.pairs, order), file=sys.stderr)
             if order == "sweet":
-                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet)
-                sample["austral"] = run_austral(rows, args.quiet)
+                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet, cpu)
+                sample["austral"] = run_austral(rows, args.quiet, cpu)
             else:
-                sample["austral"] = run_austral(rows, args.quiet)
-                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet)
+                sample["austral"] = run_austral(rows, args.quiet, cpu)
+                sample["sweet"], sample["counts"] = run_comparator(comparator, rows, args.quiet, cpu)
             samples.append(sample)
     except RuntimeError as error:
         print("FAIL E5 reference: %s" % error)

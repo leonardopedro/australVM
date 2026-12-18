@@ -12,6 +12,8 @@
 The shared vocabulary of the generated rule modules: the target buffer and
 the row/verdict a cursor produces.
 """
+import Austral.Memory (Address);
+
 module Egison.Core is
     """
     An allocated row target. It is copyable (the underlying cell addresses
@@ -107,6 +109,12 @@ module Egison.Core is
     Allocate a target of `count` Int64 cells. Aborts on allocation failure.
     """
     function allocate(count: Index): Target;
+
+    """
+    The raw base address of a target's cells, for an unsafe module that
+    indexes the target directly instead of calling `get` and `put`.
+    """
+    function addressOf(target: Target): Address[Int64];
 
     """
     Store `value` at cell `pos` of `target`. `pos` must be below the allocated

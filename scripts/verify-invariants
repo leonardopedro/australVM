@@ -4854,7 +4854,8 @@ check "LFI: every hosted module runs against its own arena (L6)" \
         && grep -q 'runtime.arena_base()' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'crate::cps::install_arena(arena_bytes)?' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'pub fn set_active_arena(base: u64) -> bool' '$repo_root/safestos/cranelift/src/cps.rs' \
-        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs'"
+        && grep -q 'fn each_module_gets_its_own_region' '$repo_root/safestos/cranelift/tests/arena.rs' \
+        && grep -q 'fn each_thread_has_its_own_active_arena' '$repo_root/safestos/cranelift/tests/arena.rs'"
 
 # L7 (guards half): disjoint regions are not yet unreadable — a module that
 # computed a neighbour's base could still read it. Each arena is therefore
@@ -5037,14 +5038,55 @@ check "LFI: the UI boundary is a table, not a callback (L10)" \
         && grep -q 'au_int64_t au_ring_page() { return 0; }' '$repo_root/lib/prelude.c' \
         && grep -q 'function pushIntoHostPage(host_base: Int64): Bool is' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
         && grep -q 'pushPatch(&!host_ring, 1, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameDemo.aum' \
+        && grep -q 'function badMain(): ExitCode is' '$repo_root/examples/lfi-ring/RingFrameBadPatch.aum' \
+        && grep -q 'pushPatch(&!host_ring, bad_node, \"fg\", 4)' '$repo_root/examples/lfi-ring/RingFrameBadPatch.aum' \
         && test -x '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && grep -q 'the host accepted a token its policy does not resolve' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && grep -q 'LFI-7140' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && grep -q 'the host applied a patch for a node it never issued' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
+        && grep -q 'LFI-7141' '$repo_root/examples/lfi-ring/run_frame_jit.sh' \
         && ( if [ -x '$repo_root/austral' ] && [ -x '$repo_root/safestos/cranelift/target/release/modhost' ]; then \
                bash '$repo_root/examples/lfi-ring/run_frame_jit.sh' | grep -q 'ui_mount nodes=2, ui_patch id=1'; \
              else \
                echo 'lfi-ring: no austral/modhost in this tree, so the module-side push is not measured here'; \
              fi )"
+
+# §2c item 3: the umbrella front-end takes the hardening posture as data. The
+# switches reach the compiler only when the posture asks, the ambient lowering
+# variables are scrubbed (and re-added only by the posture), the audit policy
+# is carried as fields, and the front-end cache key hashes both switches and
+# both policy fields, so a sandboxed, totality-checked or narrowed-policy
+# artifact cannot collide with an unhardened one. The behaviour is measured by
+# the two test pairs named here; this pin keeps the wiring from drifting out
+# from under them.
+check "LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)" \
+    bash -c "grep -q 'pub struct Hardening' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'flags.push(\"--lfi-sandbox\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'flags.push(\"--pkg-totality=true\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env_remove(\"AVM_LFI_SANDBOX\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env_remove(\"AVM_FUEL_BUDGET\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'cmd.env(\"AVM_LFI_SANDBOX\", \"1\")' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q '(\"AVM_LFI_ALLOW\", hardening.allow.as_deref())' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q '(\"AVM_LFI_DENY\", hardening.deny.as_deref())' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'fn the_unhardened_posture_passes_no_switch_and_scrubs_the_fold_replaced_budget' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'fn a_hardened_posture_passes_its_switches_and_its_own_audit_policy' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'pub const SCHEMA: &str = \"umbrella.frontend-cache/2\"' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'if hardening.sandbox { b\"on\" } else { b\"off\" }' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'if hardening.totality { b\"on\" } else { b\"off\" }' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q '(\"lfi-allow\", hardening.allow.as_deref())' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q '(\"lfi-deny\", hardening.deny.as_deref())' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'fn the_hardening_posture_and_its_audit_policy_are_part_of_the_key' '$repo_root/umbrella/src/cache.rs' \
+        && grep -q 'std::env::var(\"AVM_LFI_ALLOW\").ok()' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'std::env::var(\"AVM_LFI_DENY\").ok()' '$repo_root/umbrella/src/frontend.rs' \
+        && grep -q 'pub compile: Option<Compile>' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'Some(compile) => compile.hardening(Hardening::none())' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn a_compile_block_requests_the_hardening_posture' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn a_document_without_a_compile_block_is_unhardened' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn an_empty_or_separator_bearing_policy_name_is_refused' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'fn an_unknown_compile_field_is_refused_by_section' '$repo_root/umbrella/src/project.rs' \
+        && grep -q 'let hardening = planned' '$repo_root/umbrella/src/main.rs' \
+        && grep -q '.map(|(doc, _)| doc.hardening())' '$repo_root/umbrella/src/main.rs' \
+        && grep -q 'unwrap_or_else(frontend::Hardening::none)' '$repo_root/umbrella/src/main.rs'"
 
 # L4 (elevated): a `.avm` cell is admitted by `lfi-verify` *before* the loader
 # relocates or maps it. The shape pin holds the wiring even where the binary is
@@ -5089,7 +5131,219 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q '"store-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-narrowed-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordered-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn block_store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"store-release-unprivileged-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-64-byte-block-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-exclusive-pair-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-atomic-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-compare-swap-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-memory-tag-pair-arena-base-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"store-ordinary-value-to-memory"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'let opc = (word >> 29) & 3;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let invert = word & 0x0020_0000 != 0;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'add && rn == 31 && imm6 == 0' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let imm6 = (word >> 10) & 0x3F;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x5F20_0000 == 0x0B20_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_alias_is_followed_to_a_branch_and_a_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-an-orr-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-bitfield-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-logical-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-an-extract-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-an-eor-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-shifted-zero-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-conditional-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-add-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-variable-shift-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-narrowed-mov-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-rotate-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-bic-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-extended-zero-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-an-al-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-nv-select-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-multiply-add-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-multiply-sub-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-vector-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-a-vector-dup-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-sve-vector-copy-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"store-through-an-sve-insr-of-the-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'fn vector_copy_source(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_FC00 == 0x4E00_1C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xBFE0_FC00 == 0x0E00_0C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FC00 == 0x0520_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FC00 == 0x0524_3800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_survives_an_unrelated_load_or_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Registers { mask: u32, store: bool }' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let unsigned_load = word & 0x3FC0_0000 == 0x3940_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x3800_0000 | 0x3800_0400 | 0x3800_0C00 | 0x3800_0800 | 0x3820_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3E40_0000 == 0x2840_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unrelated-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unrelated-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unscaled-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF20_0000 == 0xD920_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let tag_class = (word >> 22) & 3;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let tag_mode = (word >> 10) & 3;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-writeback-memory-tag-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-memory-tag-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-memory-tag-load-multiple"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-memory-tag-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'if (tag_class == 1 || tag_class == 3) && tag_mode == 0 {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unprivileged-acquire-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unprivileged-release-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-unprivileged-acquire-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFE0_CC00 == 0xF820_C000 && (word >> 12) & 0xF == 0xD' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-64-byte-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-64-byte-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-64-byte-store-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-64-byte-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x3F00_0000 == 0x3D00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3F00_0000 == 0x3C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3E40_0000 == 0x2C40_0000 || word & 0x3E40_0000 == 0x2C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3F00_0000 == 0x1C00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-pair-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-store-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-post-index-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pre-index-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-pre-index-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xBF00_0000 == 0x0C00_0000 || word & 0xBF00_0000 == 0x0D00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-structure-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-structure-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-single-structure-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-single-structure-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-replicate-vector-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x9E00_0000 == 0x8400_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'store: word & 0x6000_0000 == 0x6000_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-gather-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-prefetch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF30_FC00 == 0x0420_E000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF30_FC00 == 0x0430_E000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF20_FC00 == 0x0420_F000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FE00 == 0x252C_8800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_FA00 == 0x2528_8800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_C200 == 0x2521_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_E000 == 0x0520_A000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFFF_F800 == 0x04BF_5000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF3F_C000 == 0x2520_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_F800 == 0x0420_5000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_F800 == 0x0460_5800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '(word >> 5) & 0x3F == 0' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFA0_FC0F == 0x25A0_2000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-scalar-count"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-predicate-count"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-last-element"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-address-add"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-zero-address-add"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-conditional-terminate"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-scalar-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-address-add-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x9E00_0000 == 0x0400_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-vector-arithmetic"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-predicate-form"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sve-vector-read"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xBFE0_FC00 == 0x0E00_3C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xBFE0_FC00 == 0x0E00_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x7F20_FC00 == 0x1E20_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x7F20_0000 == 0x1E00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x0E00_0000 == 0x0E00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-simd-vector-arithmetic"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-scalar-fp-form"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-to-gpr-move"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-vector-to-gpr-move-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-fp-to-gpr-conversion"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-fp-to-gpr-conversion-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-fixed-point-conversion"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-fixed-point-conversion-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x1FE0_FC00 == 0x1A00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FE0_0410 == 0x3A40_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-add-with-carry"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-add-with-carry-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-conditional-compare"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFE0_7C00 == 0xBA00_0400' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFFF_FC00 == 0x3A00_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFFF_FC00 == 0x3A00_4800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-flag-manipulation"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-setf"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word == 0xD503_251F' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'sys_rt == 0xD50B_7720 || sys_rt == 0xD50B_7760' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'sys_rt == 0xD50B_7700 || sys_rt == 0xD50B_7740' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-chkfeat"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-chkfeat-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-gcs-pop"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-gcs-pop-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-gcs-switch"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-gcs-switch-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-gcs-push"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF60_0400 == 0xF820_0400' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-authenticated-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-authenticated-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-authenticated-load-b"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-authenticated-load-writeback"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0x3FFF_FC00 == 0x38BF_C000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-acquire-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-acquire-load-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF00_0000 == 0xD400_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-break"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-halt"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFF00_0010 == 0xE000_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-tile-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-tile-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFDF_9C10 == 0xE100_0000 || word & 0xFFC0_0010 == 0xE1C0_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-multi-vector-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-multi-vector-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-array-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-array-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFFC_8FE0 == 0xC04C_03E0' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFE00_0000 == 0x8000_0000 || word & 0xFE00_0000 == 0xC000_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-sme-outer-product"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-za-array-vector-move"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-zt0-from-gpr"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-zt0-from-vector"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-movt-from-zt0-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'let excl = word & 0x3FE0_0000;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let single = word & 0x7C00 == 0x7C00;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x0840_0000 | 0x08C0_0000 =>' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-exclusive-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-load-acquire"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-exclusive-store"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-exclusive-status-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'let ws = ((word >> 16) & 0x1F) as u32;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'if ws | 1 != 31 {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-load"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-swap"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap-pair"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-an-atomic-destination-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q '"branch-through-a-copy-after-a-compare-swap-write"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
+        && grep -q 'word & 0xFFC0_0000 == 0xF980_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFC0_0000 == 0xF880_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_0C00 == 0xF8A0_0800' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFF00_0000 == 0xD800_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x1AC0_2000 | 0x1AC0_2400 | 0x1AC0_2800 | 0x1AC0_2C00' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x7FE0_0C00 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FE0_0800 == 0x1A80_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let cond = (word >> 12) & 0xF;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'cond == 0xE || cond == 0xF' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x7F00_0000 == 0x1B00_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let op31 = (word >> 21) & 7;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'op31 == 0 || (wide && (op31 == 1 || op31 == 5))' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q '0x1380_0000 | (((word >> 31) & 1) << 22)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0x3FE0_0C00 == 0x1900_0000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'word & 0xFFE0_CC00 == 0xF820_8000 && matches!((word >> 12) & 0xF, 9..=11)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'states\[successor\] = Some(merged)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q '"branch-through-arena-base"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
         && grep -q '"branch-through-platform-register"' '$repo_root/safestos/pkg/avm-exec/src/bin/lfi-verify.rs' \
@@ -5111,6 +5365,9 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && test -x '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF 'state = State::empty(); // l4-copy-control: the pass carries nothing' '$repo_root/scripts/l4-copy-drift-control' \
         && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-copy-drift-control' \
+        && test -x '$repo_root/scripts/l4-store-drift-control' \
+        && grep -qF 'return None; // l4-store-control: no store is attributed' '$repo_root/scripts/l4-store-drift-control' \
+        && grep -qF '[FAIL] LFI: an independent AArch64 disassembly agrees with the scan (L4)' '$repo_root/scripts/l4-store-drift-control' \
         && test -f '$repo_root/examples/lfi-acceptance/Workload.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Denied.aum' \
         && test -f '$repo_root/examples/lfi-acceptance/Fuel.aum' \

@@ -248,8 +248,12 @@ device), and reconciled with
     austral/`cps2cell`/`avm-pkg` and requires `main` to return 42 through the
     worker (measured 2026-12-08). The capability handoff exists at the boundary
     — `--cap-root` gives the entry root indices through `InstanceCaps`, and
-    `--cap-read` installs the only redemption path — but the real cell does not
-    bind the host verb yet. The on-device Android run of
+    `--cap-read` installs the only redemption path — and a real cell binds it:
+    `examples/cps-worker-cell/CapRead.aum` imports `au_cap_read`/`au_alloc`,
+    receives the root index, and `run.sh` requires `probe.txt` to read as 11
+    bytes, an unissued handle to return -1, and `deny-call-cap-read.cedar` to
+    refuse `Call:au_cap_read` before any executor (commit `3fa968ddf`,
+    2026-12-08). The on-device Android run of
     `cps_worker` / termux host (still a gap: hardware), and staging —
     `make stage-bridge` now copies `cps_worker` + `modhost` beside `./austral`,
     and `scripts/lfi-acceptance` measures a staged directory running an isolate
@@ -411,7 +415,12 @@ device), and reconciled with
       `LFI-7140` and no `ui_mount` event is printed — `fg` being *themed* is a
       rule that resolves, which is why the refused run drops both flags, not
       only the pin — so the acceptance is the host's decision on what the
-      module pushed.
+      module pushed. A second refusal leg runs `RingFrameBadPatch.aum` (entry
+      `badMain`) on the same host and page: it pushes a valid description and a
+      patch for node 11, which the mount did not issue, and the host refuses
+      the drain as a whole with `LFI-7141` (no `ui_mount` and no `ui_patch`
+      reported); both pushes returned 0, so the refusal is the host's check on
+      the frame.
   - **L12 (stages A–B executed 2026-12-05; C.1–C.3 built 2026-12-06; C.3's latency, throughput, worker footprint, compositor present-loop cadence, warm-worker split and reset path measured 2026-12-06 on one adapter, Adreno X1-85; preemption and a vendor-triggered loss stay gaps, measured):** GPU access from a
     sandboxed module — a validated batch (WGSL artifact digest + buffer words +
     dispatch shape) over L9's `Message`, admitted by `safestos/gpu`'s existing
@@ -468,6 +477,49 @@ device), and reconciled with
     executors at the default and at the raised `BatchBudget::FRAME` cap; §L12
     C.3 (1)–(5) below carry the numbers.
   - **L10–L11:** Android UI / scaling measurements on device.
+
+**Backlog (2026-12-16; device debugging is paused — no Waydroid runs for now).**
+The paragraphs above are a log. What is left splits by what it needs:
+
+| Queue | Unit | State |
+| --- | --- | --- |
+| host | L4: refuse a move of x18/x21 into a SIMD/FP register (`fmov`, `ins`, `dup`, SVE `dup`/`insr`) | done in this revision (§L4) |
+| host | L4: follow a copy across an unrelated load or store (single, pair, literal; every addressing form) | done in this revision (§L4) |
+| host | L4: decode the prefetch forms (`prfm`/`prfum`, every addressing form) as inert | done in this revision (§L4) |
+| host | L4: decode the memory-tag stores (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`) | done in this revision (§L4) |
+| host | L4: decode the exclusive and ordered loads/stores (`ldxr`/`ldaxr`/`ldar`/`ldlar`, `ldxp`/`ldaxp`, `stxr`/`stlxr`, `stlr`/`stllr`, `stxp`/`stlxp`) | done in this revision (§L4) |
+| host | L4: decode the atomic read-modify-write and compare-and-swap forms (`swp`, `ldadd`/`stadd`, `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, `cas`/`casp`) | done in this revision (§L4) |
+| host | L4: decode the memory-tag loads (`ldg`/`ldgm`) as writing Rt only | done in this revision (§L4) |
+| host | L4: decode the unprivileged acquire/release forms (`ldapur`/`ldapurb`/`ldapurh`/`ldapursb`/`ldapursh`/`ldapursw`, `stlur`/`stlurb`/`stlurh`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the 64-byte block forms (`ld64b`, `st64b`/`st64bv`/`st64bv0`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SIMD/FP load/store forms (`ldr`/`str`/`ldur`/`stur`/`ldp`/`stp`, every addressing form and the literal load) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SVE load/store forms (the SVE memory space, including the vector/predicate `ldr`/`str`, contiguous, multi-vector, non-temporal, first-fault/no-fault, gather and prefetch forms) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the non-memory SVE scalar forms that write a general-purpose register (`cntb`…`cntd`, `inc`/`dec` and saturating families, `cntp`, `firstp`/`lastp`, scalar `lasta`/`lastb`/`clasta`/`clastb`, `rdvl`/`rdsvl`/`addvl`/`addpl`/`addsvl`/`addspl`, `ctermeq`/`ctermne`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the non-memory SVE vector and predicate forms (including the forms that read general-purpose operands such as `whilelt`, `index` and `psel`) as writing no general-purpose register in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SIMD/FP non-memory forms (the vector/scalar moves and FP conversions that write a general-purpose register, and the rest as writing no general-purpose register) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the add/subtract-with-carry and conditional-compare forms (`adc`/`adcs`/`sbc`/`sbcs`, `ccmp`/`ccmn`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the flag-manipulation forms (`rmif`/`setf8`/`setf16`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the system-encoded general-register writes (`chkfeat x16`, `gcspopm`, `gcsss2`) and the guarded-stack stores | done in this revision (§L4) |
+| host | L4: decode the authenticated loads (`ldraa`/`ldrab`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the acquire loads (`ldapr`/`ldaprb`/`ldaprh`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the exception-generation group (`brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
+| host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
+| host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
+| device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
+| device | L7: W^X transition and guarded-mapping edge cases; Android run of `cps_worker`/termux host | gap; paused |
+| device | L12: vendor-triggered `DEVICE_LOST`, preemption, VRAM peak | gap; paused |
+| owner | Open decision 3 (fuel units) and 5 (delete the fork fallback) | decisions, not code units |
+
+The next host-only units are L4 decode increments chosen from the §L4 Blocked
+list, each with its own fixture, independent crosscheck rule and gate-pin
+commit; none of them closes the general case, which stays stated as a gap.
+
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
 **Sibling plans reconciled:** [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
@@ -1049,10 +1101,15 @@ Remaining (found while measuring the above):
   barrier behind `select_spectre_guard` is
   measured now (see L4): the backend emitted a bare `csel` until
   `apply_isa_hardening` set the aarch64 `use_csdb` setting.
-- The override makes an interleaved compile *correct*, not *serialised*: two
-  compiles still share `arenas()` and the active-arena pointer, so a module
-  entered while another thread allocates from its own region is fine, but the
-  `au_alloc` fallback when no entry installed a base is a process-wide choice.
+- The override makes an interleaved compile *correct*, not *serialised*: the
+  active arena is per-thread now (2026-12-16), so two modules entered on two
+  threads allocate from their own regions; `tests/arena.rs::
+  each_thread_has_its_own_active_arena` puts both threads on a barrier between
+  `set_active_arena` and `au_alloc` and requires each allocation inside its own
+  arena and the matching `arena_size`. The `arenas()` registry and
+  `set_sandbox_region` stay process-wide, so installs and tests still
+  serialize; a thread that never entered or installed has no active arena,
+  instead of inheriting another thread's choice.
 
 ### L4 — AArch64 hardening and the second net (started)
 Done:
@@ -1350,31 +1407,132 @@ Done (elevated, 2026-12-05):
   stores, three 32-bit forms, a narrowed store through `sp`, and the six
   exclusive/ordered/unprivileged stores), and
   `an_exclusive_load_is_not_read_as_a_store` holds the four load twins in the
-  other direction; `lfi-verify --selftest` holds **32 cases (10 admitted, 22
-  refused)**, with the new fixtures `store-narrowed-arena-base-to-memory` and
-  `store-ordered-arena-base-to-memory` refused and
-  `store-ordinary-value-to-memory` still admitted; and the crosscheck's own
+  other direction; and the crosscheck's own
   decoder reads the same mnemonics and the same 32-bit register numbers, so
-  `scripts/lfi-aarch64-crosscheck` reads **compared=29 clean=11 forbidden=16
-  leaves=2** over the fixtures (18 of which the blinded checker must catch),
-  with the four aarch64 real cells still clean.
+  `scripts/lfi-aarch64-crosscheck` reads the fixtures with both sides agreeing,
+  with   the four aarch64 real cells still clean. `scripts/l4-store-drift-control`
+  measures this rule's weakening through **the gate**: it makes
+  `store_sources` return `None` for every word, rebuilds `lfi-verify`, and
+  requires the whole gate to exit non-zero with `[FAIL] LFI: an independent
+  AArch64 disassembly agrees with the scan (L4)` while the loader's L4 line
+  stays `[pass]`; it then restores the source bytes and the binary, checks the
+  digest, and re-runs the crosscheck green (measured 2026-12-15: exit 0 for the
+  control, the gate refused, the restored crosscheck held). Its wiring — the
+  script, the `return None; // l4-store-control: no store is attributed`
+  anchor and the expected `[FAIL]` line — is pinned by the same L4 shape check
+  as the copy control.
+- **L4 (the exclusive pair and the atomic stores are read too, 2026-12-15):**
+  the store rule named the plain stores and the single exclusive/ordered ones,
+  so `mov x5, x21; stxp w6, x5, x7, [x0]` and the atomic read-modify-write
+  stores (`swp x5, x7, [x0]`, `cas x0, x5, [x0]`, `stadd x5, [x0]`, the
+  `ldadd`/`ldclr`/`ldeor`/`ldsmax`/`ldsmin`/`ldumax`/`ldumin`/`ldset`
+  spellings and their narrowed forms) were admitted, and each can write the
+  copied address to memory: `stxp` stores two registers (Rt and Rt2), `cas`
+  stores Rt, `casp` stores the Rt pair, and `swp` and the arithmetic forms name
+  their source in Rs (bits 20:16), not Rt — `swp` writes Rs and reads the old
+  value into Rt, and the arithmetic stores write a value derived from Rs, so a
+  zero cell would receive the address itself. `store_sources` now decodes all
+  of those classes (the pair and CASP include the size/acquire bits in the
+  mask so `ldxp`/`ldaxp` and an `stxp` with `xzr` as Rt2 are not misread; the
+  LSE mask keeps the class bits and bits 11:10, and the plain register-offset
+  load/store forms have a nonzero option there and do not).
+  Measured: the refusal test now holds **thirty forms** (the ten new ones are
+  `stxp`, `stlxp`, `swp`, `swpb`, `stadd`, `ldadd`, `stset`, `cas`, `casa`,
+  `casp`), `an_exclusive_load_is_not_read_as_a_store` adds `ldxp`/`ldaxp`, the
+  ordinary-value test now includes `stxp`/`swp`/`cas`/`casp`, and
+  `lfi-verify --selftest` holds **35 cases (10 admitted, 25 refused)** with
+  the new fixtures `store-exclusive-pair-arena-base-to-memory`,
+  `store-atomic-swap-arena-base-to-memory` and
+  `store-compare-swap-arena-base-to-memory`; the crosscheck's own decoder
+  follows the same operands (status register skipped for `stxp`, Rs for the
+  atomics, Rt/Rt pair for `cas`/`casp`), so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=32 clean=11 forbidden=19
+  leaves=2** over the fixtures (21 of which the blinded checker must catch),
+  with the four aarch64 real cells still clean. The wiring is pinned by the
+  same L4 shape check (the three fixture names and the two new mask lines).
+- **L4 (the unprivileged-release and 64-byte stores are read too, 2026-12-15):**
+  the store rule still missed two GPR store classes. The unprivileged release
+  stores `stlur`/`stlurb`/`stlurh` (FEAT_LRCPC) are a distinct unscaled form
+  (`word & 0x3FE0_0C00 == 0x1900_0000`) whose source is Rt in bits 4:0, so
+  `mov x5, x21; stlur x5, [x0, #8]` was admitted; the 64-byte `st64b`,
+  `st64bv` and `st64bv0` stores write the **eight** registers starting at Rt
+  (bits 4:0), so `st64b x16, [x0]` stores x16..x23 (x21 included) and
+  `st64b x0, [x0]` after `mov x5, x21` stores the copy. Worse, those three
+  words matched the old LSE mask with Rs (bits 20:16) read as the source: for
+  `st64b` that field is `xzr`, and for `st64bv`/`st64bv0` it is the status
+  result the store **writes**, not a value it stores, so the eight registers
+  were missed and a status register of x18/x21 would have been a false
+  refusal. `store_sources` now reads `stlur`/`stlurb`/`stlurh` (the mask keeps
+  bit 22, so the acquire twins `ldapur`/`ldapurb`/`ldapurh` are not stores),
+  the LSE rule now requires the opc field (bits 15:12) to be one of the LSE
+  opcodes 0..=8 (the 64-byte class is 9/A/B, and `ld64b` is D), and the new
+  `block_store_sources` returns `(Rt, 8)` for the 64-byte stores (mask
+  `0xFFE0_CC00 == 0xF820_8000`, which excludes `ld64b`). The store check reads
+  both lists before refusing. Measured: the refusal test now holds **thirty-six
+  forms** (six new: `stlur`, `stlurb`, `stlurh`, `st64b x16`, `st64bv`,
+  `st64bv0`), `an_exclusive_load_is_not_read_as_a_store` adds `ldapur` and
+  `ld64b`, the ordinary-value test adds `stlur`/`st64b`/`st64bv`, and
+  `lfi-verify --selftest` holds **37 cases (10 admitted, 27 refused)** with
+  the two new fixtures `store-release-unprivileged-arena-base-to-memory` and
+  `store-64-byte-block-arena-base-to-memory`; the crosscheck's own decoder
+  reads `stlur`/`stlurb`/`stlurh` and the eight registers from Rt for the
+  three 64-byte stores, so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=34 clean=11 forbidden=21 leaves=2** over the fixtures (23 of
+  which the blinded checker must catch), with the four aarch64 real cells
+  still clean. The same L4 shape check pins the two fixture names,
+  `block_store_sources`, the refined LSE condition (with its opc range), and
+  the `stlur` and 64-byte masks.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
-  is now a must-analysis over the control-flow graph — a `mov` chain survives
+  is now a must-analysis over the control-flow graph — a copy (`mov` or one of
+  the alias forms the last L4 bullets name) survives
   a branch target when every path agrees and is dropped where two arms do not
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
   copy that crosses a branch are both refused, and a spill through `sp` is
   followed, and a store of either register through anything but that slot is
   refused (the bullets above), so the value cannot reach memory untracked by a
   store the decode names: the plain store in every size and addressing form,
-  the store pair, the unprivileged `sttr`, and the exclusive/ordered stores
-  (  `stxr`/`stlxr`/`stlr`/`stllr`) are all read, and the load twin of each is
-  excluded by its load bit, so a load into a register that held a copy is not
-  read as a store of that copy. What stays outside the pass: a value passed through
-  an instruction the pass does not decode (which clears the state, pinned by
-  `a_copy_chain_ends_at_an_undecoded_word`) and a base loaded from the cell's
-  own data, where a branch through a register whose origin the decode cannot
-  name is admitted. The pass refuses only what the
+  the store pair, the unprivileged `sttr`, the exclusive/ordered stores
+  (`stxr`/`stlxr`/`stlr`/`stllr`), the exclusive pair (`stxp`/`stlxp`), the
+  compare-and-swap and atomic read-modify-write stores (`cas`/`casp`, `swp`,
+  `stadd`/`ldadd` and the rest of the LSE family), the unprivileged release
+  stores (`stlur`/`stlurb`/`stlurh`), and the 64-byte stores (`st64b`/
+  `st64bv`/`st64bv0`, all eight registers from Rt) are all read, and the load
+  twin of each is excluded by its load bit (`ldapur`/`ld64b` included), so a
+  load into a register that held a copy is not read as a store of that copy.
+  Since 2026-12-16 the plain integer loads and stores (every addressing form),
+  the authenticated loads (`ldraa`/`ldrab`), the acquire loads (`ldapr`/`ldaprb`/
+  `ldaprh`), the exception-generation forms (`brk`/`hlt`/`dcps1`-`dcps3`/
+  `tenter`/`tcancel`), the literal loads, the pair forms,
+  the SIMD/FP load/store forms (every addressing form, including the pre- and
+  post-index forms), the advanced SIMD structure load/store forms (`ld1`-`ld4`,
+  `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`), the SVE
+  load/store forms, the SME ZA load/store forms (`ld1b`-`ld1d`, `st1b`-`st1d`,
+  `ldr`/`str za[...]` and `ld1q`/`st1q`), the SME non-memory forms (outer
+  products, ZA array vector moves and `movt`),
+  the non-memory SVE scalar forms, the non-memory SVE
+  vector and predicate forms and the SIMD/FP non-memory forms are decoded far
+  enough
+  to name the general registers they write (none, for SIMD/FP and SVE memory,
+  the SVE vector/predicate forms, most SIMD/FP non-memory forms,   the conditional compares, the flag-manipulation forms, the exception-generation
+  forms, the SME ZA memory forms, the SME non-memory forms (except the `movt`
+  direction that writes a general register) and the system-encoded
+  forms that write no general register; bits 4:0
+  for the SIMD/FP moves and FP conversions into a general register, the SVE
+  scalar forms, the add/subtract-with-carry forms, the `movt` GPR transfer,
+  the authenticated loads into
+  Rt, the acquire loads into Rt, or a copy
+  of Rn for a zero-immediate address add; the pre-index authenticated load
+  and the pre- or post-index SIMD/FP load or store write their base back as
+  well, as do the post-index structure loads and stores), so an unrelated
+  load, store or
+  SIMD/FP or SVE
+  instruction no
+  longer clears the state. What stays outside the pass: a value passed through an
+  instruction the pass still does not decode (which clears the state, pinned
+  by `a_copy_chain_ends_at_an_undecoded_word`, now the permanently undefined
+  word `0x0000_0000`) and a base loaded from the cell's own data, where a branch through a
+  register whose origin the decode cannot name is admitted. The pass refuses only what the
   graph proves about *registers and the slots it models*; it is not a memory
   model, so a value it cannot attribute at all is not connected to a later
   load. What
@@ -1390,6 +1548,718 @@ Done (elevated, 2026-12-05):
   anything else by encoding), so an indirect branch is a form the scan admitted
   rather than a word it never read. That is the argument, not a decode, and the
   plan states it as such.
+- **L4 (the memory-tag store pair is read, 2026-12-15):** `stgp` stores two
+  general registers and sets an allocation tag, so it is a value store, not
+  one of the tag-only forms (`stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm`). The
+  pair mask already matched its encoding
+  (`mov x5, x21; stgp x5, x6, [x0]` was refused), but nothing tested or named
+  it, and the independent crosscheck decoder did not list the mnemonic. It is
+  now the thirty-seventh refused form in
+  `a_store_of_the_arena_base_outside_the_sp_slot_is_refused`, admitted with an
+  ordinary value in `a_store_of_an_ordinary_value_is_admitted`, and the
+  fixture `store-memory-tag-pair-arena-base-to-memory` holds it.
+  `scripts/lfi-aarch64-crosscheck` reads `stgp` like `stp` (its first two
+  operands are the sources), so `lfi-verify --selftest` holds **38 cases (10
+  admitted, 28 refused)** and the crosscheck reads **compared=35 clean=11
+  forbidden=22 leaves=2**; the fixture name is pinned by the same L4 shape
+  check.
+- **L4 (the copy aliases are followed too, 2026-12-15):** the copy pass read
+  one spelling of a register copy — the 64-bit `mov` alias `orr Xd, xzr, Xm` —
+  so `mov w5, w21`, `orr x5, x21, xzr`, `add x5, x21, #0` (and `adds`/`sub`/
+  `subs`, with or without the `lsl #12` shift), `add x5, x21, xzr`, `sub
+  x5, x21, xzr`, `add x5, x21, xzr, uxtx #0`, and the full-width bitfield
+  moves behind `lsl`/`lsr`/`asr #0` cleared the state and let the copy reach a
+  branch or a store admitted. `effect` now decodes each of those identities
+  (the ORR shifted form with a zero operand in either position and 32- or
+  64-bit, ADD/SUB immediate with a zero immediate, shifted-register with a
+  zero operand and zero shift, extended-register with Rm the zero register,
+  and BFM/SBFM/UBFM with `immr=0` and `imms=width-1`); a zero source clears
+  the destination instead of copying, and `sp` (register 31) is still read as
+  the stack pointer where the form means it. Measured:
+  `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **fifteen** alias
+  encodings against both a `br x5` and a `str x5, [x0]`, and
+  `a_non_copy_arithmetic_is_not_read_as_a_copy` holds five near misses
+  (a nonzero immediate, a negation, an `orr` with no zero operand, a nonzero
+  shift, and a move of the zero register) admitted; `lfi-verify --selftest`
+  holds **42 cases (10 admitted, 32 refused)** with the fixtures
+  `branch-through-an-orr-copy-of-the-arena-base`,
+  `branch-through-a-bitfield-copy-of-the-arena-base`,
+  `store-through-an-add-copy-of-the-arena-base` and
+  `store-through-a-narrowed-mov-of-the-arena-base`. The crosscheck's own
+  decoder follows the same aliases (`mov` of `w` registers, `orr` with a zero
+  operand, `add`/`sub` with `#0` or `xzr`, and `lsl`/`lsr`/`asr #0`), so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=39 clean=11 forbidden=26
+  leaves=2 skipped=3 mismatched=0** (28 fixtures blinded) with the four
+  aarch64 real cells still clean. The same L4 shape check pins the three new
+  mask lines, the test name and the four fixture names.
+- **L4 (the remaining single-instruction copy aliases are followed too,
+  2026-12-15):** four more identity forms cleared the state and let a copy of
+  x21 reach a branch or a store admitted: `and`/`ands`/`orr xd, xn, xn` (the
+  same register in both operands, 32- and 64-bit), the variable shifts
+  `lsl`/`lsr`/`asr`/`ror` with the zero register as the count, `csel xd, xn,
+  xn, cond` (both sources the same register), and `extr xd, xn, xm, #0` (which
+  copies the second source `xm` whatever `xn` is; `ror #0` is the
+  same-register spelling — measured on the aarch64 host: `extr x5, x20, x21,
+  #0` returned `0x2222`). `effect` now decodes each one and returns a copy; the
+  zero-register operands still write zero. Measured:
+  `a_copy_alias_is_followed_to_a_branch_and_a_store` holds **seventeen**
+  more encodings (thirty-two in that change) against both a `br x5` and a `str x5,
+  [x0]`, and `a_non_copy_arithmetic_is_not_read_as_a_copy` adds eleven near
+  misses (`and`/`orr`/`lsl` with a different second register, a `csel` with
+  different sources, a nonzero rotate, an `extr` whose second source is not
+  x21 or whose lsb is nonzero, `csinv`/`csinc`, and the zero-producing `bic`/
+  `eor`); `lfi-verify --selftest` holds **47 cases (10 admitted, 37 refused)**
+  with the fixtures `branch-through-a-logical-copy-of-the-arena-base`,
+  `branch-through-an-extract-copy-of-the-arena-base`,
+  `store-through-a-conditional-select-copy-of-the-arena-base`,
+  `store-through-a-variable-shift-copy-of-the-arena-base` and
+  `store-through-a-rotate-copy-of-the-arena-base`. The crosscheck's own
+  decoder follows the same forms, so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=44 clean=11 forbidden=31 leaves=2 skipped=3 mismatched=0** (33
+  fixtures blinded) with the four aarch64 real cells still clean. The same L4
+  shape check pins the four new mask lines and the five fixture names.
+- **L4 (the shifted-register zero sources are read too, 2026-12-15):** the
+  logical (shifted register) group is now decoded as one class (opc, N and the
+  shift), and the zero-register sources were still missed: `add`/`sub` with
+  Rm=xzr and a nonzero shift was a copy (the near-miss test had wrongly listed
+  `add x5, x21, xzr, lsl #1`), `add xd, xzr, xm` with zero shift copies xm, and
+  `orr`/`eor` with Rm=xzr copy xn whatever the shift while `orr`/`eor` with
+  Rn=xzr and a zero shift copy xm; `bic`/`bics` with Rm=xzr copy xn because
+  `~0` is all ones. Measured on the aarch64 host: `add x5, x21, xzr, lsl #1`,
+  `sub x5, x21, xzr, lsl #5`, `orr x5, x21, xzr, lsl #3`, `eor x5, x21, xzr`
+  and `bic x5, x21, xzr` all returned `0x1234` from `x21`, while `orn` returned
+  all ones and `and` with `xzr` returned zero. The alias test now holds
+  **forty-four** encodings and the near-miss test **twenty** (five added and
+  the misplaced `add ... lsl #1` moved to the aliases); `lfi-verify --selftest`
+  holds **51 cases (10 admitted, 41 refused)** with the fixtures
+  `branch-through-an-eor-copy-of-the-arena-base`,
+  `branch-through-a-shifted-zero-copy-of-the-arena-base`,
+  `store-through-a-bic-copy-of-the-arena-base` and
+  `store-through-an-extended-zero-copy-of-the-arena-base`. The crosscheck's
+  own decoder follows the same rules (including the optional shift tokens),
+  so `scripts/lfi-aarch64-crosscheck` reads **compared=48 clean=11
+  forbidden=35 leaves=2 skipped=3 mismatched=0** (37 fixtures blinded) with
+  the four aarch64 real cells still clean. The same L4 shape check pins the
+  new mask lines and the four fixture names.
+- **L4 (the always-true conditional selects are read too, 2026-12-15):** a
+  conditional select with condition `al` or `nv` is always true, so all four
+  operations (`csel`, `csinc`, `csinv`, `csneg`) copy their first source
+  whatever the second source is. Measured on the aarch64 host: `csel`, `csinc`,
+  `csinv` and `csneg` with `al` or `nv` all returned the first source's value
+  (`0x1234`) in 64-bit and 32-bit forms. The copy pass now decodes the whole
+  conditional-select group with condition `0xE` or `0xF` in either width (and
+  keeps the earlier same-register `csel` rule). The alias test now holds
+  **fifty-four** encodings and the near-miss test **twenty-three** (a
+  nonzero-condition `csneg` and two `al`/`nv` selects with a zero first source
+  added). `lfi-verify --selftest` holds **53 cases (10 admitted, 43 refused)**
+  with the fixtures `branch-through-an-al-select-copy-of-the-arena-base` and
+  `store-through-an-nv-select-copy-of-the-arena-base`. The crosscheck's own
+  decoder follows the same `al`/`nv` rule, so `scripts/lfi-aarch64-crosscheck`
+  reads **compared=50 clean=11 forbidden=37 leaves=2 skipped=3 mismatched=0**
+  (39 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the new mask, condition check and the two fixture names.
+- **L4 (a zero multiplicand copies the addend, 2026-12-15):** in the
+  data-processing (3 source) multiply-add/sub group, a zero multiplicand (Rn or
+  Rm = the zero register) makes the product zero, so `madd`/`msub` and the long
+  `smaddl`/`smsubl`/`umaddl`/`umsubl` copy their addend Ra whatever the other
+  factor is. Measured on the aarch64 host: all six returned the addend's value
+  (`0x1234`) in 64-bit and 32-bit forms, in both zero-operand positions, while
+  the high-half multiplies `smulh`/`umulh` returned zero with a zero factor.
+  The copy pass now decodes that group with op31 in `{0, 1, 5}` (the last two
+  only in the 64-bit form) and a zero Rn or Rm. The alias test now holds
+  **sixty-seven** encodings and the near-miss test **twenty-seven** (a nonzero
+  product, a zero addend and both high-half multiplies added).
+  `lfi-verify --selftest` holds **55 cases (10 admitted, 45 refused)** with the
+  fixtures `branch-through-a-multiply-add-copy-of-the-arena-base` and
+  `store-through-a-multiply-sub-copy-of-the-arena-base`. The crosscheck's own
+  decoder follows the same rule, so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=52 clean=11 forbidden=39 leaves=2 skipped=3 mismatched=0**
+  (41 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the new mask, op31 condition and the two fixture names.
+- **L4 (a vector register may not receive the arena base, 2026-12-16):** the
+  copy pass follows general registers and the `sp`-relative slots, so a move
+  of x18/x21 into a SIMD/FP register used to clear the state and admit a later
+  SIMD store of it. `vector_copy_source` now decodes the general-to-FP forms —
+  `fmov` (`Sd`/`Dd`/`Vd.D[1]`), `ins (general)`, `dup (general)` at every
+  width, and the SVE scalar `dup`/`insr` — and the scan refuses the move when
+  the source is either named register or a copy of one (measured: all ten
+  encodings, assembled with `aarch64-linux-gnu-as` and read back with
+  `objdump`, refused with `into a vector register`; a move of an ordinary
+  value admitted). `lfi-verify --selftest` holds **59 cases (10 admitted, 49
+  refused)** with four new fixtures (`branch-through-a-vector-copy-of-the-arena-base`,
+  `store-through-a-vector-dup-of-the-arena-base`,
+  `store-through-an-sve-vector-copy-of-the-arena-base`,
+  `store-through-an-sve-insr-of-the-arena-base`), and the crosscheck's own
+  decoder refuses the same moves as `bad` (its `fmov`/`dup`/`insr`/vector
+  `mov` operand rule), so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=56 clean=11 forbidden=43 leaves=2 skipped=3 mismatched=0**
+  (45 fixtures blinded) with the four aarch64 real cells still clean. The
+  same L4 shape check pins the new masks, the function name and the four
+  fixture names. A value loaded into a vector register from memory stays in the
+  general gap below: the pass has no memory model for it.
+- **L4 (a copy survives an unrelated load or store, 2026-12-16):** the copy pass
+  cleared the whole state on every word it did not decode, so an ordinary load
+  or store between a copy and a branch laundered it: `mov x5, x21; ldr x6,
+  [x0]; br x5` was admitted because the load wiped x5's provenance. `effect`
+  now decodes the plain load/store forms just far enough to name the general
+  registers they write: the integer loads and stores in every size and
+  addressing form (unsigned offset, unscaled, post/pre-index, unprivileged and
+  register offset), the literal loads, and the pair loads/stores. A load
+  writes its destination (and its base when the addressing mode writes back,
+  or for a pair), so a load into another register leaves the copy live; a
+  store writes only its write-back base and drops the tracked `sp` slots,
+  because a store through an unknown base can alias them. The vector-load
+  spellings stay undecoded (`prfm`/`prfum` are decoded in the bullet below),
+  and the five-class address masks live in the L4 shape check. Measured: `a_copy_survives_an_unrelated_load_or_store`
+  refuses `br x5` after thirteen unrelated load/store words (including
+  post/pre-index, register-offset, literal and pair forms) and admits a load
+  or write-back that overwrites x5 itself; `a_copy_chain_ends_at_an_undecoded_word`
+  now uses `ldr q0, [x0]` (a vector load, still undecoded) and stays admitted;
+  `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify --selftest` holds
+  **63 cases (10 admitted, 53 refused)** with four new fixtures
+  (`branch-through-a-copy-after-an-unrelated-load`,
+  `branch-through-a-copy-after-a-post-index-load`,
+  `branch-through-a-copy-after-an-unrelated-store`,
+  `branch-through-a-copy-after-a-pair-load`), and the crosscheck's own decoder
+  follows the same register-write rule, so `scripts/lfi-aarch64-crosscheck`
+  reads **compared=60 clean=11 forbidden=47 leaves=2 skipped=3 mismatched=0**
+  (49 fixtures blinded) with the four aarch64 real cells still clean. The
+  same L4 shape check pins `Registers { mask: u32, store: bool }`, the new
+  test name, the new masks and the four fixture names.
+- **L4 (a prefetch writes no register, 2026-12-16):** `prfm` and `prfum`
+  were undecoded, so a prefetch cleared the whole state and laundered a copy:
+  `mov x5, x21; prfm pldl1keep, [x0]; br x5` was admitted. `effect` now
+  decodes the prefetch forms (unsigned-offset `prfm`, unscaled `prfum`,
+  register-offset `prfm` and the PC-relative literal `prfm`) as `Inert`, since
+  none writes a general-purpose register or a write-back base. Measured with
+  `aarch64-linux-gnu-as`/`objdump`: `a_copy_survives_an_unrelated_load_or_store`
+  refuses `br x5` after all four encoding forms; `cargo test -p avm-exec --lib`
+  **111 passed**. `lfi-verify --selftest` holds **65 cases (10 admitted, 55
+  refused)** with two new fixtures
+  (`branch-through-a-copy-after-a-prefetch`,
+  `branch-through-a-copy-after-an-unscaled-prefetch`), and the crosscheck's
+  own decoder keeps the copy map across `prfm`/`prfum`, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=62 clean=11 forbidden=49
+  leaves=2 skipped=3 mismatched=0** (51 fixtures blinded) with the four
+  aarch64 real cells still clean. The same L4 shape check pins the four
+  prefetch class masks and the two fixture names. The vector-load spellings
+  stay undecoded, and the general memory gap below is unchanged.
+- **L4 (a memory-tag store writes a tag, not a register, 2026-12-16):** the
+  tag-only stores (`stzgm`/`stgm` and the `stg`/`stzg`/`st2g`/`stz2g` offset,
+  post-index and pre-index forms) were undecoded, so a tag store cleared the
+  whole state and laundered a copy: `mov x5, x21; stg x0, [x1]; br x5` was
+  admitted. `effect` now decodes all six store forms as `Registers` with an
+  empty mask (or the write-back base for post/pre-index), because they write
+  tag memory, not the register's value; `ldg`/`ldgm` share the class and stay
+  undecoded. Measured with `aarch64-linux-gnu-as`/`objdump`: the six encodings
+  and the post/pre-index write-back forms are added to
+  `a_copy_survives_an_unrelated_load_or_store`, and a write-back through x5 is
+  admitted; `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify
+  --selftest` holds **68 cases (11 admitted, 57 refused)** with three new
+  fixtures (`branch-through-a-copy-after-a-memory-tag-store`,
+  `branch-through-a-copy-after-a-post-index-memory-tag-store`,
+  `branch-through-a-copy-after-a-writeback-memory-tag-store`), and the
+  crosscheck's own decoder reads the six forms like a store (dropping spills and
+  a write-back base), so `scripts/lfi-aarch64-crosscheck` reads
+  **compared=65 clean=12 forbidden=51 leaves=2 skipped=3 mismatched=0**
+  (53 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the class mask, the tag-class and tag-mode lines and the
+  three fixture names. The general memory gap below is unchanged.
+- **L4 (an exclusive or ordered load/store keeps a copy alive, 2026-12-16):**
+  the exclusive and ordered load/store forms were undecoded, so `mov x5, x21;
+  ldxr x6, [x0]; br x5` and `stxr w6, x0, [x1]` cleared the state and
+  laundered the copy. `effect` now decodes the class (mask `0x3FE0_0000`,
+  dropping the size and the acquire/release bit; a single form is `0x7C00 ==
+  0x7C00`): `ldxr`/`ldaxr` and `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write
+  Rt and Rt2, `stxr`/`stlxr`/`stxp`/`stlxp` write the status register Ws, and
+  `stlr`/`stllr` write no general register. A store drops the tracked slots
+  like any other store. Measured with `aarch64-linux-gnu-as`/`objdump`: the
+  fourteen encodings join `a_copy_survives_an_unrelated_load_or_store` and four
+  writes of x5 (status or load) join the ending loop; `cargo test -p avm-exec
+  --lib` **111 passed**. `lfi-verify --selftest` holds **72 cases (12 admitted,
+  60 refused)** with four new fixtures
+  (`branch-through-a-copy-after-an-exclusive-load`,
+  `branch-through-a-copy-after-a-load-acquire`,
+  `branch-through-a-copy-after-an-exclusive-store`,
+  `branch-through-a-copy-after-an-exclusive-status-write`), and the
+  crosscheck's own decoder follows the same writes, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=69 clean=13 forbidden=54
+  leaves=2 skipped=3 mismatched=0** (56 fixtures blinded) with the four aarch64
+  real cells still clean. The same L4 shape check pins the class mask, the
+  single-form check, the load-class match and the four fixture names. The
+  atomic read-modify-write, 64-byte block and unprivileged-release forms stay
+  undecoded, and the general memory gap below is unchanged.
+- **L4 (an atomic read-modify-write or compare-and-swap keeps a copy alive, 2026-12-16):**
+  the LSE atomic read-modify-write forms (`swp` and `ldadd`/`stadd`,
+  `ldclr`/`stclr`, `ldeor`/`steor`, `ldset`/`stset`, `ldsmax`/`stsmax`,
+  `ldsmin`/`stsmin`, `ldumax`/`stumax`, `ldumin`/`stumin`, with or without
+  acquire/release) and the compare-and-swap forms (`cas`/`casp`, every size
+  and ordering) were undecoded, so `mov x5, x21; ldadd x0, x6, [x1]; br x5`
+  cleared the state and laundered the copy. `effect` now decodes the LSE class
+  (`word & 0x3F20_0C00 == 0x3820_0000`, opcode bits 15:12 in `0..=8`) as
+  writing Rt (bits 4:0; the store-only `st*` spellings have Rt = 31, the zero
+  register) and storing; `cas` (`word & 0x3FE0_7C00` matches `0x08A0_7C00` or
+  `0x08E0_7C00`) writes Ws (bits 20:16), the register the old value lands in on
+  failure, and `casp` (full mask `0xFFE0_7C00`, matched before the exclusive
+  block because `stxp`/`ldxp` share its class bits) writes the Ws pair (Rs and
+  Rs+1). Measured on the aarch64 host with `aarch64-linux-gnu-as`/`objdump` and
+  a native probe: `cas x1, x2, [mem]` with a mismatch left the old memory value
+  in Ws and `casp` did the same for the Ws pair; `swp`/`ldadd` returned the old
+  value in Rt and left Rs unchanged; `stadd` wrote no GPR. `block_store_sources`
+  gained the opcode check (`matches!((word >> 12) & 0xF, 9..=11)`) its own
+  comment already assumed — the class mask alone also matched the `swp` opcode
+  (0x8), which read a swap's Rt and the following seven registers as a 64-byte
+  block store and made `swp x0, x5, [x1]` refuse as a store of x5.
+  `cargo test -p avm-exec --lib` **111 passed**. `lfi-verify --selftest` holds
+  **78 cases (14 admitted, 64 refused)** with six new fixtures
+  (`branch-through-a-copy-after-an-atomic-load`,
+  `branch-through-a-copy-after-an-atomic-swap`,
+  `branch-through-a-copy-after-a-compare-swap`,
+  `branch-through-a-copy-after-a-compare-swap-pair`,
+  `branch-through-a-copy-after-an-atomic-destination-write`,
+  `branch-through-a-copy-after-a-compare-swap-write`), and the
+  crosscheck's own decoder follows the same writes, so
+  `scripts/lfi-aarch64-crosscheck` reads **compared=75 clean=15 forbidden=58
+  leaves=2 skipped=3 mismatched=0** (60 fixtures blinded) with the four aarch64
+  real cells still clean. The same L4 shape check pins the pair `ws` mask, the
+  `block_store_sources` opcode check and the six fixture names. The 64-byte
+  block and unprivileged-release forms stay undecoded in the copy pass, and the
+  general memory gap below is unchanged.
+- **L4 (a memory-tag load keeps a copy alive, 2026-12-16):** the tag loads
+  `ldg` and `ldgm` (tag classes 1 and 3, mode 0) share the memory-tag class
+  with the tag stores but were left undecoded, so `mov x5, x21; ldg x6, [x0];
+  br x5` cleared the state and laundered the copy. `effect` now decodes them
+  as writing Rt only (`Registers { mask: 1 << rt, store: false }`; Rt = 31 is
+  `Inert`), with no write-back base, so a copy in another register stays live
+  across them and a load into the copy's own register ends it. The fixture
+  `branch-through-a-copy-after-a-memory-tag-load` and
+  `branch-through-a-copy-after-a-memory-tag-load-multiple` are refused, and
+  `branch-through-a-copy-after-a-memory-tag-load-write` (`ldg x5, [x0]`) is
+  admitted; `a_copy_survives_an_unrelated_load_or_store` adds `ldg`/`ldgm` to
+  its surviving encodings and `ldg x5`/`ldgm x5` to the writes that end the
+  copy. `lfi-verify --selftest` holds **81 cases (15 admitted, 66 refused)**,
+  and `scripts/lfi-aarch64-crosscheck` reads **compared=78 clean=16
+  forbidden=60 leaves=2 skipped=3 mismatched=0** (62 fixtures blinded) with
+  the four aarch64 real cells still clean. The same L4 shape check pins the
+  three fixture names and the tag load condition.
+- **L4 (an unprivileged acquire or release keeps a copy alive, 2026-12-16):**
+  the unprivileged acquire/release forms (FEAT_LRCPC) were undecoded in the
+  copy pass, so `mov x5, x21; ldapur x6, [x0, #8]; br x5` cleared the state
+  and laundered the copy. `effect` now decodes the six loads (`ldapur`,
+  `ldapurb`, `ldapurh`, `ldapursb`, `ldapursh`, `ldapursw`) as writing Rt only
+  (Rt = 31 is `Inert`) and the three stores (`stlur`, `stlurb`, `stlurh`) as
+  writing no general-purpose register and storing to memory; their class is
+  kept apart from the unscaled forms by the unprivileged bit. The fixtures
+  `branch-through-a-copy-after-an-unprivileged-acquire-load` and
+  `branch-through-a-copy-after-an-unprivileged-release-store` are refused, and
+  `branch-through-a-copy-after-an-unprivileged-acquire-load-write`
+  (`ldapur x5, [x0, #8]`) is admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the seven loads and four
+  stores to its surviving encodings and `ldapur x5`/`ldapursw x5` to the
+  writes that end the copy. `lfi-verify --selftest` holds **84 cases (16
+  admitted, 68 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
+  **compared=81 clean=17 forbidden=62 leaves=2 skipped=3 mismatched=0**
+  (64 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the new class match and the three fixture names.
+- **L4 (a 64-byte block form keeps a copy alive, 2026-12-16):** the LS64
+  block forms were undecoded in the copy pass, so `mov x5, x21; st64b x8,
+  [x1]; br x5` cleared the state and laundered the copy. `effect` now decodes
+  `ld64b` as writing the eight registers starting at Rt (bits 4:0) and no
+  base, and `st64b`/`st64bv`/`st64bv0` as storing to memory and writing the
+  status register Ws (bits 20:16; the zero register when 31); the opcode field
+  is checked because the class shares bits with `swp`. The fixtures
+  `branch-through-a-copy-after-a-64-byte-store` and
+  `branch-through-a-copy-after-a-64-byte-load` are refused, and
+  `branch-through-a-copy-after-a-64-byte-store-write` (`st64bv x5, x8, [x1]`)
+  and `branch-through-a-copy-after-a-64-byte-load-write` (`ld64b x5, [x0]`)
+  are admitted; `a_copy_survives_an_unrelated_load_or_store` adds the block
+  loads and stores to its surviving encodings (with a block that does not name
+  x5, which property 4 refuses as a store) and the status and block writes to
+  the writes that end the copy. `lfi-verify --selftest` holds **88 cases (18
+  admitted, 70 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
+  **compared=85 clean=19 forbidden=64 leaves=2 skipped=3 mismatched=0**
+  (66 fixtures blinded) with the four aarch64 real cells still clean. The same
+  L4 shape check pins the load class and the four fixture names.
+- **L4 (a SIMD/FP load or store keeps a copy alive, 2026-12-16):** the
+  SIMD/FP load/store forms were undecoded in the copy pass, so `mov x5, x21;
+  ldr q0, [x0]; br x5` dropped the whole state and admitted the branch. The
+  class is the V bit (26) set: unsigned offset (`0x3D00_0000`), the register
+  forms (unscaled, post-index, pre-index and register offset, `0x3C00_0000`
+  with the mode bit 10 marking the pre/post-index write-back), the pair forms
+  (`0x2C40_0000` load and `0x2C00_0000` store) and the literal load
+  (`0x1C00_0000`). These forms touch vector registers, so a load writes no
+  general-purpose register; a store writes no general-purpose register and
+  drops the tracked slots; a pre/post-index or pair form counts its base as
+  written (as the integer pair decode does), so a write-back through the
+  copied register ends the copy. `lfi-verify --selftest` holds **93 cases (20
+  admitted, 73 refused)**, with `branch-through-a-copy-after-a-vector-load`,
+  `branch-through-a-copy-after-a-vector-store` and
+  `branch-through-a-copy-after-a-vector-pair-load` refused and
+  `branch-through-a-copy-after-a-vector-load-write` and
+  `branch-through-a-copy-after-a-vector-store-write` admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the vector load/store
+  encodings to its surviving words and the vector write-backs and pairs to the
+  writes that end the copy; `a_copy_chain_ends_at_an_undecoded_word` now uses
+  an SVE load (`ld1b z0.b, p0/z, [x0]`, still undecoded) and stays admitted.
+  `scripts/lfi-aarch64-crosscheck` reads **compared=90 clean=21 forbidden=67
+  leaves=2 skipped=3 mismatched=0** (69 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the four masks and
+  the five fixture names.
+- **L4 (an SVE load or store keeps a copy alive, 2026-12-16):** the SVE
+  load/store forms were undecoded in the copy pass, so `mov x5, x21; ld1b
+  z0.b, p0/z, [x0]; br x5` dropped the whole state and admitted the branch.
+  The SVE group has bits 28..25 = 0010, and its memory space is bits 31..29 =
+  100..111 (mask `0x9E00_0000 == 0x8400_0000`). A sample of 400,000 words in
+  that mask disassembles only to SVE loads, stores and prefetches; stores are
+  the op0 111 half (bits 30..29 both set, mask `0x6000_0000 == 0x6000_0000`),
+  and a store drops the tracked slots. These forms write vector or predicate
+  registers and no general-purpose register, and the SVE prefetches
+  (`prfb`/`prfd`/`prfh`/`prfw`) write no register and keep the slots.
+  `lfi-verify --selftest` holds **99 cases (20 admitted, 79 refused)**, with
+  `branch-through-a-copy-after-an-sve-load`,
+  `branch-through-a-copy-after-an-sve-store`,
+  `branch-through-a-copy-after-an-sve-vector-load`,
+  `branch-through-a-copy-after-an-sve-vector-store`,
+  `branch-through-a-copy-after-an-sve-gather-load` and
+  `branch-through-a-copy-after-an-sve-prefetch` refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds the SVE load/store and
+  prefetch encodings to its surviving words, and
+  `a_copy_chain_ends_at_an_undecoded_word` now uses the non-memory SVE word
+  `cntb x0` (`0x0420_E3E0`). `scripts/lfi-aarch64-crosscheck` reads
+  **compared=96 clean=21 forbidden=73 leaves=2 skipped=3 mismatched=0** (75
+  fixtures blinded) with the four aarch64 real cells still clean. The L4 shape
+  check pins the two masks and the six fixture names.
+- **L4 (the SVE scalar forms keep a copy alive, 2026-12-16):** the non-memory
+  SVE scalar forms that write a general-purpose register were undecoded in the
+  copy pass, so `mov x5, x21; cntb x6; br x5` dropped the whole state and
+  admitted the branch. `effect` now decodes the count family (`cntb`/`cnth`/
+  `cntw`/`cntd`), the scalar increment/decrement family (`inc*`/`dec*` and the
+  saturating `sqinc*`/`sqdec*`/`uqinc*`/`uqdec*`), the predicate count and
+  first/last-element forms (`cntp`, `incp`/`decp`, `sqincp`/`sqdecp`,
+  `uqincp`/`uqdecp`, `firstp`/`lastp`, and the GPR-destination scalar
+  `lasta`/`lastb`/`clasta`/`clastb`), the address arithmetic (`rdvl`/`rdsvl`,
+  and `addvl`/`addpl`/`addsvl`/`addspl`) and the compare-and-terminate pair
+  (`ctermeq`/`ctermne`, which read two GPRs and write flags only). The count,
+  predicate and last-element forms write `bits 4:0` (register 31 is the zero
+  register there, so it is `Inert`); the address forms with a zero immediate
+  are *copies* of the source `Rn` (bits 20:16), because a zero immediate is an
+  identity and would otherwise launder the copy, while a nonzero immediate
+  writes the destination (register 31 there is `sp`, so it drops the tracked
+  slots). Each mask was checked against objdump over every word it matches. The
+  vector and predicate SVE arithmetic stayed undecoded in that revision (it is
+  decoded in the bullet below). `lfi-verify --selftest`
+  holds **107 cases (22 admitted, 85 refused)**, with
+  `branch-through-a-copy-after-an-sve-scalar-count`,
+  `branch-through-a-copy-after-an-sve-predicate-count`,
+  `branch-through-a-copy-after-an-sve-last-element`,
+  `branch-through-a-copy-after-an-sve-address-add`,
+  `branch-through-a-copy-after-an-sve-zero-address-add` and
+  `branch-through-a-copy-after-an-sve-conditional-terminate` refused, and
+  `branch-through-a-copy-after-an-sve-scalar-write` and
+  `branch-through-a-copy-after-an-sve-address-add-write` admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the new encodings to its
+  surviving and overwriting words, the new unit test
+  `an_sve_address_add_with_zero_immediate_copies` checks the zero-immediate
+  copy in both directions, and `a_copy_chain_ends_at_an_undecoded_word` then
+  used the non-memory SVE vector word `add z0.b, z0.b, z1.b` (`0x0421_0000`),
+  replaced in the bullet below once that form was decoded.
+  `scripts/lfi-aarch64-crosscheck` reads **compared=104 clean=23 forbidden=79
+  leaves=2 skipped=3 mismatched=0** (81 fixtures blinded) with the four aarch64
+  real cells still clean. The L4 shape check pins the family masks, the
+  zero-immediate copy expression and the eight fixture names.
+- **L4 (the SVE vector and predicate forms keep a copy alive, 2026-12-16):**
+  the remaining non-memory SVE forms were undecoded in the copy pass, so `mov
+  x5, x21; add z0.b, z0.b, z1.b; br x5` dropped the whole state and admitted
+  the branch. The SVE group has bits 28..25 = 0010 and bit 31 clear for these
+  forms (mask `0x9E00_0000 == 0x0400_0000`), after the general-purpose-writing
+  scalar masks above match first. A sample of 1.2 million words in that space
+  disassembles only to these forms or to undefined encodings, and every
+  general-register operand in it (`whilelt`, `index`, `psel`, `mov`, ...) is a
+  read, so `effect` decodes them as writing no general-purpose register and a
+  copy stays live. The fixtures
+  `branch-through-a-copy-after-an-sve-vector-arithmetic`,
+  `branch-through-a-copy-after-an-sve-predicate-form` and
+  `branch-through-a-copy-after-an-sve-vector-read` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds the SVE vector and
+  predicate encodings to its surviving words, and
+  `a_copy_chain_ends_at_an_undecoded_word` now uses the SIMD/FP vector
+  arithmetic word `add v0.4s, v0.4s, v1.4s` (`0x4EA1_8400`), which stays
+  undecoded. `lfi-verify --selftest` holds **110 cases (22 admitted, 88
+  refused)**, and `scripts/lfi-aarch64-crosscheck` reads **compared=107
+  clean=23 forbidden=82 leaves=2 skipped=3 mismatched=0** (84 fixtures
+  blinded) with the four aarch64 real cells still clean. The L4 shape check
+  pins the mask and the three fixture names.
+- **L4 (the SIMD/FP non-memory forms keep a copy alive, 2026-12-16):** the
+  SIMD/FP non-memory forms were undecoded in the copy pass, so `mov x5, x21;
+  add v0.4s, v0.4s, v1.4s; br x5` dropped the whole state and admitted the
+  branch. The group has bits 28..25 = 0111 or 1111 (mask `0x0E00_0000 ==
+  0x0E00_0000`, bits 27..25 = 111), after the memory and SVE classes above.
+  Its general-register-writing forms are decoded first and write bits 4:0:
+  the advanced SIMD copy forms `umov`/`smov` and the `mov` alias
+  (`0xBFE0_FC00 == 0x0E00_3C00` or `0x0E00_2C00`), the scalar FP one-source
+  class (`0x7F20_FC00 == 0x1E20_0000`) with a general-register destination
+  opcode (`fcvtns`/`fcvtnu`/`fcvtas`/`fcvtau`/`fcvtps`/`fcvtpu`/`fcvtms`/
+  `fcvtmu`/`fcvtzs`/`fcvtzu` to integer, `fmov` to GPR and `fjcvtzs`), and
+  the fixed-point conversion class (`0x7F20_0000 == 0x1E00_0000`) with
+  `fcvtzs`/`fcvtzu` (opcode 0x18 or 0x19). Register 31 is the zero register in
+  these, so a destination of 31 is inert. Every other form in the group writes
+  vector, predicate or FP registers or flags and no general-purpose register,
+  and the forms that read one (`dup`, `ins`, `scvtf`, ...) only read it; the
+  rest is decoded as writing no general-purpose register. `objdump` over every
+  word of the `umov`/`smov` classes (65,536 each), the scalar FP one-source
+  class (262,144) and the fixed-point class at one scale (262,144) shows these
+  are the only forms in the group whose first operand is a general-purpose
+  register, and a 500,000-word sample of the whole group agrees. The fixtures
+  `branch-through-a-copy-after-a-simd-vector-arithmetic`,
+  `branch-through-a-copy-after-a-scalar-fp-form`,
+  `branch-through-a-copy-after-a-vector-to-gpr-move`,
+  `branch-through-a-copy-after-a-fp-to-gpr-conversion` and
+  `branch-through-a-copy-after-a-fixed-point-conversion` are refused, and
+  `branch-through-a-copy-after-a-vector-to-gpr-move-write`,
+  `branch-through-a-copy-after-a-fp-to-gpr-conversion-write` and
+  `branch-through-a-copy-after-a-fixed-point-conversion-write` are admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the SIMD/FP encodings to
+  its surviving and overwriting words, and
+  `a_copy_chain_ends_at_an_undecoded_word` now uses the permanently undefined
+  word `0x0000_0000`, which stays undecoded. `lfi-verify --selftest` holds
+  **118 cases (25 admitted, 93 refused)**, and `scripts/lfi-aarch64-crosscheck`
+  reads **compared=115 clean=26 forbidden=87 leaves=2 skipped=3
+  mismatched=0** (89 fixtures blinded) with the four aarch64 real cells still
+  clean. The L4 shape check pins the five masks and the eight fixture names.
+- **L4 (the carry-add and conditional-compare forms keep a copy alive,
+  2026-12-16):** the add/subtract-with-carry forms (`adc`/`adcs`/`sbc`/`sbcs`,
+  also spelled `ngc`/`ngcs` when Rn is the zero register) and the conditional
+  compares (`ccmp`/`ccmn`, register and immediate) were undecoded in the copy
+  pass, so `mov x5, x21; adc x6, x1, x2; br x5` and `mov x5, x21; ccmp x0, x1,
+  #0, eq; br x5` dropped the whole state and admitted the branch. The carry
+  forms have fixed bits 0x1FE0_FC00 == 0x1A00_0000 and write bits 4:0 (a
+  destination of 31 is the zero register and writes nothing); `objdump` over
+  every word of that class (262,144) shows only `adc`/`adcs`/`sbc`/`sbcs` and
+  their `ngc`/`ngcs` aliases. The conditional compares have fixed bits
+  0x3FE0_0410 == 0x3A40_0000 and write the flags only; a 60,000-word sample of
+  the class disassembles only to `ccmp`/`ccmn`. The fixtures
+  `branch-through-a-copy-after-an-add-with-carry` and
+  `branch-through-a-copy-after-a-conditional-compare` are refused, and
+  `branch-through-a-copy-after-an-add-with-carry-write` is admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the carry and
+  conditional-compare encodings to its surviving and overwriting words.
+  `lfi-verify --selftest` holds **121 cases (26 admitted, 95 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=118 clean=27 forbidden=89
+  leaves=2 skipped=3 mismatched=0** (91 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the three fixture names.
+- **L4 (the flag-manipulation forms keep a copy alive, 2026-12-16):** the
+  flag-manipulation forms `rmif` (FEAT_FlagM) and `setf8`/`setf16` (FEAT_FlagM2)
+  were undecoded in the copy pass, so `mov x5, x21; rmif x6, #4, #0; br x5` and
+  `mov x5, x21; setf8 w6; br x5` dropped the whole state and admitted the
+  branch. They read a general register and write only the condition flags.
+  `rmif` has fixed bits 0xFFE0_7C00 == 0xBA00_0400 (its imm6, Rn and mask
+  fields are the only free bits), and `setf8`/`setf16` have fixed bits
+  0xFFFF_FC00 == 0x3A00_0800 and 0x3A00_4800 (only Rn is free). `objdump` over
+  every word of the `rmif` class (32,768) shows only `rmif`, and over every
+  `setf8`/`setf16` word (64) only the two forms. The fixtures
+  `branch-through-a-copy-after-a-flag-manipulation` and
+  `branch-through-a-copy-after-a-setf` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds the three encodings to its
+  surviving words.
+  `lfi-verify --selftest` holds **123 cases (26 admitted, 97 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=120 clean=27 forbidden=91
+  leaves=2 skipped=3 mismatched=0** (93 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the three masks and
+  the two fixture names.
+- **L4 (system-encoded general-register writes no longer launder a copy,
+  2026-12-16):** the system-group rule treated every `0xD5` word as inert, but
+  three admitted system encodings write a general register. `chkfeat x16` is
+  the hint-space word `0xD503251F` and replaces x16 with the feature status;
+  `gcspopm Xt` (`0xD50B7720 | Rt`) and `gcsss2 Xt` (`0xD50B7760 | Rt`) are
+  SYS aliases (`sys #3, C7, C7, #1/#3`) that write the popped or switched
+  guarded-stack address into Xt. So `mov x16, x21; chkfeat x16; br x16`,
+  `mov x5, x21; gcspopm x5; br x5` and `mov x5, x21; gcsss2 x5; br x5` were
+  admitted. The guarded-stack stores `gcspushm` (`0xD50B7700 | Rt`) and
+  `gcsss1` (`0xD50B7740 | Rt`) read their operand and write memory, so they
+  are decoded as stores that drop the tracked `sp` slots. A full enumeration
+  of the four allowed system 12-bit prefixes (16,384 words) shows these are
+  the only general-register or memory writes among the admitted system words;
+  the other `sys #3, C7, …` words and the prediction-restriction aliases only
+  read their register. The fixtures
+  `branch-through-a-copy-after-a-chkfeat`/`-gcs-pop`/`-gcs-switch`/`-gcs-push`
+  are refused and the three `-write` fixtures are admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the five encodings to its
+  surviving words and the two register-writing forms to its overwriting words.
+  `lfi-verify --selftest` holds **130 cases (29 admitted, 101 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=127 clean=30 forbidden=95
+  leaves=2 skipped=3 mismatched=0** (97 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the seven fixture names.
+- **L4 (authenticated loads no longer clear a copy, 2026-12-16):** the
+  authenticated loads `ldraa`/`ldrab` (FEAT_PAuth) were undecoded in the copy
+  pass, so `mov x5, x21; ldraa x6, [x0]; br x5` cleared the whole state and
+  admitted the branch. They have fixed bits 0xFF60_0400 == 0xF820_0400 (bit 23
+  selects LDRAA or LDRAB, bit 11 selects the pre-index write-back, imm9 is in
+  bits 20:12, Rn in bits 9:5 and Rt in bits 4:0). They load from memory and
+  write Rt (31 is the zero register), and the pre-index form also writes its
+  base Rn (31 is `sp`, which drops the tracked slots). `objdump` over every
+  word of the class (2,097,152) shows only `ldraa` and `ldrab` (1,048,576
+  each). The fixtures `branch-through-a-copy-after-an-authenticated-load` and
+  `branch-through-a-copy-after-an-authenticated-load-b` are refused, and
+  `branch-through-a-copy-after-an-authenticated-load-write` and
+  `branch-through-a-copy-after-an-authenticated-load-writeback` are admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the two surviving encodings
+  and the two overwriting encodings. `lfi-verify --selftest` holds **134 cases
+  (31 admitted, 103 refused)**, and `scripts/lfi-aarch64-crosscheck` reads
+  **compared=131 clean=32 forbidden=97 leaves=2 skipped=3 mismatched=0** (99
+  fixtures blinded) with the four aarch64 real cells still clean. The L4 shape
+  check pins the mask and the four fixture names.
+- **L4 (acquire loads no longer clear a copy, 2026-12-16):** the acquire
+  loads `ldapr`/`ldaprb`/`ldaprh` (FEAT_LRCPC2) were undecoded in the copy
+  pass, so `mov x5, x21; ldapr x6, [x0]; br x5` cleared the whole state and
+  admitted the branch. They have fixed bits 0x3FFF_FC00 == 0x38BF_C000 (bits
+  31:30 select the size, Rn is bits 9:5 and Rt bits 4:0) and no write-back.
+  They load from memory and write Rt (31 is the zero register), and a load
+  leaves the tracked `sp` slots live. `objdump` over every word of the class
+  (4,096) shows only `ldapr` (2,048), `ldaprb` (1,024) and `ldaprh` (1,024).
+  The fixtures `branch-through-a-copy-after-an-acquire-load` is refused and
+  `branch-through-a-copy-after-an-acquire-load-write` is admitted;
+  `a_copy_survives_an_unrelated_load_or_store` adds the three surviving
+  encodings and the three overwriting encodings. `lfi-verify --selftest` holds
+  **136 cases (32 admitted, 104 refused)**, and `scripts/lfi-aarch64-crosscheck`
+  reads **compared=133 clean=33 forbidden=98 leaves=2 skipped=3 mismatched=0**
+  (100 fixtures blinded) with the four aarch64 real cells still clean. The L4
+  shape check pins the mask and the two fixture names.
+- **L4 (exception generation no longer clears a copy, 2026-12-16):** the
+  exception-generation group (bits 31:24 = 0xD4: `brk`, `hlt`, `dcps1`-
+  `dcps3`, the TME forms `tenter`/`tcancel`, and undefined encodings between
+  them) was undecoded in the copy pass, so `mov x5, x21; brk #0; br x5`
+  cleared the whole state and admitted the branch. `svc`/`hvc`/`smc` are
+  refused by the scan; every other word of the class writes no general-purpose
+  register, so the class is decoded as Inert. A sample across the group's
+  `opc`/`op2`/`LL` fields disassembles only to those forms and `.inst`. The
+  fixtures `branch-through-a-copy-after-a-break` and
+  `branch-through-a-copy-after-a-halt` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds `brk`, `hlt` and `dcps3`.
+  `lfi-verify --selftest` holds **138 cases (32 admitted, 106 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=135 clean=33 forbidden=100
+  leaves=2 skipped=3 mismatched=0** (102 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4   shape check pins the mask and the two fixture names.
+- **L4 (SME ZA memory no longer clears a copy, 2026-12-16):** the SME ZA
+  memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`/`st1h`/`st1w`/`st1d`
+  into a ZA tile slice) were undecoded in the copy pass, so a word such as
+  `ld1b {za0h.b[w12, 0]}, p0/z, [x0, x1]` cleared the whole state and admitted
+  a branch through a copy of x21. They have fixed bits `word &
+  0xFF00_0010 == 0xE000_0000` (size in bits 23:22, store bit 21); a sample of
+  50,000 class words disassembles only to those eight forms, with bit 21
+  matching the store mnemonic, and none writes a general-purpose register.
+  The class is decoded as writing no GPR, with a store dropping the tracked
+  slots. The fixtures `branch-through-a-copy-after-a-za-tile-load` and
+  `branch-through-a-copy-after-a-za-tile-store` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds all eight encodings. The
+  crosscheck needed no rule: its SVE load/store patterns already match these
+  mnemonics and its base parsing ignores the ZA destination. `lfi-verify
+  --selftest` holds **140 cases (32 admitted, 108 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=137 clean=33 forbidden=102
+  leaves=2 skipped=3 mismatched=0** (104 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the mask and the two
+  fixture names.
+- **L4 (SME ZA array and multi-vector memory no longer clears a copy,
+  2026-12-16):** the SME ZA array forms (`ldr za[...]`/`str za[...]`) and the
+  multi-vector forms (`ld1q`/`st1q`) were undecoded in the copy pass, so a word
+  such as `ld1q {za10v.q[w15, 0]}, p4/z, [x11, x24, lsl #4]` cleared the whole
+  state and admitted a branch through a copy of x21. The array class has fixed
+  bits `word & 0xFFDF_9C10 == 0xE100_0000` and the multi-vector class fixed
+  bits `word & 0xFFC0_0010 == 0xE1C0_0000`; both use bit 21 as the store bit,
+  write ZA or memory and no general-purpose register, and have no base
+  write-back. A sample of 60,000 class words disassembles only to these four
+  forms, with bit 21 matching the store mnemonic. The fixtures
+  `branch-through-a-copy-after-a-za-multi-vector-load`,
+  `branch-through-a-copy-after-a-za-multi-vector-store`,
+  `branch-through-a-copy-after-a-za-array-load` and
+  `branch-through-a-copy-after-a-za-array-store` are refused;
+  `a_copy_survives_an_unrelated_load_or_store` adds all four encodings. The
+  crosscheck extends its SVE load/store patterns with the `q` suffix for
+  `ld1q`/`st1q`; its `ldr`/`str` patterns already cover the array forms and
+  its base parsing ignores the ZA destination. `lfi-verify --selftest` holds
+  **144 cases (32 admitted, 112 refused)**, and `scripts/lfi-aarch64-crosscheck`
+  reads **compared=141 clean=33 forbidden=106 leaves=2 skipped=3
+  mismatched=0** (108 fixtures blinded) with the four aarch64 real cells still
+  clean. The L4 shape check pins the two masks and the four fixture names.
+- **L4 (SME non-memory and ZT0 transfers no longer clear a copy,
+  2026-12-16):** the SME non-memory forms in top bytes 0x80/0x81 (outer
+  products such as `fmopa za0.s, p4/m, p0/m, z17.s, z1.s`) and 0xC0/0xC1 (ZA
+  array vector moves, LUTI, `zero {za}` and the rest) were undecoded in the
+  copy pass, so a word such as `fmopa za0.s, p4/m, p0/m, z17.s, z1.s` cleared
+  the whole state and admitted a branch through a copy of x21. They write ZA,
+  ZT0 or vector/predicate state and no general-purpose register, and none
+  accesses memory; their fixed top bits are `word & 0xFE00_0000 == 0x8000_0000`
+  and `word & 0xFE00_0000 == 0xC000_0000`. The exception inside them is the
+  SME2 ZT0 transfer `movt` (`word & 0xFFFC_8FE0 == 0xC04C_03E0`):
+  direction bits 17:16 = 00 is `movt Xt, zt0[...]`, which writes the
+  general-purpose register in bits 4:0 (31 is the zero register), and
+  directions 10 (`movt zt0[...], Xt`) and 11 (`movt zt0[...], Zt`) write ZT0
+  and no general-purpose register. A sample of 9,000 words around the mask
+  disassembles only to `movt` or undefined encodings, and a sample of 500,000
+  words in each of the four top bytes finds no other form that writes a
+  general-purpose register. The fixtures
+  `branch-through-a-copy-after-an-sme-outer-product`,
+  `branch-through-a-copy-after-a-za-array-vector-move`,
+  `branch-through-a-copy-after-a-zt0-from-gpr` and
+  `branch-through-a-copy-after-a-zt0-from-vector` are refused, and
+  `branch-through-a-copy-after-a-movt-from-zt0-write` is admitted (the
+  transfer overwrites the copy). `a_copy_survives_an_unrelated_load_or_store`
+  adds the five surviving encodings and the overwriting `movt x5, zt0[16]` to
+  its overwriting words. The crosscheck tracks ZA destinations and the `movt`
+  forms (a GPR destination ends its copy; a `zt0` destination keeps the map).
+  `lfi-verify --selftest` holds **149 cases (33 admitted, 116 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=146 clean=34 forbidden=110
+  leaves=2 skipped=3 mismatched=0** (112 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the two masks and
+  the five fixture names.
+- **L4 (indexed SIMD/FP loads and stores no longer clear a copy, 2026-12-16):**
+  the SIMD/FP load/store class with bit 24 clear (the unscaled, register
+  offset, post-index and pre-index forms) was matched with a mask that also
+  fixed bit 10 clear (`word & 0x3F00_0400 == 0x3C00_0000`), so the post-index
+  (`bits 11:10 = 01`) and pre-index (`bits 11:10 = 11`) forms fell outside the
+  decode and cleared the whole state. The class mask drops bit 10
+  (`word & 0x3F00_0000 == 0x3C00_0000`) and the existing write-back mask reads
+  it, so a post-index or pre-index SIMD/FP load or store writes its base (Rn,
+  bits 9:5) and no other general-purpose register. A sample of 20,000 class
+  words with bit 10 set disassembles only to `ldr`/`str` or undefined
+  encodings, and the write-back base read matches each mnemonic. The fixtures
+  `branch-through-a-copy-after-a-post-index-vector-load`,
+  `branch-through-a-copy-after-a-pre-index-vector-store` and
+  `branch-through-a-copy-after-a-pre-index-vector-load-write` are added (two
+  refused, one admitted when the write-back overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds four surviving indexed
+  encodings and two overwriting ones (pre- and post-index write-backs).
+  `lfi-verify --selftest` holds **152 cases (34 admitted, 118 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=149 clean=35 forbidden=112
+  leaves=2 skipped=3 mismatched=0** (114 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  three fixture names.
+- **L4 (advanced SIMD structure loads and stores no longer clear a copy,
+  2026-12-17):** the load/store structure classes (fixed bits 0xBF00_0000 ==
+  0x0C00_0000 for multiple structures and 0x0D00_0000 for single structures,
+  covering `ld1`-`ld4`, `st1`-`st4`, the replicate forms `ld1r`-`ld4r` and the
+  ordered `ldap1`/`stl1`) were undecoded, so every one of them cleared the whole
+  state. `effect` now decodes both classes: bit 22 is the load bit (clear means
+  store, which drops the tracked slots) and bit 23 is the post-index write-back
+  of the base (these classes have no pre-index form). A sample of 20,000 words
+  in each class disassembles only to these mnemonics or undefined encodings,
+  with bit 22 matching load/store and bit 23 matching the printed post-index on
+  every form. The fixtures
+  `branch-through-a-copy-after-a-structure-vector-load`,
+  `branch-through-a-copy-after-a-structure-vector-load-write`,
+  `branch-through-a-copy-after-a-single-structure-vector-store`,
+  `branch-through-a-copy-after-a-single-structure-vector-load-write` and
+  `branch-through-a-copy-after-a-replicate-vector-load-write` are added (two
+  refused, three admitted when the post-index overwrites the copy).
+  `a_copy_survives_an_unrelated_load_or_store` adds nine surviving structure
+  encodings and five overwriting ones (post-index write-backs). The crosscheck
+  names the bare structure mnemonics, the replicate forms and `ldap1`/`stl1`.
+  `lfi-verify --selftest` holds **157 cases (37 admitted, 120 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=154 clean=38 forbidden=114
+  leaves=2 skipped=3 mismatched=0** (116 fixtures blinded) with the four
+  aarch64 real cells still clean. The L4 shape check pins the new mask and the
+  five fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
@@ -1397,12 +2267,39 @@ Blocked:
   copies across branch targets (a must-analysis that intersects at joins), and
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
   register allocator emits — and a store of either register through anything
-  else is refused outright, in every size and ordering the decode names, so
-  the two named registers cannot reach memory by a store it can name. What is
-  left is the general case: a value the pass never attributed (loaded from the
-  cell's own data), a store form the decode does not name (the memory-tag
-  `stg`/`stzgm` and `stset` write a tag or a flag, not the register's value,
-  and the SIMD stores read vector registers), and a value assembled from
+  else is refused outright, in every size and ordering the decode names, and
+  a move of either into a SIMD/FP register is refused at the move (2026-12-16,
+  above), so the two named registers cannot reach memory by a store it can
+  name or by a GPR-to-vector move it names. What is
+  left is the general case: a value the pass never attributed (loaded from
+  the cell's own data), a store form the decode does not name (the SIMD/FP
+  and SVE loads and stores, including the advanced SIMD structure forms, are
+  decoded as writing no general-purpose register,
+  the non-memory SVE scalar forms are decoded as writing bits 4:0 or
+  copying a zero-immediate address source, the non-memory SVE vector and
+  predicate forms are decoded as writing no general-purpose register, the
+  add/subtract-with-carry forms are decoded as writing bits 4:0, and the
+  SIMD/FP non-memory forms are decoded as writing bits 4:0 for the moves and
+  FP conversions into a general register and as writing no general-purpose
+  register for the rest, conditional compares, the flag-manipulation forms and
+  the non-writing system-encoded forms (`chkfeat` writes x16, `gcspopm`/
+  `gcsss2` write their operand, and the guarded-stack stores drop the slots)
+  as writing no general-purpose
+  register; the tag-only stores
+  `stg`/`stzg`/`st2g`/`stz2g`/`stgm`/`stzgm` are decoded as writing no value
+  and the tag loads `ldg`/`ldgm` as writing Rt only,   and the authenticated
+  loads `ldraa`/`ldrab` as writing Rt and, in the pre-index form, the base, and
+  the acquire loads `ldapr`/`ldaprb`/`ldaprh` as writing Rt only, and the
+  exception-generation forms `brk`/`hlt`/`dcps1`-`dcps3`/`tenter`/`tcancel`, and
+  the SME ZA memory forms `ld1b`-`ld1d`/`st1b`-`st1d` and the ZA array and
+  multi-vector forms `ldr`/`str za[...]`/`ld1q`/`st1q`, and the SME
+  non-memory forms (outer products, ZA array vector moves and the ZT0
+  transfers except `movt Xt, zt0[...]`, which writes Rt) as
+  writing no general-purpose register;
+  `stset` is now read as the LSE bit-set store, whose Rs operand is a source,
+  and `stlur`/`st64b` are read too; the unprivileged-release and 64-byte block
+  forms are decoded in the copy pass), and a value assembled
+  from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
   the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does
@@ -1803,21 +2700,25 @@ arena, the seal count and the SIGKILL are unaffected by that.
 
 Two live sandboxes in one app instance were not possible on the build that
 produced the `Bad file descriptor` note above. The current build came further,
-but that half is not settled either:
+and the exec half is now measured too (2026-12-16, the same Waydroid device
+with this tree's `arm64-v8a` build reinstalled; the device had another
+`com.termux` build, versionCode 13200, whose signature did not match):
 
 ```
 create two-a -> state "spawning"   create two-b -> state "spawning"
 both ready after 1s
 list         -> two-a "ready", two-b "ready", different sessions
+exec two-a   -> {"data":"from-two-a\n","stream":"stdout"} {"code":0,"stream":"exit"}
+exec two-b   -> {"data":"from-two-b\n","stream":"stdout"} {"code":0,"stream":"exit"}
+list         -> two-a "ready", two-b "ready", both still live
 ```
 
 No second handoff failed, so the earlier "one sandbox per app instance" reading
-was a property of that build, not of the design. The exec half of the probe was
-mis-scripted — its name→session parse sent both commands to one session — and
-the run after it lost the device to another session's install (versionCode
-13200) at 11:42, so *two live workers each answering its own command* is not
-measured yet. The probe is `/data/local/tmp/l7-two.sh` on the device; it takes
-each session from `list` and re-runs as it stands.
+was a property of that build, not of the design. The earlier exec half lost the
+device to another session's install (versionCode 13200) at 11:42; re-running
+`/data/local/tmp/l7-two.sh` after reinstalling this build measured both workers
+answering their own commands (`from-two-a` and `from-two-b`, each exit 0) and
+both still `ready` afterwards.
 
 Two defects were left by that run and are now fixed, both in `../termux-app`
 (uncommitted there). They were found by instrumenting the path instead of
@@ -2298,9 +3199,14 @@ would make it true, so the gap is specific rather than "UI work"):
   the module's description and applied its patch to the node the mount issued.
   The same script runs the refusal leg on the same bytes with no style rule for
   `fg` (both flags absent, not only the pin — a themed token is a rule that
-  resolves): the mount is refused `LFI-7140` and no `ui_mount` is printed. The
-  lowering arms this needed (the span/cast embeds, `au_ring_page()`, and the
-  `rem`/unsigned-division symbols) are pinned in the same L10 gate check.
+  resolves): the mount is refused `LFI-7140` and no `ui_mount` is printed. A
+  second refusal leg runs `examples/lfi-ring/RingFrameBadPatch.aum` (entry
+  `badMain`): it pushes a valid description and a patch for node 11, which the
+  mount never issues, and the host refuses the whole drain with `LFI-7141` —
+  no `ui_mount` and no `ui_patch` is reported, so even the description ahead of
+  the bad patch is not applied. The lowering arms this needed (the span/cast
+  embeds, `au_ring_page()`, and the `rem`/unsigned-division symbols) are pinned
+  in the same L10 gate check.
 - **C. The renderer.** gpui-mobile / ratex / Bevy / smithay adapters are the host
   repository's work, not this plan's, and nothing here measures them. If a
   retained-tree crate is ever adopted it enters at this stage, vendored at a
@@ -2833,7 +3739,16 @@ refuses — and neither plan claims the other's evidence.
    fuel counter bounds a loop by aborting, so `AVM_FUEL_BUDGET` is neither
    threaded nor hashed here. `AVM_LFI_BTI`/`AVM_LFI_PINNED_REG` are
    mapped-code properties applied after the `--emit-cps-only` artifact exists,
-   so they are not part of its key.
+   so they are not part of its key. The gate pins the wiring — the struct, the
+   two switches, the scrubbed and re-added variables, the policy fields, the
+   cache schema and both test names — as
+   `LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)`.
+   The same pin holds the document half: `umbrella/src/project.rs` parses the
+   strict `[compile]` block (unknown fields refused by section, an empty or
+   separator-bearing policy name refused), `Project::hardening` maps it to one
+   `Hardening` with omitted policy fields taken from `Hardening::none()`'s
+   ambient reads, and `main.rs` uses that one value for the cache key and the
+   compile. The four `project.rs` tests are pinned by name.
 4. **Memory-model boundary with host `cap-std` & adapter handles (`avm-adapter-rt`):**
    Under L6, `au_alloc`/`au_calloc` bump-allocate in `[arena_base, arena_base + arena_len)`
    with **`au_free` as a no-op** (`LFI-6001` on exhaustion). Host `cap-std`
@@ -2917,10 +3832,14 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
 ## 5. Open decisions
 
 1. L3: **answered** — `--lfi-sandbox` is now an explicit compiler CLI flag and
-   `[limits] sandbox = true` is mandatory on hosted compiles (L3). Remaining
-   Umbrella integration seam: threading `--lfi-sandbox` explicitly through
-   `umbrella/src/frontend.rs` and keying LFI flags in `umbrella/src/cache.rs`
-   (§2c).
+   `[limits] sandbox = true` is mandatory on hosted compiles (L3). The Umbrella
+   seam is landed too (§2c item 3): `umbrella/src/frontend.rs` takes the
+   posture as `Hardening`, passes `--lfi-sandbox`/`--pkg-totality=true` only
+   when asked, scrubs the ambient `AVM_LFI_SANDBOX`/`AVM_FUEL_BUDGET` and
+   carries `AVM_LFI_ALLOW`/`DENY` as data, and `umbrella/src/cache.rs`
+   (`umbrella.frontend-cache/2`) keys the switches and the policy pair; the
+   gate pins this wiring as
+   `LFI: the umbrella front-end passes the hardening posture and keys it in the cache (§2c)`.
 2. L5: **answered & implemented** — `enable_pinned_reg` (`x21`) plus `x18`
    exclusion on Cranelift 0.138, `enter_jit` / `pinned_entry_call`, and
    `sandbox_clamp_addr` reading `get_pinned_reg()` are landed in L5.

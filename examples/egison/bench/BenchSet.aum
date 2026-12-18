@@ -9,10 +9,6 @@ import Egison.Core (
     Target,
     Pair,
     PairOf,
-    Verdict,
-    Found,
-    Done,
-    Limit,
     BreadthFirst,
     ChecksumOf,
     allocate,
@@ -24,7 +20,9 @@ import Egison.Rules.SetPairs (
     foldRows,
     StreamCursor,
     startStream,
-    advanceStream,
+    advanceStreamRow,
+    streamRowLeft,
+    streamRowRight,
     finishStream
 );
 
@@ -100,16 +98,15 @@ module body Example.EgisonBenchSet is
         var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
         var total: Int64 := 0;
         var steps: Index := 0;
-        while steps < rows do
-            let verdict: Verdict := advanceStream(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    total := foldStreamRow(total, left, right);
-                when Done do
-                    skip;
-                when Limit(code: Int64) do
-                    skip;
-            end case;
+        var running: Bool := true;
+        while running and (steps < rows) do
+            if advanceStreamRow(&!cursor) then
+                let left: Int64 := streamRowLeft(&!cursor);
+                let right: Int64 := streamRowRight(&!cursor);
+                total := foldStreamRow(total, left, right);
+            else
+                running := false;
+            end if;
             steps := steps + 1;
         end while;
         finishStream(cursor);

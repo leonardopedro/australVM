@@ -1,0 +1,70 @@
+-- RingFrameBadPatch — L10 stage B negative leg: a patch for a node the host
+-- did not issue.
+--
+-- The mount boundary says a patch may name only a node id the mount issued
+-- (`LFI-7141`). `tests/ui.rs` covers that on the host side; this module covers
+-- it through the JIT path: it pushes a valid description and then a patch for
+-- node 11, which the mount never issues (it numbers `panel` 0 and `label` 1).
+-- Both pushes succeed, so the refusal the run reports is the host's
+-- `LFI-7141` on the frame, not the module's own writer.
+pragma Unsafe_Module;
+
+import Austral.Memory (
+    Address,
+    Pointer,
+    load,
+    nullCheck,
+    positiveOffset
+);
+
+import Ring (
+    Ring, attachRing, detachRing, pushDescribe, pushPatch
+);
+
+module body Example.RingFrameBadPatch is
+    constant byte_base: Int64 := 256;
+    -- The id `RingFrameDemo`'s own page uses; the host's mount issues 0 and 1.
+    constant bad_node: Int64 := 11;
+
+    function getU8(page: Pointer[Nat8], at: Int64): Int64 is
+        let off: Index := @embed(Index, "(size_t)($1)", at);
+        return @embed(Int64, "(int64_t)($1)", load(positiveOffset(page, off)));
+    end;
+
+    function getU32(page: Pointer[Nat8], at: Int64): Int64 is
+        let b0: Int64 := getU8(page, at);
+        let b1: Int64 := getU8(page, at + 1);
+        let b2: Int64 := getU8(page, at + 2);
+        let b3: Int64 := getU8(page, at + 3);
+        let low: Int64 := b0 + (b1 * byte_base);
+        let high: Int64 := b2 + (b3 * byte_base);
+        return low + (high * 65536);
+    end;
+
+    function badMain(): ExitCode is
+        let host_base: Int64 := @embed(Int64, "au_ring_page()");
+        if host_base = 0 then
+            return ExitFailure();
+        end if;
+        let host_addr: Address[Nat8] := @embed(Address[Nat8], "(size_t)($1)", host_base);
+        case nullCheck(host_addr) of
+            when Some(value: Pointer[Nat8]) do
+                let host_page: Pointer[Nat8] := value;
+                let host_slots: Int64 := getU32(host_page, 24);
+                let host_slot_bytes: Int64 := getU32(host_page, 32);
+                let host_generation: Int64 := getU32(host_page, 40);
+                var host_ring: Ring := attachRing(host_addr, host_slots, host_slot_bytes, host_generation);
+                let describe_code: Int64 := pushDescribe(&!host_ring, "panel", "fg", 3, "label");
+                let patch_code: Int64 := pushPatch(&!host_ring, bad_node, "fg", 4);
+                let returned: Int64 := detachRing(host_ring);
+                let codes_ok: Bool := (describe_code = 0) and (patch_code = 0);
+                if codes_ok and (returned = host_generation) then
+                    return ExitSuccess();
+                else
+                    return ExitFailure();
+                end if;
+            when None do
+                return ExitFailure();
+        end case;
+    end;
+end module body.

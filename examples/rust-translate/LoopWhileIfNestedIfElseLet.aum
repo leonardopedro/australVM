@@ -1,0 +1,22 @@
+module body LoopWhileIfNestedIfElseLet is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 5 do
+            if i > 3 then
+                if n > 1 then
+                    total := total + n;
+                else
+                    let lo: Int64 := n + 2;
+                    total := total + lo;
+                end if;
+            else
+                total := total + 1;
+            end if;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4);
+    end;
+end module body.

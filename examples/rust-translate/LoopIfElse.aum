@@ -1,0 +1,17 @@
+module body LoopIfElse is
+    function sum_to(n: Int64): Int64 is
+        var total: Int64 := 0;
+        for i from 0 to 9 do
+            if i > 5 then
+                total := total + n;
+            else
+                total := total + 1;
+            end if;
+        end for;
+        return total;
+    end;
+
+    function main(): Int64 is
+        return sum_to(4);
+    end;
+end module body.

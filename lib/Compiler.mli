@@ -77,6 +77,10 @@ val emit_adapters_path : string option ref
 (** avm-pkg: run the package totality pass on every compiled module. *)
 val pkg_totality : bool ref
 
+(** PLAN_egison.md E6: specialize the generated Egison rule modules' trivial
+    field accessors at call sites. Off by default. *)
+val egison_specialize : bool ref
+
 (** avm-pkg: export each compiled module's `Derivation` constants to this
     plan JSON path (merging with an existing file). *)
 val emit_derivations_path : string option ref
