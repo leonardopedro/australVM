@@ -11,12 +11,15 @@ this tool states them as instances of the ledger's clauses for `mm0-rs`/`mm0-c`.
 Input: one rows JSON per module, written by `HardwareBoundsGate` when
 `AUSTRAL_REFINEMENT_ROWS` names the file (`AUSTRAL_COMPILER_ARENA` is the
 host's declared `CompilerArena`). The rows are figures that walk already
-computed — the static tiles with their byte spans (P3) and the compiler arena
-the plan charges (P6) — not a second reading of the AST:
+computed — the static tiles with their byte spans (P3), the compiler arena
+the plan charges (P6), and the per-buffer ceilings P3 already fixes (one per
+buffer, equal to the span's extent, for UL6's transfer plan) — not a second
+reading of the AST:
 
     { "module": "...", "lane": "emit",
       "spans": [{"clause": "P3", "tile": "reg t", "dtype": "f64", "index": 0,
                  "size": 8, "off": 0, "extent": 32}, ...],
+      "ceilings": [{"clause": "P3", "buffer": "reg t", "ceiling": 32}],
       "arena": {"clause": "P6", "pass": "emit", "bytes": 288, "cap": 4096},
       "releases": [{"clause": "P2", "value": "M.f outcome",
                     "release": "rs_maybe__free", "edges": 1, "settled": true}],
@@ -113,6 +116,51 @@ def check_span(span: dict) -> None:
         raise RowError(
             f"{span['tile']}[{span['index']}]: [{off}, {off + size}) leaves the extent "
             f"{extent}")
+
+
+def check_ceilings(spans: list, ceilings: list) -> None:
+    """The per-buffer ceilings are the extents of the P3 span rows.
+
+    UL6's transfer certificate spends one ceiling per edge and buffer. The
+    producer fills that ceiling from the `off + size <= extent` rows it already
+    reports, so a buffer's ceiling has to be its row extent: a ceiling that
+    disagrees with its span, names no buffer, or omits a buffer the spans
+    placed is refused here.
+    """
+    if not isinstance(ceilings, list):
+        raise RowError(f"`ceilings` is {ceilings!r}, not a list")
+    expected = {}
+    for span in spans:
+        tile, extent = span["tile"], span["extent"]
+        if tile in expected and expected[tile] != extent:
+            raise RowError(
+                f"{tile}: spans report both extent {expected[tile]} and {extent}; "
+                "one buffer has one ceiling")
+        expected[tile] = extent
+    seen = set()
+    for ceiling in ceilings:
+        if not isinstance(ceiling, dict):
+            raise RowError(f"ceiling row is not an object: {ceiling!r}")
+        for key in ("buffer", "ceiling"):
+            if key not in ceiling:
+                raise RowError(f"ceiling row is missing `{key}`: {ceiling}")
+        tile, value = ceiling["buffer"], ceiling["ceiling"]
+        if not isinstance(tile, str) or not tile:
+            raise RowError(f"ceiling row names no buffer: {ceiling}")
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise RowError(f"{tile}: ceiling {value!r} is not an integer")
+        if tile in seen:
+            raise RowError(f"{tile}: more than one ceiling row")
+        if tile not in expected:
+            raise RowError(f"{tile}: ceiling row names a buffer with no span row")
+        if value != expected[tile]:
+            raise RowError(
+                f"{tile}: ceiling {value} disagrees with its span extent "
+                f"{expected[tile]}")
+        seen.add(tile)
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise RowError(f"span(s) for {missing} have no per-buffer ceiling row")
 
 
 def check_arena(arena: dict) -> None:
@@ -461,8 +509,11 @@ def check_coverage(rows: dict) -> None:
 
 def load(rows_path: pathlib.Path) -> dict:
     rows = json.loads(rows_path.read_text())
-    for span in rows.get("spans", []):
+    spans = rows.get("spans", [])
+    for span in spans:
         check_span(span)
+    if spans or "ceilings" in rows:
+        check_ceilings(spans, rows.get("ceilings"))
     for loop in rows.get("loops", []):
         check_loop(loop)
     for release in rows.get("releases", []):
@@ -826,6 +877,18 @@ def selftest() -> int:
     """The ground edge must refuse each way a row can be wrong."""
     good = {"tile": "reg t", "dtype": "f64", "index": 1, "size": 8, "off": 8, "extent": 32}
     check_span(good)
+    ceiling_good = [{"clause": "P3", "buffer": "reg t", "ceiling": 32}]
+    check_ceilings([good], ceiling_good)
+    ceiling_cases = {
+        "a ceiling that disagrees with its span extent":
+            [{"clause": "P3", "buffer": "reg t", "ceiling": 40}],
+        "a ceiling for a buffer with no span":
+            [{"clause": "P3", "buffer": "reg other", "ceiling": 32}],
+        "a missing buffer ceiling": [],
+        "a duplicate buffer ceiling": ceiling_good + ceiling_good,
+        "a non-integer ceiling":
+            [{"clause": "P3", "buffer": "reg t", "ceiling": "32"}],
+    }
     span_cases = {
         "a span that leaves its extent": {**good, "off": 32},
         "an off that is not index*size": {**good, "off": 16},
@@ -855,6 +918,12 @@ def selftest() -> int:
     for what, span in span_cases.items():
         try:
             check_span(span)
+            print(f"[FAIL] selftest: the ground edge accepted {what}")
+        except RowError:
+            refused += 1
+    for what, ceilings in ceiling_cases.items():
+        try:
+            check_ceilings([good], ceilings)
             print(f"[FAIL] selftest: the ground edge accepted {what}")
         except RowError:
             refused += 1
@@ -1033,8 +1102,8 @@ def selftest() -> int:
             print(f"[FAIL] selftest: the completeness check accepted {what}")
         except RowError:
             refused += 1
-    expected = (len(span_cases) + len(arena_cases) + len(loop_cases)
-                + len(loop_sym_cases)
+    expected = (len(span_cases) + len(ceiling_cases) + len(arena_cases)
+                + len(loop_cases) + len(loop_sym_cases)
                 + len(release_cases) + len(erasure_cases) + len(enclosure_cases)
                 + len(coverage_cases))
     if refused != expected:

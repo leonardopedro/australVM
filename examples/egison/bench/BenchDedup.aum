@@ -7,11 +7,15 @@
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 pragma Unsafe_Module;
 
+import Austral.Memory (
+    Address,
+    Pointer
+);
 import Egison.Core (
     Target,
     allocate,
     put,
-    get,
+    addressOf,
     release
 );
 import Egison.Rules.ListPairs (
@@ -48,24 +52,15 @@ module body Example.EgisonBenchDedup is
         return @embed(Index, "$1", value);
     end;
 
-    --- Note the canonical pair's first occurrence and answer 1, or answer 0
-    --- when it was already seen.
-    function firstSeen(seen: Target, key: Int64): Int64 is
-        let slot: Index := asIndex(key);
-        if get(seen, slot) = 0 then
-            put(seen, slot, 1 : Int64);
-            return 1 : Int64;
-        else
-            return 0 : Int64;
-        end if;
-    end;
-
     function dedup(count: Index, modulus: Int64, capacity: Index): Int64 is
         var target: Target := repeated(count, modulus);
         var seen: Target := allocate(capacity);
+        let seenBase: Address[Int64] := addressOf(seen);
+        var seenWritable: Address[Int64] := seenBase;
+        let seenReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", seenBase);
         var i: Index := 0;
         while i < capacity do
-            put(seen, i, 0 : Int64);
+            seenWritable[i] := 0 : Int64;
             i := i + 1;
         end while;
         var cursor: Cursor := start(target, count);
@@ -81,7 +76,11 @@ module body Example.EgisonBenchDedup is
             else
                 skip;
             end if;
-            if firstSeen(seen, (low * modulus) + high) = 1 then
+            --- The old `firstSeen` helper is inlined here to avoid one
+            --- call per row; it marks a new pair and lets it update `total`.
+            let slot: Index := asIndex((low * modulus) + high);
+            if seenReadable[slot] = 0 then
+                seenWritable[slot] := 1 : Int64;
                 total := total * 131;
                 total := total - ((total / 1000000007) * 1000000007);
                 total := total + ((low * 31) + high);

@@ -18,11 +18,14 @@ script is what makes the certificate mean something:
     may name an edge the file does not declare. The two halves cannot drift —
     an edge nobody certified and a certificate leaning on nothing are both
     refused;
-  * mutates the placement-plan premises, the edge definition and the proof
-    terms, and requires mm0-c or mm0-rs to refuse each mutation. The bound is
-    two plan facts (the plan placed the lowering's image; its ceiling is inside
-    the model's bound), so neither a weakened ceiling nor a plan premise taken
-    at the source word can be smuggled in;
+  * mutates the placement-plan premises, the per-edge/per-buffer ceilings, the
+    live-cell domain, the edge definition and the proof terms, and requires
+    mm0-c or mm0-rs to refuse each mutation. The bound is two plan facts per
+    edge and buffer (the plan placed the lowering's image in that buffer; that
+    edge and buffer's ceiling is inside the model's bound), so neither a
+    weakened ceiling, a ceiling borrowed from the other edge or another
+    buffer, a live-cell domain taken at the source word nor a plan premise
+    taken at the source word can be smuggled in;
   * runs a finite control showing both that the transfer holds on measured
     words and that its bound premise is load-bearing.
 
@@ -183,8 +186,8 @@ def main() -> int:
             ok = refused(
                 "UL6: an unrelated premise in place of the plan's ceiling is refused",
                 spec.read_text().replace(
-                    "(hceil: $ ule plan_ceiling u100 $)",
-                    "(hceil: $ ueq plan_ceiling u100 $)",
+                    "(hceil: $ ule (plan_ceiling_cpu b) u100 $)",
+                    "(hceil: $ ueq (plan_ceiling_cpu b) u100 $)",
                     1,
                 ),
                 None,
@@ -195,8 +198,8 @@ def main() -> int:
             ok = refused(
                 "UL6: a plan ceiling outside the admitted model is refused",
                 spec.read_text().replace(
-                    "(hceil: $ ule plan_ceiling u100 $)",
-                    "(hceil: $ ule plan_ceiling u101 $)",
+                    "(hceil: $ ule (plan_ceiling_cpu b) u100 $)",
+                    "(hceil: $ ule (plan_ceiling_cpu b) u101 $)",
                     1,
                 ),
                 None,
@@ -208,8 +211,50 @@ def main() -> int:
             ok = refused(
                 "UL6: a plan premise about the source word, not the image, is refused",
                 spec.read_text().replace(
-                    "(hplan: $ plan_places (cpu_admit src) $)",
-                    "(hplan: $ plan_places src $)",
+                    "(hplan: $ plan_places_cpu b (cpu_admit src) $)",
+                    "(hplan: $ plan_places_cpu b src $)",
+                    1,
+                ),
+                None,
+            )
+        # 2c. A ceiling borrowed from the other edge: the GPU theorem spends
+        #     the GPU plan's ceiling, not the CPU plan's.
+        if ok:
+            ok = refused(
+                "UL6: a ceiling borrowed from the other edge is refused",
+                spec.read_text().replace(
+                    "theorem gpu_transfer_hi (b src tgt: u32)\n"
+                    "    (hplan: $ plan_places_gpu b (gpu_admit src) $)\n"
+                    "    (hceil: $ ule (plan_ceiling_gpu b) u100 $)",
+                    "theorem gpu_transfer_hi (b src tgt: u32)\n"
+                    "    (hplan: $ plan_places_gpu b (gpu_admit src) $)\n"
+                    "    (hceil: $ ule (plan_ceiling_cpu b) u100 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2d. A ceiling taken for a different buffer: the plan premise and the
+        #     ceiling premise must name the same buffer, not just the same edge.
+        if ok:
+            ok = refused(
+                "UL6: a ceiling for another buffer is refused",
+                spec.read_text().replace(
+                    "(hceil: $ ule (plan_ceiling_cpu b) u100 $)",
+                    "(hceil: $ ule (plan_ceiling_cpu (plan_ceiling_cpu b)) u100 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2e. The live-cell domain taken at the source word: the plan's live
+        #     domain is about the admitted image, not the unlowered cell.
+        if ok:
+            ok = refused(
+                "UL6: a live-cell domain at the source word is refused",
+                spec.read_text().replace(
+                    "def plan_live_cpu (m: Mem) (b i: u32): Prop =\n"
+                    "  $ plan_places_cpu b (cpu_admit (mget m i)) $;",
+                    "def plan_live_cpu (m: Mem) (b i: u32): Prop =\n"
+                    "  $ plan_places_cpu b (mget m i) $;",
                     1,
                 ),
                 None,

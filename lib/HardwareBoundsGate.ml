@@ -356,8 +356,9 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
    and `scripts/refinement-ledger-rows` turns into an instance mm0-c re-checks.
 
    This is the P3/P6 producer: it reports what this walk already computed — the
-   static tiles and their byte spans, and the compiler arena the plan charges —
-   rather than a second reading of the AST. The rows are read back out of
+   static tiles with their byte spans and per-buffer ceilings (the span extent,
+   for UL6's transfer plan), and the compiler arena the plan charges — rather
+   than a second reading of the AST. The rows are read back out of
    {!plan_json}, so the certificate and the plan cannot disagree about a tile.
 
    `compiler_arena` is the host's declared `CompilerArena`, the ceiling
@@ -410,6 +411,24 @@ let refinement_rows_json ?compiler_arena ?step_max ?stack_max (mono: mono_module
           tiles
     | _ -> []
   in
+  let ceilings =
+    let seen = Hashtbl.create 8 in
+    List.filter_map
+      (fun span ->
+        match span with
+        | `Assoc fields -> (
+            match List.assoc_opt "tile" fields, List.assoc_opt "extent" fields with
+            | Some (`String tile), Some (`Int extent) when not (Hashtbl.mem seen tile) ->
+                Hashtbl.add seen tile ();
+                Some
+                  (`Assoc
+                    [ ("clause", `String "P3");
+                      ("buffer", `String tile);
+                      ("ceiling", `Int extent) ])
+            | _ -> None)
+        | _ -> None)
+      spans
+  in
   let lane = match placement "lane" with Some (`String l) -> l | _ -> "emit" in
   let arena = match placement "arena_bytes" with Some (`Int n) -> n | _ -> 0 in
   let steps = match placement "steps" with Some (`Int n) -> n | _ -> 0 in
@@ -423,24 +442,25 @@ let refinement_rows_json ?compiler_arena ?step_max ?stack_max (mono: mono_module
     match placement "step_loops" with Some (`List loops) -> `Int (List.length loops) | _ -> `Int 0
   in
   `Assoc
-    [ ("module", (match placement "module" with Some v -> v | None -> `String ""));
-      ("lane", `String lane);
-      ("mono_loops", mono_loops);
-      ("spans", `List spans);
-      ( "arena",
-        `Assoc
-          [ ("clause", `String "P6");
-            ("pass", `String lane);
-            ("bytes", `Int arena);
-            ( "cap",
-              match compiler_arena with Some cap -> `Int cap | None -> `Null );
-            ("steps", `Int steps);
-            (* `step_max`/`stack_max` are host figures like the arena; absent
-               means the host declared none, and the row says `null` rather
-               than inventing a budget. *)
-            ("step_max", match step_max with Some b -> `Int b | None -> `Null);
-            ("depth", `Int depth);
-            ("stack_max", match stack_max with Some b -> `Int b | None -> `Null) ] ) ]
+    ([ ("module", (match placement "module" with Some v -> v | None -> `String ""));
+       ("lane", `String lane);
+       ("mono_loops", mono_loops);
+       ("spans", `List spans) ]
+     @ (if ceilings = [] then [] else [ ("ceilings", `List ceilings) ])
+     @ [ ( "arena",
+           `Assoc
+             [ ("clause", `String "P6");
+               ("pass", `String lane);
+               ("bytes", `Int arena);
+               ( "cap",
+                 match compiler_arena with Some cap -> `Int cap | None -> `Null );
+               ("steps", `Int steps);
+               (* `step_max`/`stack_max` are host figures like the arena; absent
+                  means the host declared none, and the row says `null` rather
+                  than inventing a budget. *)
+               ("step_max", match step_max with Some b -> `Int b | None -> `Null);
+               ("depth", `Int depth);
+               ("stack_max", match stack_max with Some b -> `Int b | None -> `Null) ] ) ])
 
 (* The host's declared P6 ceilings. All three are host figures, so an absent
    one leaves `null` rather than a default: `scripts/refinement-ledger-rows`

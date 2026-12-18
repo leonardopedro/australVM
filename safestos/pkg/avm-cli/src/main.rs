@@ -951,6 +951,67 @@ fn single_component(name: &str) -> Result<String, String> {
     }
 }
 
+/// Every `/data/data/<application id>` root named in a file's bytes.
+fn named_app_private_roots(bytes: &[u8]) -> Vec<String> {
+    const NEEDLE: &[u8] = b"/data/data/";
+    let mut roots = Vec::new();
+    let mut cursor = 0usize;
+    while cursor + NEEDLE.len() <= bytes.len() {
+        let Some(offset) = bytes[cursor..]
+            .windows(NEEDLE.len())
+            .position(|window| window == NEEDLE)
+        else {
+            break;
+        };
+        let root_start = cursor + offset;
+        let id_start = root_start + NEEDLE.len();
+        let id_end = bytes[id_start..]
+            .iter()
+            .position(|byte| !(byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'.'))
+            .map(|length| id_start + length)
+            .unwrap_or(bytes.len());
+        if id_end > id_start {
+            roots.push(String::from_utf8_lossy(&bytes[root_start..id_end]).into_owned());
+        }
+        cursor = id_end.max(root_start + 1);
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn check_pinned_prefix(
+    name: &str,
+    prefix: &Path,
+    prefix_mode: &str,
+    roots: &[String],
+) -> Result<(), String> {
+    if roots.is_empty() {
+        if prefix_mode == "pinned" {
+            return Err(format!(
+                "{name}: prefix_mode is pinned, but the package names no /data/data/<id> root"
+            ));
+        }
+        return Ok(());
+    }
+    let Some(install_root) = elf_audit::app_private_root(prefix) else {
+        return Err(format!(
+            "{name}: pinned package names `{}`, which install prefix `{}` cannot reach",
+            roots[0],
+            prefix.display()
+        ));
+    };
+    for root in roots {
+        if install_root.as_path() != Path::new(root) {
+            return Err(format!(
+                "{name}: pinned package names `{root}`, which does not match install root `{}`",
+                install_root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `install` for a canonical package archive (§3.2): unpack into a staging
 /// slot beside its destination, verify the archive's own inventory, audit the
 /// ELF images for the profile, expand the placeholders on the projected copy,
@@ -989,6 +1050,7 @@ fn install_package(
     // The archive's inventory is the authority: a file that does not match
     // its recorded digest is a corrupt or substituted package, and the
     // staging directory is discarded rather than projected.
+    let mut pinned_roots = Vec::new();
     for file in &stored.files {
         let path = staging.join(&file.path);
         let bytes = std::fs::read(&path).map_err(|e| {
@@ -1012,7 +1074,11 @@ fn install_package(
                 file.path
             ));
         }
+        pinned_roots.extend(named_app_private_roots(&bytes));
     }
+    pinned_roots.sort();
+    pinned_roots.dedup();
+    check_pinned_prefix(name, prefix, &stored.prefix_mode, &pinned_roots)?;
 
     // Every image must satisfy the profile for the role it actually has, so
     // a package shipping a 4 KiB-aligned arm64 binary is refused here rather
@@ -9063,6 +9129,73 @@ cp '{plan}' "$PLAN"
         // A second removal has nothing to remove, and says which names exist.
         let error = cmd_remove(&ts.ctx, &["hello".to_string()]).unwrap_err();
         assert!(error.contains("not installed"), "{error}");
+    }
+
+    /// A pinned package names the app-private root it was built for; installing
+    /// it under another prefix, or under a host path, is refused before the
+    /// slot is written. §3.2 / gate G3.
+    #[test]
+    fn a_pinned_package_refuses_a_mismatching_install_prefix() {
+        let ts = TempStore::new();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tree.path().join("etc")).unwrap();
+        std::fs::write(
+            tree.path().join("etc/tool.conf"),
+            b"prefix=/data/data/com.example/files/usr\n",
+        )
+        .unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: "pinned".into(),
+                upstream_ver: "1".into(),
+                prefix_mode: String::new(),
+                store_dirname: "dir-pinned".into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(meta.prefix_mode, "pinned");
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        let id = store_file(&ts.ctx, &archive, "pinned", "1");
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("/data/data/com.example"), "{error}");
+        assert!(error.contains("cannot reach"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-pinned").exists());
+
+        // Metadata that hides the root does not bypass the content check.
+        let mut hidden = meta.clone();
+        hidden.prefix_mode = "relocatable".into();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &hidden).unwrap();
+        let id = store_file(&ts.ctx, &archive, "pinned", "2");
+        let error = cmd_install(&ts.ctx, std::slice::from_ref(&id)).unwrap_err();
+        assert!(error.contains("/data/data/com.example"), "{error}");
+
+        assert!(check_pinned_prefix(
+            "pinned",
+            Path::new("/data/data/com.example/files"),
+            "pinned",
+            &["/data/data/com.example".to_string()],
+        )
+        .is_ok());
+        assert!(check_pinned_prefix(
+            "pinned",
+            Path::new("/data/data/app.suzuri/files"),
+            "pinned",
+            &["/data/data/com.example".to_string()],
+        )
+        .is_err());
+        assert!(check_pinned_prefix(
+            "pinned",
+            Path::new("/data/data/com.example/files"),
+            "pinned",
+            &[],
+        )
+        .is_err());
     }
 
     /// One package archive holding `bin/<leaf>`, under the slot `dir`.

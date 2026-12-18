@@ -62,6 +62,9 @@ rather than inventing a bound.
     {"clause": "P3", "tile": "reg t", "dtype": "f64", "index": 0,
      "size": 8, "off": 0, "extent": 32}
   ],
+  "ceilings": [
+    {"clause": "P3", "buffer": "reg t", "ceiling": 32}
+  ],
   "loops": [
     {"clause": "P1", "loop": "LoopRows.countTen i", "from": 0, "to": 10,
      "iterations": 11, "measure": 12, "step_max": 1024},
@@ -101,6 +104,11 @@ rather than inventing a bound.
 
 * `spans` — one row per constant index of a `reg` tile (`RegTile` recognized the
   tile; `off = index * size`, `extent = len * size`).
+* `ceilings` — one row per buffer with a span, when there is at least one:
+  `buffer` is the tile name and `ceiling` is that buffer's `extent`. It is the
+  producer's per-buffer figure for UL6's `plan_ceiling_<edge> b`; the script
+  refuses a ceiling that disagrees with its span, names no buffer, or omits a
+  buffer the spans placed.
 * `loops` — one row per `while` whose count has a form. With two literal
   endpoints the row is numeric: `iterations` is `B - A + 1`, `measure` is one
   more (one iteration spends one unit of it, the premise
@@ -192,8 +200,9 @@ rather than inventing a bound.
   so is a *reported* group the coverage leaves out — including one reported
   empty: `"loops": []` with no loop denominator says nothing about what the
   walk saw, so the script cannot tell "there were none" from "the walk never
-  ran". `spans`/`arena` carry no denominator (their length is the population),
-  which is why a plan-only document may still have an empty `coverage`.
+  ran".   `spans`/`ceilings`/`arena` carry no denominator (their length is the population,
+  and the ceiling list is checked against the spans), which is why a plan-only
+  document may still have an empty `coverage`.
 * `enclosures` — one row per `§6` range declaration the Liquid leg makes for a
   contracted function's machine-int operation. `lo`/`hi` are the result type's
   declared bounds, written as **decimal strings** because `Int64`'s lower bound
@@ -218,6 +227,7 @@ committed P5 row's `origin` against it; `verify-invariants` runs both.
 
 The comparisons are decided by `scripts/refinement-ledger-rows` before it emits
 anything: `off + size <= extent`, `off % size == 0`, `off == index * size`,
+each buffer's `ceiling` equals its span `extent`,
 `bytes <= cap`, `steps <= step_max` and `depth <= stack_max` (each pair only
 when its ceiling exists, and a negative figure is refused either way), for a
 loop `iterations >= 0`,

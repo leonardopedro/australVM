@@ -490,6 +490,10 @@ let test_the_refinement_rows_report_the_tile _ =
   assert_bool json (contains json "\"tile\":\"reg t\"");
   assert_bool json (contains json "\"off\":24");
   assert_bool json (contains json "\"extent\":32");
+  (* One per-buffer ceiling from the P3 span extent, for UL6's transfer plan. *)
+  assert_bool json
+    (contains json
+       "\"ceilings\":[{\"clause\":\"P3\",\"buffer\":\"reg t\",\"ceiling\":32}]");
   (* P6's three figures are the plan's own: the arena the walk charges, the
      steps it took and the depth it recursed to, each against the host's
      declared ceiling. *)

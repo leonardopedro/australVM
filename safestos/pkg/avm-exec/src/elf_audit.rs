@@ -23,7 +23,7 @@
 //! `$ORIGIN/../lib` is the only way to find a library).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const CLASS_32: u8 = 1;
@@ -447,17 +447,24 @@ fn scan_contamination(
 
 /// `/data/data/<application id>` — the root one Android app owns, or `None`
 /// when the prefix is not app-private storage.
-fn app_private_root(prefix: &Path) -> Option<PathBuf> {
-    // `/`, `data`, `data`, `<id>`: the fourth component is the id.
-    let parts: Vec<_> = prefix.components().take(4).collect();
-    if parts.len() < 4 {
-        return None;
+pub fn app_private_root(prefix: &Path) -> Option<PathBuf> {
+    let mut parts = prefix.components();
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(first)),
+            Some(Component::Normal(second)),
+            Some(Component::Normal(application_id)),
+        ) if first == "data" && second == "data" => {
+            Some(PathBuf::from("/data/data").join(application_id))
+        }
+        _ => None,
     }
-    let mut root = PathBuf::new();
-    for part in &parts {
-        root.push(part.as_os_str());
-    }
-    Some(root)
 }
 
 /// The role an image really has, from the facts it carries: something with an

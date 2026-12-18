@@ -1,8 +1,9 @@
 -- PLAN_egison.md's E4: B9b's normal-order scan, ported to the library.
 --
 -- The scan is a list matcher: `_ ++ $x : _ ++ $y : _` over a target whose
--- cells encode `position * 64 + mode + 16 * op` (op: Annihilate = 0,
--- Create = 1), so an op test is a comparison and a mode needs no division. The caller keeps the application-level rewrite (swap the
+-- cells encode `position * 64 + 2 * mode + 32 * op` (op: Annihilate = 0,
+-- Create = 1), so an op test is a comparison and the event code is the code
+-- itself or the code minus 31, with no multiplication. The caller keeps the application-level rewrite (swap the
 -- first violation, and for equal modes delete the pair as a delta term),
 -- which is exactly the split PLAN_egison.md draws between matching and
 -- application transformations.
@@ -110,12 +111,20 @@ module body Example.EgisonFockOrderRunner is
     end;
 
     function modeOf(cell: Int64): Int64 is
-        return codeOf(cell) / 2;
+        let code: Int64 := codeOf(cell);
+        if code >= 32 then
+            return (code - 32) / 2;
+        else
+            return code / 2;
+        end if;
     end;
 
     function opOf(cell: Int64): Int64 is
-        let code: Int64 := codeOf(cell);
-        return code - ((code / 2) * 2);
+        if codeOf(cell) >= 32 then
+            return 1 : Int64;
+        else
+            return 0 : Int64;
+        end if;
     end;
 
     function copyCells(cells: Target, count: Index): Target is
@@ -170,16 +179,15 @@ module body Example.EgisonFockOrderRunner is
             --- itself: no division decodes it, and the two range checks
             --- of the general scan are always true here.
             let leftCode: Int64 := readable[i] - baseCell;
-            --- A code below 16 is Annihilate, at or above 16 is Create,
-            --- and the mode is the code's remainder after removing 16 from
-            --- a Create cell. A Create left cell cannot start a violation,
-            --- so the right cell is not read for it.
-            if leftCode < 16 then
+            --- A code below 32 is Annihilate and at or above 32 is Create;
+            --- the mode is half the code after removing 32 from a Create
+            --- cell. A Create left cell cannot start a violation, so the
+            --- right cell is not read for it. The left mode times ten is
+            --- `leftCode * 5` because the code already doubled the mode.
+            if leftCode < 32 then
                 let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
-                if rightCode >= 16 then
-                    let leftMode: Int64 := leftCode;
-                    let rightMode: Int64 := rightCode - 16;
-                    return ((pos * 100) + (leftMode * 10)) + rightMode;
+                if rightCode >= 32 then
+                    return ((pos * 100) + (leftCode * 5)) + ((rightCode - 32) / 2);
                 else
                     skip;
                 end if;
@@ -303,9 +311,10 @@ module body Example.EgisonFockOrderRunner is
     Fold one terminal term: its coefficient, its codes in position order and
     the 100 separator. Events are batched four per division, including the
     coefficient in the first batch and the separator in the tail. A cell's
-    position is its index, so `cell - index * 64` is its `mode + 16 * op`
-    code; `code >= 16` marks Create, so the event code is `code * 2` for
-    Annihilate and `code * 2 - 31` for Create. No division runs per cell.
+    position is its index, so `cell - index * 64` is its
+    `2 * mode + 32 * op` code; `code >= 32` marks Create, so the event code
+    is the code itself for Annihilate and the code minus 31 for Create. No
+    division runs per cell.
     """
     function foldTerminal(acc: Int64, base: Address[Int64], count: Index): Int64 is
         let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", base);
@@ -321,10 +330,10 @@ module body Example.EgisonFockOrderRunner is
             return out;
         else if count = 1 then
             var v0: Int64 := readable[0];
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
             let w: Int64 := ((v0 + 131) * 131) + 100;
             out := (out * 2248091) + w;
@@ -333,15 +342,15 @@ module body Example.EgisonFockOrderRunner is
         else if count = 2 then
             var v0: Int64 := readable[0];
             var v1: Int64 := readable[1] - 64;
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
-            if v1 >= 16 then
-                v1 := (v1 * 2) - 31;
-            else
-                v1 := v1 * 2;
+            if v1 >= 32 then
+                v1 := v1 - 31;
+                else
+                    skip;
             end if;
             let w: Int64 := ((((v0 + 131) * 131) + v1) * 131) + 100;
             out := (out * 294499921) + w;
@@ -353,20 +362,20 @@ module body Example.EgisonFockOrderRunner is
         var w0: Int64 := readable[0];
         var w1: Int64 := readable[1] - 64;
         var w2: Int64 := readable[2] - 128;
-        if w0 >= 16 then
-            w0 := (w0 * 2) - 31;
-        else
-            w0 := w0 * 2;
+        if w0 >= 32 then
+            w0 := w0 - 31;
+            else
+                skip;
         end if;
-        if w1 >= 16 then
-            w1 := (w1 * 2) - 31;
-        else
-            w1 := w1 * 2;
+        if w1 >= 32 then
+            w1 := w1 - 31;
+            else
+                skip;
         end if;
-        if w2 >= 16 then
-            w2 := (w2 * 2) - 31;
-        else
-            w2 := w2 * 2;
+        if w2 >= 32 then
+            w2 := w2 - 31;
+            else
+                skip;
         end if;
         let prefix: Int64 := ((((w0 + 131) * 131) + w1) * 131) + w2;
         out := (out * 294499921) + prefix;
@@ -379,25 +388,25 @@ module body Example.EgisonFockOrderRunner is
             var v1: Int64 := readable[i + 1] - (shift + 64);
             var v2: Int64 := readable[i + 2] - (shift + 128);
             var v3: Int64 := readable[i + 3] - (shift + 192);
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
-            if v1 >= 16 then
-                v1 := (v1 * 2) - 31;
-            else
-                v1 := v1 * 2;
+            if v1 >= 32 then
+                v1 := v1 - 31;
+                else
+                    skip;
             end if;
-            if v2 >= 16 then
-                v2 := (v2 * 2) - 31;
-            else
-                v2 := v2 * 2;
+            if v2 >= 32 then
+                v2 := v2 - 31;
+                else
+                    skip;
             end if;
-            if v3 >= 16 then
-                v3 := (v3 * 2) - 31;
-            else
-                v3 := v3 * 2;
+            if v3 >= 32 then
+                v3 := v3 - 31;
+                else
+                    skip;
             end if;
             let weight: Int64 := (((((v0 * 131) + v1) * 131) + v2) * 131) + v3;
             out := (out * 294499921) + weight;
@@ -418,10 +427,10 @@ module body Example.EgisonFockOrderRunner is
             end if;
         else if remaining = 1 then
             var v0: Int64 := readable[i] - tail;
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
             let w: Int64 := (v0 * 131) + 100;
             out := (out * 17161) + w;
@@ -429,15 +438,15 @@ module body Example.EgisonFockOrderRunner is
         else if remaining = 2 then
             var v0: Int64 := readable[i] - tail;
             var v1: Int64 := readable[i + 1] - (tail + 64);
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
-            if v1 >= 16 then
-                v1 := (v1 * 2) - 31;
-            else
-                v1 := v1 * 2;
+            if v1 >= 32 then
+                v1 := v1 - 31;
+                else
+                    skip;
             end if;
             let w: Int64 := (((v0 * 131) + v1) * 131) + 100;
             out := (out * 2248091) + w;
@@ -446,20 +455,20 @@ module body Example.EgisonFockOrderRunner is
             var v0: Int64 := readable[i] - tail;
             var v1: Int64 := readable[i + 1] - (tail + 64);
             var v2: Int64 := readable[i + 2] - (tail + 128);
-            if v0 >= 16 then
-                v0 := (v0 * 2) - 31;
-            else
-                v0 := v0 * 2;
+            if v0 >= 32 then
+                v0 := v0 - 31;
+                else
+                    skip;
             end if;
-            if v1 >= 16 then
-                v1 := (v1 * 2) - 31;
-            else
-                v1 := v1 * 2;
+            if v1 >= 32 then
+                v1 := v1 - 31;
+                else
+                    skip;
             end if;
-            if v2 >= 16 then
-                v2 := (v2 * 2) - 31;
-            else
-                v2 := v2 * 2;
+            if v2 >= 32 then
+                v2 := v2 - 31;
+                else
+                    skip;
             end if;
             let w: Int64 := (((((v0 * 131) + v1) * 131) + v2) * 131) + 100;
             out := (out * 294499921) + w;
@@ -478,12 +487,12 @@ module body Example.EgisonFockOrderRunner is
         base: Address[Int64],
         count: Index,
         acc: Int64,
-        fromIndex: Index,
-        fromPos: Int64
+        fromIndex: Index
     ): Int64 is
         --- The adjacent scan is inlined here: it already knows the position
-        --- and both modes, so the packed violation format and its two
-        --- divisions per node are not needed on this path.
+        --- and both modes, so the packed violation format and its division
+        --- per node are not needed on this path. Cells hold the plain code
+        --- (`2 * mode + 32 * op`), so no position part is decoded.
         var found: Bool := false;
         var pos: Int64 := 0;
         var m1: Int64 := 0;
@@ -492,22 +501,18 @@ module body Example.EgisonFockOrderRunner is
         var writable: Address[Int64] := base;
         if count >= 2 then
             if fromIndex < (count - 1) then
-                var p: Int64 := fromPos;
-                var baseCell: Int64 := fromPos * 64;
                 var i: Index := fromIndex;
                 let last: Index := count - 1;
-                var leftCode: Int64 := readable[i] - baseCell;
+                var leftCode: Int64 := readable[i];
                 while i < last do
-                    let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
-                    if (leftCode < 16) and (rightCode >= 16) then
+                    let rightCode: Int64 := readable[i + 1];
+                    if (leftCode < 32) and (rightCode >= 32) then
                         found := true;
-                        pos := p;
+                        pos := @embed(Int64, "$1", i);
                         m1 := leftCode;
-                        m2 := rightCode - 16;
+                        m2 := rightCode - 32;
                         i := last;
                     else
-                        p := p + 1;
-                        baseCell := baseCell + 64;
                         i := i + 1;
                         leftCode := rightCode;
                     end if;
@@ -521,7 +526,6 @@ module body Example.EgisonFockOrderRunner is
         if not found then
             var out: Int64 := acc;
             var i: Index := 0;
-            var seen: Int64 := 0;
             --- A two-cell term's events (coefficient, two codes, separator) fit
             --- one batch, and a one- or zero-cell term fits one too, so each does
             --- one division instead of two.
@@ -531,10 +535,10 @@ module body Example.EgisonFockOrderRunner is
                 return out;
             else if count = 1 then
                 var v0: Int64 := readable[0];
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
                 let w: Int64 := ((v0 + 131) * 131) + 100;
                 out := (out * 2248091) + w;
@@ -542,80 +546,154 @@ module body Example.EgisonFockOrderRunner is
                 return out;
             else if count = 2 then
                 var v0: Int64 := readable[0];
-                var v1: Int64 := readable[1] - 64;
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                var v1: Int64 := readable[1];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
-                if v1 >= 16 then
-                    v1 := (v1 * 2) - 31;
-                else
-                    v1 := v1 * 2;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
                 end if;
                 let w: Int64 := ((((v0 + 131) * 131) + v1) * 131) + 100;
                 out := (out * 294499921) + w;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            --- Even terminal counts are the common case; 4 and 6 fit two
+            --- batches without the loop setup and remainder branch.
+            else if count = 4 then
+                var v0: Int64 := readable[0];
+                var v1: Int64 := readable[1];
+                var v2: Int64 := readable[2];
+                var v3: Int64 := readable[3];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
+                end if;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
+                end if;
+                if v2 >= 32 then
+                    v2 := v2 - 31;
+                    else
+                        skip;
+                end if;
+                if v3 >= 32 then
+                    v3 := v3 - 31;
+                    else
+                        skip;
+                end if;
+                let prefix: Int64 := ((((v0 + 131) * 131) + v1) * 131) + v2;
+                out := (out * 294499921) + prefix;
+                out := out - ((out / 1000000007) * 1000000007);
+                let w4: Int64 := (v3 * 131) + 100;
+                out := (out * 17161) + w4;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            else if count = 6 then
+                var v0: Int64 := readable[0];
+                var v1: Int64 := readable[1];
+                var v2: Int64 := readable[2];
+                var v3: Int64 := readable[3];
+                var v4: Int64 := readable[4];
+                var v5: Int64 := readable[5];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
+                end if;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
+                end if;
+                if v2 >= 32 then
+                    v2 := v2 - 31;
+                    else
+                        skip;
+                end if;
+                if v3 >= 32 then
+                    v3 := v3 - 31;
+                    else
+                        skip;
+                end if;
+                if v4 >= 32 then
+                    v4 := v4 - 31;
+                    else
+                        skip;
+                end if;
+                if v5 >= 32 then
+                    v5 := v5 - 31;
+                    else
+                        skip;
+                end if;
+                let prefix: Int64 := ((((v0 + 131) * 131) + v1) * 131) + v2;
+                out := (out * 294499921) + prefix;
+                out := out - ((out / 1000000007) * 1000000007);
+                let w6: Int64 := (((((v3 * 131) + v4) * 131) + v5) * 131) + 100;
+                out := (out * 294499921) + w6;
                 out := out - ((out / 1000000007) * 1000000007);
                 return out;
             else
                 skip;
             end if;
             var w0: Int64 := readable[0];
-            var w1: Int64 := readable[1] - 64;
-            var w2: Int64 := readable[2] - 128;
-            if w0 >= 16 then
-                w0 := (w0 * 2) - 31;
-            else
-                w0 := w0 * 2;
+            var w1: Int64 := readable[1];
+            var w2: Int64 := readable[2];
+            if w0 >= 32 then
+                w0 := w0 - 31;
+                else
+                    skip;
             end if;
-            if w1 >= 16 then
-                w1 := (w1 * 2) - 31;
-            else
-                w1 := w1 * 2;
+            if w1 >= 32 then
+                w1 := w1 - 31;
+                else
+                    skip;
             end if;
-            if w2 >= 16 then
-                w2 := (w2 * 2) - 31;
-            else
-                w2 := w2 * 2;
+            if w2 >= 32 then
+                w2 := w2 - 31;
+                else
+                    skip;
             end if;
             let prefix: Int64 := ((((w0 + 131) * 131) + w1) * 131) + w2;
             out := (out * 294499921) + prefix;
             out := out - ((out / 1000000007) * 1000000007);
             i := 3 : Index;
-            seen := 3 : Int64;
             while (i + 4) <= count do
-                let shift: Int64 := seen * 64;
-                var v0: Int64 := readable[i] - shift;
-                var v1: Int64 := readable[i + 1] - (shift + 64);
-                var v2: Int64 := readable[i + 2] - (shift + 128);
-                var v3: Int64 := readable[i + 3] - (shift + 192);
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                var v0: Int64 := readable[i];
+                var v1: Int64 := readable[i + 1];
+                var v2: Int64 := readable[i + 2];
+                var v3: Int64 := readable[i + 3];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
-                if v1 >= 16 then
-                    v1 := (v1 * 2) - 31;
-                else
-                    v1 := v1 * 2;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
                 end if;
-                if v2 >= 16 then
-                    v2 := (v2 * 2) - 31;
-                else
-                    v2 := v2 * 2;
+                if v2 >= 32 then
+                    v2 := v2 - 31;
+                    else
+                        skip;
                 end if;
-                if v3 >= 16 then
-                    v3 := (v3 * 2) - 31;
-                else
-                    v3 := v3 * 2;
+                if v3 >= 32 then
+                    v3 := v3 - 31;
+                    else
+                        skip;
                 end if;
                 let weight: Int64 := (((((v0 * 131) + v1) * 131) + v2) * 131) + v3;
                 out := (out * 294499921) + weight;
                 out := out - ((out / 1000000007) * 1000000007);
-                seen := seen + 4;
                 i := i + 4;
             end while;
-            let tail: Int64 := seen * 64;
             let remaining: Index := count - i;
             if remaining = 0 then
                 out := out * 131;
@@ -627,49 +705,49 @@ module body Example.EgisonFockOrderRunner is
                     skip;
                 end if;
             else if remaining = 1 then
-                var v0: Int64 := readable[i] - tail;
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                var v0: Int64 := readable[i];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
                 let w: Int64 := (v0 * 131) + 100;
                 out := (out * 17161) + w;
                 out := out - ((out / 1000000007) * 1000000007);
             else if remaining = 2 then
-                var v0: Int64 := readable[i] - tail;
-                var v1: Int64 := readable[i + 1] - (tail + 64);
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                var v0: Int64 := readable[i];
+                var v1: Int64 := readable[i + 1];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
-                if v1 >= 16 then
-                    v1 := (v1 * 2) - 31;
-                else
-                    v1 := v1 * 2;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
                 end if;
                 let w: Int64 := (((v0 * 131) + v1) * 131) + 100;
                 out := (out * 2248091) + w;
                 out := out - ((out / 1000000007) * 1000000007);
             else
-                var v0: Int64 := readable[i] - tail;
-                var v1: Int64 := readable[i + 1] - (tail + 64);
-                var v2: Int64 := readable[i + 2] - (tail + 128);
-                if v0 >= 16 then
-                    v0 := (v0 * 2) - 31;
-                else
-                    v0 := v0 * 2;
+                var v0: Int64 := readable[i];
+                var v1: Int64 := readable[i + 1];
+                var v2: Int64 := readable[i + 2];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
                 end if;
-                if v1 >= 16 then
-                    v1 := (v1 * 2) - 31;
-                else
-                    v1 := v1 * 2;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
                 end if;
-                if v2 >= 16 then
-                    v2 := (v2 * 2) - 31;
-                else
-                    v2 := v2 * 2;
+                if v2 >= 32 then
+                    v2 := v2 - 31;
+                    else
+                        skip;
                 end if;
                 let w: Int64 := (((((v0 * 131) + v1) * 131) + v2) * 131) + 100;
                 out := (out * 294499921) + w;
@@ -690,47 +768,52 @@ module body Example.EgisonFockOrderRunner is
             skip;
         end if;
         let nextFrom: Index := asIndex(nextStartPos);
-        --- Both children are built inside the caller's own cells and undone
-        --- after the recursion, so no node allocates a buffer. The equal-mode
-        --- branch restores its dropped pair already swapped, so both branches
-        --- leave the same swapped state for the second child.
-        let posBase: Int64 := pos * 64;
         let ri: Index := asIndex(pos);
         var next: Int64 := acc;
         var kept: Int64 := 0 : Int64;
         var moved: Int64 := 0 : Int64;
-        var dleft: Int64 := 0 : Int64;
-        var dright: Int64 := 0 : Int64;
         if m1 = m2 then
-            dleft := m1;
-            dright := m2 + 16;
+            let dleft: Int64 := m1;
+            let dright: Int64 := m2 + 32;
+            --- A two-cell equal pair is the deepest case: its delta term is
+            --- empty and the swapped pair has no violation, so both appends
+            --- are computed here without two recursive scans or shifts.
+            if count = 2 then
+                var out: Int64 := (acc * 17161) + 231;
+                out := out - ((out / 1000000007) * 1000000007);
+                let v0: Int64 := m2 + (1 : Int64);
+                let v1: Int64 := m1;
+                let w: Int64 := ((((v0 + 131) * 131) + v1) * 131) + 100;
+                out := (out * 294499921) + w;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            else
+                skip;
+            end if;
             var dj: Index := ri;
             let dend: Index := count - 2;
             while dj < dend do
-                writable[dj] := readable[dj + 2] - 128;
+                writable[dj] := readable[dj + 2];
                 dj := dj + 1;
             end while;
-            next := normalFold(base, count - 2, next, nextFrom, nextStartPos);
-            let rfirstCell: Int64 := posBase + dleft;
-            let rswappedLeft: Int64 := posBase + dright;
-            let rswappedRight: Int64 := (posBase + 64) + dleft;
-            moved := (posBase + 64) + dright;
+            next := normalFold(base, count - 2, next, nextFrom);
             var rj: Index := count;
             let rlimit: Index := ri + 2;
             while rj > rlimit do
                 rj := rj - 1;
-                writable[rj] := readable[rj - 2] + 128;
+                writable[rj] := readable[rj - 2];
             end while;
-            writable[ri] := rswappedLeft;
-            writable[ri + 1] := rswappedRight;
-            kept := rfirstCell;
+            writable[ri] := dright;
+            writable[ri + 1] := dleft;
+            kept := dleft;
+            moved := dright;
         else
-            kept := posBase + m1;
-            moved := (posBase + 64) + (m2 + 16);
-            writable[ri] := moved - 64;
-            writable[ri + 1] := kept + 64;
+            kept := m1;
+            moved := m2 + 32;
+            writable[ri] := moved;
+            writable[ri + 1] := kept;
         end if;
-        let answer: Int64 := normalFold(base, count, next, nextFrom, nextStartPos);
+        let answer: Int64 := normalFold(base, count, next, nextFrom);
         writable[ri] := kept;
         writable[ri + 1] := moved;
         return answer;
@@ -742,13 +825,13 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_hamiltonian(): Int64 is
         var target: Target := allocate(4);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 34 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 36 : Int64);
         var cursor: Cursor := startWith(target, 4, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
-        let answer: Int64 := normalFold(base, 4, 0, 0 : Index, 0 : Int64);
+        let answer: Int64 := normalFold(base, 4, 0, 0 : Index);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -760,11 +843,11 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_guard(): Int64 is
         var target: Target := allocate(2);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 82 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 36 : Int64);
         var cursor: Cursor := startWith(target, 2, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
-        let answer: Int64 := normalFold(base, 2, 0, 0 : Index, 0 : Int64);
+        let answer: Int64 := normalFold(base, 2, 0, 0 : Index);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -776,13 +859,13 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_guard_later(): Int64 is
         var target: Target := allocate(4);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 82 : Int64);
-        put(target, 2, 131 : Int64);
-        put(target, 3, 211 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 36 : Int64);
+        put(target, 2, 6 : Int64);
+        put(target, 3, 38 : Int64);
         var cursor: Cursor := startWith(target, 4, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
-        let answer: Int64 := normalFold(base, 4, 0, 0 : Index, 0 : Int64);
+        let answer: Int64 := normalFold(base, 4, 0, 0 : Index);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -795,7 +878,7 @@ module body Example.EgisonFockOrderRunner is
         var target: Target := allocate(1);
         var cursor: Cursor := startWith(target, 0, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
-        let answer: Int64 := normalFold(base, 0, 0, 0 : Index, 0 : Int64);
+        let answer: Int64 := normalFold(base, 0, 0, 0 : Index);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -808,17 +891,17 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_order(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 34 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 36 : Int64);
+        put(target, 4, 6 : Int64);
+        put(target, 5, 38 : Int64);
+        put(target, 6, 8 : Int64);
+        put(target, 7, 40 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
-        let answer: Int64 := normalFold(base, 8, 0, 0 : Index, 0 : Int64);
+        let answer: Int64 := normalFold(base, 8, 0, 0 : Index);
         let kept: Target := finishKeeping(cursor);
         release(kept);
         return answer;
@@ -830,14 +913,14 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_first(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 98 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 228 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 358 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 488 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
         let answer: Int64 := firstViolation(addressOf(target), 8, 0 : Index, 0 : Int64);
         let kept: Target := finishKeeping(cursor);
@@ -854,14 +937,14 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_first_batch(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 98 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 228 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 358 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 488 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
         var total: Int64 := 0;
         var k: Int64 := 0;
@@ -882,21 +965,21 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_order_batch(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 34 : Int64);
+        put(target, 2, 4 : Int64);
+        put(target, 3, 36 : Int64);
+        put(target, 4, 6 : Int64);
+        put(target, 5, 38 : Int64);
+        put(target, 6, 8 : Int64);
+        put(target, 7, 40 : Int64);
         var cursor: Cursor := startWith(target, 8, BreadthFirst());
         let base: Address[Int64] := addressOf(target);
         var total: Int64 := 0;
         var k: Int64 := 0;
         var repeats: Int64 := 512;
         while k < repeats do
-            total := total + normalFold(base, 8, 0, 0 : Index, 0 : Int64);
+            total := total + normalFold(base, 8, 0, 0 : Index);
             k := k + 1;
         end while;
         let kept: Target := finishKeeping(cursor);
@@ -912,14 +995,14 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_copy_batch(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 98 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 228 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 358 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 488 : Int64);
         var total: Int64 := 0;
         var k: Int64 := 0;
         var repeats: Int64 := 512;
@@ -941,14 +1024,14 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_scan_batch(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 98 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 228 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 358 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 488 : Int64);
         var total: Int64 := 0;
         var k: Int64 := 0;
         var repeats: Int64 := 512;
@@ -979,14 +1062,14 @@ module body Example.EgisonFockOrderRunner is
     """
     function fo_bench_fold_batch(): Int64 is
         var target: Target := allocate(8);
-        put(target, 0, 1 : Int64);
-        put(target, 1, 81 : Int64);
-        put(target, 2, 130 : Int64);
-        put(target, 3, 210 : Int64);
-        put(target, 4, 259 : Int64);
-        put(target, 5, 339 : Int64);
-        put(target, 6, 388 : Int64);
-        put(target, 7, 468 : Int64);
+        put(target, 0, 2 : Int64);
+        put(target, 1, 98 : Int64);
+        put(target, 2, 132 : Int64);
+        put(target, 3, 228 : Int64);
+        put(target, 4, 262 : Int64);
+        put(target, 5, 358 : Int64);
+        put(target, 6, 392 : Int64);
+        put(target, 7, 488 : Int64);
         let base: Address[Int64] := addressOf(target);
         var total: Int64 := 0;
         var k: Int64 := 0;

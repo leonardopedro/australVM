@@ -20,7 +20,7 @@
   {
    "id": "ul6.cpu_clif_isa",
    "kind": "lowering",
-   "statement": "The CPU lowering's admitted word is inside the model's bound \u2014 and it is the *placement plan* that says so: the plan placed the lowering's image (`plan_places (cpu_admit src)`) and the plan's own ceiling is at most the model's bound (`ule plan_ceiling u100`). `mm0/proof_chain/transfer.mm0` carries the two as the premises of `cpu_transfer_hi` (and of `cpu_transfer_from_clamp` at the admitted source function, and of `cpu_state_cell_hi` per cell of a state); `plan_ceiling_bound` is the one step between them and the bound the transfer consumes. The certificate proves `SourceSafe \u2227 Refines \u21d2 TargetSafe` *given* those two, and `scripts/ul6-transfer` refuses to run the assembly without them.",
+   "statement": "The CPU lowering's admitted word is inside the model's bound \u2014 and it is the *placement plan* for that edge that says so: the plan placed the lowering's image in buffer `b` (`plan_places_cpu b (cpu_admit src)`) and that buffer's CPU ceiling is at most the model's bound (`ule (plan_ceiling_cpu b) u100`). `mm0/proof_chain/transfer.mm0` carries the two as the premises of `cpu_transfer_hi` (and of `cpu_transfer_from_clamp` at the admitted source function, and of `cpu_state_cell_hi` per live cell `plan_live_cpu m b i`, which is that buffer's placement predicate); `plan_ceiling_cpu_bound` is the one step between them and the bound the transfer consumes. The certificate proves `SourceSafe \u2227 Refines \u21d2 TargetSafe` *given* those two, and `scripts/ul6-transfer` refuses to run the assembly without them.",
    "producers": [
     "safestos/cranelift/src/isa.rs",
     "safestos/cranelift/src/hardware_gate.rs",
@@ -29,13 +29,13 @@
    "artifact": "mm0/isa.mm0",
    "consumer": "scripts/ul6-transfer",
    "checker": "mm0/proof_chain/transfer.mm0",
-   "checked": "that the edges are stated as definitions (`refines_cpu`, `refines_cpu_cell`), that the transfer theorem naming the edge is stated and proved with no `sorry`, that the fragment grants itself no sort, axiom or delimiter, and that the plan premise is load-bearing: a ceiling weakened to an equality, a ceiling raised past the model, a plan premise taken at the source word instead of the lowering's image, or a flipped edge orientation all fail `mm0-rs`/`mm0-c` in `scripts/ul6-transfer`.",
-   "unchecked": "that the pass's placement plan really placed the words it says it placed, and that its ceiling is the highest it placed. MM0 cannot see the plan: `plan_ceiling` is an uninterpreted word and `plan_places` an uninterpreted predicate, so a plan that omitted a word, or one whose ceiling was not the maximum, would still satisfy every proof here. What keeps the premise from being a licence is `HardwareBoundsGate`'s `off + size <= extent` rows (the same rows `mm0/refinement_ledger.mm0` checks arithmetic over through `ul5.pass_emission`) and the pass's own tests \u2014 the certificate transfers an in-bounds word, it does not establish the bound is honoured."
+   "checked": "that the edges are stated as definitions (`refines_cpu`, `refines_cpu_cell`, `plan_live_cpu`), that the transfer theorem naming the edge is stated and proved with no `sorry`, that the fragment grants itself no sort, axiom or delimiter, and that the per-edge/per-buffer plan premise is load-bearing: a ceiling weakened to an equality, a ceiling raised past the model, a CPU ceiling borrowed for the GPU theorem, a ceiling taken for another buffer, a plan premise or live-cell domain taken at the source word instead of the lowering's image, or a flipped edge orientation all fail `mm0-rs`/`mm0-c` in `scripts/ul6-transfer`.",
+   "unchecked": "that the pass's placement plan really placed the words it says it placed, and that `plan_ceiling_cpu b` is the highest it placed for buffer `b`. MM0 cannot see the plan: `plan_ceiling_cpu b` is an uninterpreted word, `plan_places_cpu b` is a definition over it, and `plan_live_cpu m b i` is defined from that placement, so a plan that omitted a word, or one whose buffer ceiling was not the maximum, would still satisfy every proof here. What keeps the premise from being a licence is `HardwareBoundsGate.refinement_rows_json`'s per-buffer `ceilings` rows, each taken from that buffer's `off + size <= extent` P3 rows (the same rows `mm0/refinement_ledger.mm0` checks arithmetic over through `ul5.pass_emission`) and the pass's own tests \u2014 the certificate transfers an in-bounds live word, it does not establish the bound is honoured."
   },
   {
    "id": "ul6.gpu_mlir_target",
    "kind": "lowering",
-   "statement": "The GPU lowering's emitted word is inside the model's bound, by the same placement plan: the plan placed the word the MLIR pass emits (`plan_places (gpu_admit src)`) and its ceiling is within the model's bound. Those are the premises of `gpu_transfer_hi`, of `cpu_gpu_transfer_hi` at the composed pairing's second hop (taken at the CPU image), and of `gpu_state_cell_hi` per cell of a state.",
+   "statement": "The GPU lowering's emitted word is inside the model's bound, by the GPU edge's placement plan: the plan placed the word the MLIR pass emits in buffer `b` (`plan_places_gpu b (gpu_admit src)`) and that buffer's GPU ceiling is within the model's bound (`ule (plan_ceiling_gpu b) u100`). Those are the premises of `gpu_transfer_hi`, of `cpu_gpu_transfer_hi` at the composed pairing's second hop (taken at the CPU image under that buffer's GPU ceiling), and of `gpu_state_cell_hi` per live cell `plan_live_gpu m b i`.",
    "producers": [
     "lib/gpu/Gpu_mlir.ml",
     "lib/gpu/Gpu_obligations.ml",
@@ -44,7 +44,7 @@
    "artifact": "mm0/mlir_pass.mm0",
    "consumer": "scripts/ul6-transfer",
    "checker": "mm0/proof_chain/transfer.mm0",
-   "checked": "the same refusals as `ul6.cpu_clif_isa`, at this edge: the statement and proof exist, the fragment is axiom-free, and a weakened ceiling, a ceiling past the model, a plan premise about the wrong word, or a flipped edge stops checking.",
+   "checked": "the same refusals as `ul6.cpu_clif_isa`, at this edge and with its own per-buffer ceiling: the statement and proof exist, the fragment is axiom-free, and a weakened ceiling, a ceiling past the model, a GPU theorem using the CPU ceiling, a ceiling taken for another buffer, a plan premise or live-cell domain about the wrong word, or a flipped edge stops checking.",
    "unchecked": "that the MLIR pass emits a word inside the bound. The GPU edge is the one with a second, measured half \u2014 `mm0/proof_chain/clamp_wgsl.mm0` and the PC05 reflection \u2014 but that half is a different artifact and is not silently identified with this premise: this entry trusts the producer, and `scripts/ul6-transfer` checks only what the certificate consumes."
   },
   {

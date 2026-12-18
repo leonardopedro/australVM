@@ -18,7 +18,7 @@ line and still returns `Int64`).
 | `TwinPrimeRunner` | `TwinPrime` | the nine-row twin-prime prefix over `3, 5, 7, …` under both strategies, its reach, the stride-1 `Limit(1)`, and the plan's first-50 prefix with its demand and allocation counts |
 | `SexyPrimeRunner` | `SexyPrime` | the `(p, p+6)` prefix over the same odd series, its stride-1 `Limit(1)`, and the plan's first-50 and first-128 prefixes with their checksums, demand counts and allocation |
 | `AdjacentPairJit` | `AdjacentPair` | the smallest entry: `checksum()` on `[1,3,4,6]` is 4584 |
-| `FockOrderRunner` | `ListPairs` | E4: B9b's normal-order scan over `position*64 + mode*2 + op` cells, the cross-mode guard, a later candidate passing it, and the empty string |
+| `FockOrderRunner` | `ListPairs` | E4: B9b's normal-order scan over `position*64 + 2*mode + 32*op` cells, the cross-mode guard, a later candidate passing it, and the empty string |
 | `FockPairsRunner` | `MultisetPairs` | E4: B9b's Wick contractions, poker pairs and `nub`-deduplicated unordered pairs |
 | `MathedAdapter` | `Egison.Core` targets | E4: velysterm's five T5/T8 editor rules over pre-sliced bodies, replayed against the committed goldens |
 
@@ -713,8 +713,22 @@ of `advance`, so the list-pairs cursor no longer builds a `Found` verdict per
 row. In two alternating server runs on CPU 0, `bd_dedup_200` median fell from
 0.383-0.387 to 0.2676-0.2678 ms and `bd_dedup_400` from 1.518-1.528 to
 0.971-1.047 ms, with checksums `97261527` and `404013163` unchanged.
+
+`BenchDedup.dedup` now reads and writes the `seen` marker table through one
+`Pointer[Int64]` and one `Address[Int64]` taken from `addressOf(seen)`,
+instead of calling `get`/`put` twice per row in the inner loop. In one
+alternating server run on CPU 0 (40 calls each), `bd_dedup_200` median fell
+from 0.2340 to 0.1967 ms (minimum 0.2309 to 0.1948 ms) and `bd_dedup_400`
+from 0.8964 to 0.7480 ms (minimum 0.8902 to 0.7392 ms), with checksums
+`97261527` and `404013163` unchanged.
 `python3 scripts/egison-gen --check` passes, and these changes keep all 34
 frozen checksums and the conformance oracle unchanged.
+
+`BenchDedup` now inlines its `firstSeen` helper into the `dedup` loop, so it
+no longer calls a helper once per row. In one alternating server run on CPU 0
+(40 calls each), `bd_dedup_200` median fell from 0.2482 to 0.2323 ms (minimum
+0.2432 to 0.2283 ms) and `bd_dedup_400` from 0.9539 to 0.8931 ms (minimum
+0.9436 to 0.8838 ms), with checksums `97261527` and `404013163` unchanged.
 
 `BenchSet.streamPrefix` now delays its stream checksum reduction in the same
 way instead of dividing twice per row. It accumulates
@@ -791,6 +805,47 @@ per-iteration bounds check. In two alternating server runs on CPU 0 (25 calls
 each), `fo_bench_first_batch` median fell from 14.896 to 14.583 µs (minimum
 11.302 to 10.625 µs) and `fo_bench_first` from 6.875 to 6.771 µs (minimum
 6.302 to 6.303 µs), with values `5632` and `11` unchanged.
+
+`normalFold`'s inlined terminal fold now handles 4-cell and 6-cell terms
+directly, skipping the loop setup and remainder branch that the general path
+pays for every terminal. In one alternating server run on CPU 0 (30 calls
+each), `fo_bench_order_batch` median fell from 584.36 to 570.14 µs (minimum
+575.79 to 557.87 µs), with checksum `425776518656` unchanged.
+
+`FockOrderRunner` now encodes its cells as `position * 64 + 2 * mode +
+32 * op`, so the Create test is still one comparison and the event code is the
+code itself (Annihilate) or the code minus 31 (Create), with no multiply per
+code. In one alternating server run on CPU 0 (30 calls each),
+`fo_bench_order_batch` median fell from 567.7 to 560.9 µs (minimum 559.7 to
+551.6 µs), `fo_bench_fold_batch` from 25.4 to 22.0 µs (minimum 21.1 to
+19.8 µs), and `fo_bench_first_batch` from 14.8 to 13.8 µs (minimum 10.6 to
+11.0 µs), with checksums `425776518656`, `418082585088` and `5632` unchanged.
+
+`normalFold` now also computes a two-cell equal-mode pair directly: its delta
+term is empty and the swapped pair has no violation, so both appends are built
+without two recursive scans or array shifts. In one alternating server run on
+CPU 0 (30 calls each), `fo_bench_order_batch` median fell from 561.5 to
+553.3 µs (minimum 551.5 to 544.3 µs), with checksum `425776518656` unchanged.
+
+`normalFold`'s inlined adjacent scan no longer keeps a separate position
+counter or adds 64 to the base inside each subtraction: every caller passes
+the same number for `fromIndex` and `fromPos`, so the position is the index
+itself, and `baseCell` is the right cell's base. In one alternating server run
+on CPU 0 (30 calls each), `fo_bench_order_batch` median fell from 550.4 to
+533.8 µs (minimum 540.4 to 521.9 µs), with checksum `425776518656` unchanged.
+
+`normalFold` now reads plain codes (`2 * mode + 32 * op`) instead of
+position-encoded cells. Its callers (`fo_hamiltonian`, `fo_guard`,
+`fo_guard_later`, `fo_bench_order`, `fo_bench_order_batch`) put the codes
+directly, so the scan needs no `baseCell` subtraction, the terminal fold
+subtracts no `index * 64`, and the in-place shift and swap passes move cells
+without ±128. The probes that read position-encoded cells through the cursor
+(`fo_bench_first`, `fo_bench_scan_batch`, `fo_bench_copy_batch`) keep their
+targets unchanged. On CPU 0, `taskset -c 0 python3 scripts/egison-call-split
+--iterations 100 --cold 0` reads `fo_bench_order_batch` 1.03 µs before and
+0.83 µs after (minimum 1.01 to 0.83 µs), with checksum `425776518656`
+unchanged; `python3 scripts/egison-bench --check` reproduces all 34 frozen
+checksums and `scripts/egison-conformance` still agrees with its oracle.
 
 ### Per-case bound
 
