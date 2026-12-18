@@ -293,6 +293,16 @@ disassemble() {
                 src = regof($(k + 2))
                 if (src == "x21" || src == "x18" || (src in copy)) bad = 1
             }
+            # SME2 ZT0 transfer into ZT0: `movt zt0[...], Xt` puts a general
+            # register into state this checker does not follow, and a later
+            # `movt Xt, zt0[...]` can return it to a general register. The scan
+            # refuses a source that is x21/x18 or a copy of one, like the
+            # vector move below; the `zt0` <- vector direction has no GPR
+            # source and does not match.
+            if (m == "movt" && $(k + 1) ~ /^zt0\[/ && $(k + 2) ~ /^[xw][0-9]+,?$/) {
+                src = regof($(k + 2))
+                if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+            }
             # A spill is the other way a copied value outlives its register, and
             # the scan follows it: `str` writes the `sp`-relative slot at that
             # offset and `ldr` reads it back (the unscaled `stur`/`ldur` pair
@@ -330,7 +340,7 @@ disassemble() {
             # value of that register, so the scan decodes them too and this
             # side; only the 64-bit `str`/`stur` through `sp` is a slot there,
             # which is why a narrowed store to `sp` is still read here.
-            store_word = (m == "str" || m == "stur" || m == "stp" || m == "stgp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
+            store_word = (m == "str" || m == "stur" || m == "stp" || m == "stgp" || m == "stilp" || m == "stlp" || m == "strb" || m == "strh" || m == "sturb" || m == "sturh" || m == "sttr" || m == "sttrb" || m == "sttrh" || m == "stxr" || m == "stlxr" || m == "stlr" || m == "stllr" || m == "stlur" || m == "stlurb" || m == "stlurh")
             slot_store = slot_base && (m == "str" || m == "stur")
             if (store_word && !slot_store) {
                 # `stxr`/`stlxr` name a status register first and the stored
@@ -355,10 +365,14 @@ disassemble() {
             # stores the third and fourth. Read them the way the scan does.
             if (m ~ /^(stxp|stlxp)$/ ||
                 m ~ /^(swp|stadd|ldadd|stclr|ldclr|steor|ldeor|stsmax|ldsmax|stsmin|ldsmin|stumax|ldumax|stumin|ldumin|stset|ldset)[bh]?$/ ||
+                m ~ /^(ldtadd|ldtclr|ldtset|sttadd|sttclr|sttset)(a|l|al)?$/ ||
+                m ~ /^swpt(a|l|al)?$/ ||
+                m ~ /^set(g)?[pme]t?n?$/ ||
                 m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/ ||
                 m ~ /^casp(a|al)?$/) {
                 lo = 1; hi = 1
                 if (m == "stxp" || m == "stlxp") { lo = 2; hi = 3 }
+                else if (m ~ /^set(g)?[pme]t?n?$/) { lo = 3; hi = 3 }
                 else if (m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/) { lo = 2; hi = 2 }
                 else if (m ~ /^casp/) { lo = 3; hi = 4 }
                 for (j = k + lo; j <= k + hi; j++) {
@@ -390,7 +404,9 @@ disassemble() {
             # writes back or is a pair); a store writes its write-back base
             # and drops every tracked spill, because a store through another
             # base can alias a slot. The mnemonics below are the classes the
-            # scan decode matches.
+            # scan decode matches. The signed 32-bit `ldapursb`/`ldapursh`
+            # forms print a `w` destination, which `regof` maps to the same x
+            # register.
             # SVE loads and stores (the scan decodes the whole SVE memory
             # space as writing no general register; the store forms drop the
             # tracked spills like any other store). `ldr`/`str` already cover
@@ -398,7 +414,7 @@ disassemble() {
             # non-temporal, first-fault and no-fault families are named here.
             # The authenticated loads (`ldraa`/`ldrab`) write their first
             # operand and, in the pre-index form, their base back as well.
-            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldtr|ldtrb|ldtrh|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw|ldraa|ldrab|ldapr|ldaprb|ldaprh|ld(1|2|3|4)(b|h|w|d|q|sb|sh|sw|rb|rh|rw|rd|rq[bwhd]|ro[bwhd]|rs[bwh])|ld(1|2|3|4)r|ld[1-4]|ldap1|ld(nt1|nf1|ff1)[bwhdsw]+)$/)
+            mem_load = (m ~ /^(ldr|ldrb|ldrh|ldrsw|ldrsb|ldrsh|ldur|ldurb|ldurh|ldursb|ldursh|ldursw|ldtr|ldtrb|ldtrh|ldtrsb|ldtrsh|ldtrsw|ldg|ldgm|ldapur|ldapurb|ldapurh|ldapursb|ldapursh|ldapursw|ldraa|ldrab|ldapr|ldaprb|ldaprh|ld(1|2|3|4)(b|h|w|d|q|sb|sh|sw|rb|rh|rw|rd|rq[bwhd]|ro[bwhd]|rs[bwh])|ld(1|2|3|4)r|ld[1-4]|ldap1|ld(nt1|nf1|ff1)[bwhdsw]+)$/)
             mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm|stlur|stlurb|stlurh|st(1|2|3|4)(b|h|w|d|q)|st[1-4]|stl1|stnt1[bwhd])$/)
             mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
             mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
@@ -437,6 +453,53 @@ disassemble() {
                 }
                 tracked = 1
             }
+            # Ordered, acquire and release pair forms (`ldiapp`/`stilp`,
+            # FEAT_LRCPC3, and `ldap`/`ldapp`/`stlp`, FEAT_LSCP): a load
+            # writes both transfer registers and, on the post-index form,
+            # its base; a store writes memory and, on the pre-index form,
+            # its base. The base is written back when the address carries
+            # `, #imm` after the closing bracket or a `!` on the bracket.
+            if (m == "ldiapp" || m == "ldap" || m == "ldapp") {
+                for (j = k + 1; j <= k + 2; j++) {
+                    dest = $j; sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                writeback = 0; base = ""
+                for (j = k + 3; j <= NF; j++) {
+                    if ($j ~ /^\[/) {
+                        b = $j
+                        sub(/^\[/, "", b); sub(/,/, "", b)
+                        sub(/\]!$/, "", b); sub(/\]$/, "", b)
+                        if (b ~ /^[xw][0-9]+$/) base = regof(b)
+                        else if (b == "sp") base = "sp"
+                    }
+                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                }
+                if (writeback) {
+                    if (base == "sp") { for (s in spill) delete spill[s] }
+                    else if (base != "") delete copy[base]
+                }
+                tracked = 1
+            }
+            if (m == "stilp" || m == "stlp") {
+                for (s in spill) delete spill[s]
+                writeback = 0; base = ""
+                for (j = k + 3; j <= NF; j++) {
+                    if ($j ~ /^\[/) {
+                        b = $j
+                        sub(/^\[/, "", b); sub(/,/, "", b)
+                        sub(/\]!$/, "", b); sub(/\]$/, "", b)
+                        if (b ~ /^[xw][0-9]+$/) base = regof(b)
+                        else if (b == "sp") base = "sp"
+                    }
+                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                }
+                if (writeback) {
+                    if (base == "sp") { for (s in spill) delete spill[s] }
+                    else if (base != "") delete copy[base]
+                }
+                tracked = 1
+            }
             # Exclusive and ordered loads and stores keep the copy map: a
             # load writes its destination (and the second pair destination),
             # an exclusive store writes its status register, and no form writes
@@ -472,6 +535,44 @@ disassemble() {
                 if (m ~ /^(swp|ld)/) {
                     dest = $(k + 2); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
+            # Unprivileged atomic read-modify-write (`ldtadd`/`ldtclr`/
+            # `ldtset`/`swpt`, FEAT_LSUI, with or without acquire/release and
+            # the 32/64-bit forms): the returning forms write their second
+            # operand (Rt); the `stt*` aliases have no destination. All of them
+            # write memory, so the tracked spills are dropped.
+            if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)(a|l|al)?$/ || m ~ /^stt(add|clr|set)l?$/) {
+                for (s in spill) delete spill[s]
+                if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)/) {
+                    dest = $(k + 2); sub(/,/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                }
+                tracked = 1
+            }
+            # Memory copy and memory set (`cpyfp`/`cpyfm`/`cpyfe`,
+            # `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/
+            # `setge` and their option variants, FEAT_MOPS): a copy writes
+            # Xd, Xs and Xn; a set writes Xd and Xn and only reads Xs. All
+            # of them write memory, so the tracked spills are dropped.
+            if (m ~ /^cpyf?[pme](wt|rt|t)?(wn|rn|n)?$/) {
+                for (s in spill) delete spill[s]
+                for (j = k + 1; j <= k + 3; j++) {
+                    dest = $j
+                    gsub(/[\[\],!]/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    else if (dest == "sp") { for (s in spill) delete spill[s] }
+                }
+                tracked = 1
+            }
+            if (m ~ /^set(g)?[pme]t?n?$/) {
+                for (s in spill) delete spill[s]
+                for (j = k + 1; j <= k + 2; j++) {
+                    dest = $j
+                    gsub(/[\[\],!]/, "", dest)
+                    if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                    else if (dest == "sp") { for (s in spill) delete spill[s] }
                 }
                 tracked = 1
             }
@@ -571,6 +672,26 @@ disassemble() {
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Tagged add/subtract (`addg`/`subg`, FEAT_MTE) write only their
+            # destination register; register 31 there is `sp`, which drops every
+            # tracked spill like another `sp` write.
+            if (m == "addg" || m == "subg") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
+            # Tagged tag-arithmetic (`subp`/`subps`/`irg`/`gmi`, FEAT_MTE) write
+            # only their destination; register 31 is `sp` in `irg` (which drops
+            # every tracked spill) and `xzr` in the others, and `subps Rd=xzr`
+            # disassembles as `cmpp`, which writes flags only.
+            if (m == "subp" || m == "subps" || m == "irg" || m == "gmi") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
+            if (m == "cmpp") tracked = 1
             # Conditional compare (`ccmp`/`ccmn`) and the flag-manipulation
             # forms (`rmif`/`setf8`/`setf16`) write the flags only, so a copy
             # stays live across them.
@@ -579,6 +700,33 @@ disassemble() {
             # `tcancel`): reads no general register and writes none, so the
             # scan decodes it as inert and keeps the copy map across it.
             if (m == "brk" || m == "hlt" || m == "dcps1" || m == "dcps2" || m == "dcps3" || m == "tenter" || m == "tcancel") tracked = 1
+            # Data processing (1 source): `rbit`, `rev16`/`rev32`/`rev`, `clz`,
+            # `cls` and the pointer-authentication forms (`pac*`/`aut*`/`xpac*`)
+            # write only their destination register, so the scan clears that one
+            # register and keeps the rest of the copy map.
+            if (m ~ /^(rbit|rev|rev16|rev32|clz|cls|pacia|pacib|pacda|pacdb|autia|autib|autda|autdb|paciza|pacizb|pacdza|pacdzb|autiza|autizb|autdza|autdzb|xpaci|xpacd)$/) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            # Min/max (immediate) (FEAT_CSSC): `smax`/`smin`/`umax`/`umin`
+            # (immediate, and the register form the scan decodes as writing
+            # Rd) write only their destination register, so the scan clears
+            # that one register and keeps the rest of the copy map.
+            if (m ~ /^(smax|smin|umax|umin)$/) {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
+                tracked = 1
+            }
+            # Checked pointer add/subtract (`addpt`/`subpt`, FEAT_CPA) write
+            # only their destination register; register 31 there is `sp`,
+            # which drops every tracked spill like another `sp` write.
+            if (m == "addpt" || m == "subpt") {
+                dest = $(k + 1); sub(/,/, "", dest)
+                if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
+                else if (dest == "sp") { for (s in spill) delete spill[s] }
+                tracked = 1
+            }
             # System-encoded forms that write a general register: `chkfeat x16`
             # writes x16, `gcspopm`/`gcsss2` write their operand register, and
             # `gcspushm`/`gcsss1` store to the guarded stack (drop the tracked
@@ -613,7 +761,7 @@ disassemble() {
             # such operand after the mnemonic, before any `//` comment, is the
             # target; a target at or past the end of the blob is in another
             # mapping.
-            is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/)
+            is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/ || m ~ /^cb(b|h)?(gt|ge|hi|hs|eq|ne|lt|lo)$/)
             # The scan carries a copy across a branch target, so this side
             # keeps the map across the branch word too (the join itself is
             # read in listing order; see the one-path-only fixture).

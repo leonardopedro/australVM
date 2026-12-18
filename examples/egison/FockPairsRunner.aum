@@ -24,6 +24,9 @@ import Egison.Rules.MultisetPairs (
     Cursor,
     start,
     advance,
+    advanceRow,
+    rowLeft,
+    rowRight,
     finish
 );
 
@@ -89,39 +92,32 @@ module body Example.EgisonFockPairsRunner is
         let probe: Target := copyCells(cells, count);
         var cursor: Cursor := start(probe, count);
         var acc: Int64 := 0;
-        var running: Bool := true;
-        while running do
-            let verdict: Verdict := advance(&!cursor);
-            case verdict of
-                when Found(left: Int64, right: Int64) do
-                    if (opOf(left) = 0) and (opOf(right) = 1) then
-                        let leftPos: Int64 := left / 64;
-                        let rightPos: Int64 := right / 64;
-                        var lo: Int64 := leftPos;
-                        var hi: Int64 := rightPos;
-                        if rightPos < leftPos then
-                            lo := rightPos;
-                            hi := leftPos;
-                        else
-                            skip;
-                        end if;
-                        acc := foldEvent(acc, leftPos);
-                        acc := foldEvent(acc, rightPos);
-                        if modeOf(left) = modeOf(right) then
-                            acc := foldEvent(acc, 1);
-                        else
-                            acc := foldEvent(acc, 0);
-                        end if;
-                        acc := emitRemaining(acc, cells, count, lo, hi);
-                        acc := foldEvent(acc, 100);
-                    else
-                        skip;
-                    end if;
-                when Done do
-                    running := false;
-                when Limit(code: Int64) do
-                    running := false;
-            end case;
+        while advanceRow(&!cursor) do
+            let left: Int64 := rowLeft(&!cursor);
+            let right: Int64 := rowRight(&!cursor);
+            if (opOf(left) = 0) and (opOf(right) = 1) then
+                let leftPos: Int64 := left / 64;
+                let rightPos: Int64 := right / 64;
+                var lo: Int64 := leftPos;
+                var hi: Int64 := rightPos;
+                if rightPos < leftPos then
+                    lo := rightPos;
+                    hi := leftPos;
+                else
+                    skip;
+                end if;
+                acc := foldEvent(acc, leftPos);
+                acc := foldEvent(acc, rightPos);
+                if modeOf(left) = modeOf(right) then
+                    acc := foldEvent(acc, 1);
+                else
+                    acc := foldEvent(acc, 0);
+                end if;
+                acc := emitRemaining(acc, cells, count, lo, hi);
+                acc := foldEvent(acc, 100);
+            else
+                skip;
+            end if;
         end while;
         finish(cursor);
         return acc;

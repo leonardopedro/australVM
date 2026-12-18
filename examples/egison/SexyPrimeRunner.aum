@@ -101,16 +101,14 @@ module body Example.EgisonSexyPrimeRunner is
     ---
     function sp_first(): Int64 is
         var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, DepthFirst());
-        let verdict: Verdict := advanceStream(&!cursor);
         var answer: Int64 := 0 - 1;
-        case verdict of
-            when Found(left: Int64, right: Int64) do
-                answer := (left * 31) + right;
-            when Done do
-                skip;
-            when Limit(code: Int64) do
-                answer := (-1) : Int64;
-        end case;
+        if advanceStreamRow(&!cursor) then
+            let left: Int64 := streamRowLeft(&!cursor);
+            let right: Int64 := streamRowRight(&!cursor);
+            answer := (left * 31) + right;
+        else
+            skip;
+        end if;
         finishStream(cursor);
         return answer;
     end;

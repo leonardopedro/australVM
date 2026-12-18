@@ -16,17 +16,19 @@
 -- *term* (`cpu_admit`, `gpu_admit`, and the state-level `*_admit_state`) and its
 -- bound law is an explicit *premise* of every transfer theorem, never a rule.
 --
--- THE BOUND COMES FROM A PLACEMENT PLAN. The bound law is not one bare
--- inequality. It is the two facts a placement plan is: the plan *placed* the
--- lowering's image (`plan_places`), and the plan's own ceiling is inside the
--- model's bound (`ule plan_ceiling u100`). Keeping them separate is the point —
--- a ceiling inside the model says nothing about a word no plan placed, and a
--- placed word is only in the model's bound if the ceiling is. `plan_ceiling` and
--- `plan_places` are the vocabulary; the pass that computes the ceiling
+-- THE BOUND COMES FROM A PLACEMENT PLAN, ONE PER EDGE. The bound law is not one
+-- bare inequality. It is the two facts a placement plan is: the plan *placed*
+-- the lowering's image (`plan_places_<edge>`), and the plan's own ceiling is
+-- inside the model's bound (`ule plan_ceiling_<edge> u100`). Keeping them
+-- separate is the point — a ceiling inside the model says nothing about a word
+-- no plan placed, and a placed word is only in the model's bound if the ceiling
+-- is. Each edge has its own plan and ceiling: the CPU plan's ceiling says
+-- nothing about a GPU word, and vice versa. `plan_ceiling_<edge>` and
+-- `plan_places_<edge>` are the vocabulary; the pass that computes the ceilings
 -- (`HardwareBoundsGate`'s rows, `off + size <= extent`) is still the producer
 -- `mm0/trusted_edges.json` names, so this file makes the premise *auditable*,
--- not self-certifying. `plan_ceiling_bound` is the one step that composes them
--- (PC02's `ule_trans`).
+-- not self-certifying. `plan_ceiling_<edge>_bound` is the one step that composes
+-- them (PC02's `ule_trans`).
 --
 -- STATES, NOT WORDS. The passes carry a state, not a word: the ISA model's `St`
 -- is a register file plus memory, and a tile is a block of words. PC02 already
@@ -40,13 +42,20 @@
 -- a cell the lowering did not rewrite keeps the source's bound. Together they
 -- say a lowering is safe on a whole state, not on one chosen word of it.
 --
+-- LIVE CELLS ARE THE PLAN'S DOMAIN. A state's cells are not all live: the
+-- placement plan records the slot set it placed. `live_<edge>_cell m i` is that
+-- domain predicate — a cell is live for an edge when the plan placed the
+-- lowering's image of that cell. The state theorem is stated for live cells
+-- only; a cell outside the domain is not claimed by it, and the frame theorem
+-- still carries whatever bound the source cell had.
+--
 -- THE TWO RESIDUAL LOWERINGS. `cpu_admit` is the CPU edge: a CLIF word (the
 -- shape `mm0/clif.mm0` states) to the word the ISA model admits (`mm0/isa.mm0`,
 -- the RV64 memory model the store projection is stated over). `gpu_admit` is
 -- the GPU edge: a word the MLIR pass carries (`mm0/mlir_pass.mm0`) to the word
 -- its target observes. UL6's layout half certifies the index law the tiles of
--- those lowerings are placed under (`plan_ceiling` is the same ceiling); this
--- half certifies the transfer of the safety predicate across them.
+-- those lowerings are placed under (`plan_ceiling_<edge>` is the same ceiling);
+-- this half certifies the transfer of the safety predicate across them.
 --
 -- ONE END TRANSFERS, THE OTHER IS A CARRIER LAW. Safety is a word bound at both
 -- ends (`safe_hi`, `safe_lo`), and the two ends are not symmetric: only the
@@ -67,23 +76,30 @@ def safe_lo (x: u32): Prop = $ ule uzero x $;
 -- The lower end holds for every word, so nothing about a lowering can move it.
 theorem safe_lo_any (x: u32): $ safe_lo x $;
 
--- ── The placement plan's bound ──────────────────────────────────────────
--- `plan_ceiling` is the highest word the pass's placement plan placed;
--- `plan_places x` is the plan's claim that it placed `x`. Both are the pass's
--- figures: this file does not choose a bound, it states what a bound has to be.
-term plan_ceiling: u32;
-def plan_places (x: u32): Prop = $ ule x plan_ceiling $;
+-- ── The placement plan's bound, one per edge ────────────────────────────
+-- `plan_ceiling_<edge>` is the highest word that edge's placement plan placed;
+-- `plan_places_<edge> x` is the plan's claim that it placed `x`. Both are the
+-- pass's figures: this file does not choose a bound, it states what a bound has
+-- to be.
+term plan_ceiling_cpu: u32;
+term plan_ceiling_gpu: u32;
+def plan_places_cpu (x: u32): Prop = $ ule x plan_ceiling_cpu $;
+def plan_places_gpu (x: u32): Prop = $ ule x plan_ceiling_gpu $;
 
--- Unfolding helper (a `def`-typed hypothesis is transparent in a goal, not in
+-- Unfolding helpers (a `def`-typed hypothesis is transparent in a goal, not in
 -- argument position), so the composition below stays one application.
-theorem plan_places_bound (x: u32) (h: $ plan_places x $): $ ule x plan_ceiling $;
+theorem plan_places_cpu_bound (x: u32) (h: $ plan_places_cpu x $): $ ule x plan_ceiling_cpu $;
+theorem plan_places_gpu_bound (x: u32) (h: $ plan_places_gpu x $): $ ule x plan_ceiling_gpu $;
 
 -- The plan's ceiling is inside the model's bound, and the word was placed:
 -- together those are "the lowering's image is in bounds". The two premises are
 -- what replaced the single bare `ule (…_admit src) u100`.
-theorem plan_ceiling_bound (x: u32)
-    (hplan: $ plan_places x $)
-    (hceil: $ ule plan_ceiling u100 $): $ ule x u100 $;
+theorem plan_ceiling_cpu_bound (x: u32)
+    (hplan: $ plan_places_cpu x $)
+    (hceil: $ ule plan_ceiling_cpu u100 $): $ ule x u100 $;
+theorem plan_ceiling_gpu_bound (x: u32)
+    (hplan: $ plan_places_gpu x $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ ule x u100 $;
 
 -- ── The two residual lowering edges ─────────────────────────────────────
 term cpu_admit (x: u32): u32;
@@ -130,15 +146,27 @@ theorem frames_cpu_cell_word (m: Mem) (j: u32) (h: $ frames_cpu_cell m j $):
 theorem frames_gpu_cell_word (m: Mem) (j: u32) (h: $ frames_gpu_cell m j $):
   $ ueq (mget m j) (mget (gpu_admit_state m) j) $;
 
--- One cell of an admitted state: the lowering's image is a word the plan
+-- ── The plan's live-cell domain ─────────────────────────────────────────
+-- A cell is live for an edge when that edge's plan placed the lowering's image
+-- of the cell. The state theorem below is stated for live cells only: a cell
+-- outside the domain is not claimed by it.
+def live_cpu_cell (m: Mem) (i: u32): Prop = $ plan_places_cpu (cpu_admit (mget m i)) $;
+def live_gpu_cell (m: Mem) (i: u32): Prop = $ plan_places_gpu (gpu_admit (mget m i)) $;
+
+theorem live_cpu_cell_places (m: Mem) (i: u32) (h: $ live_cpu_cell m i $):
+  $ plan_places_cpu (cpu_admit (mget m i)) $;
+theorem live_gpu_cell_places (m: Mem) (i: u32) (h: $ live_gpu_cell m i $):
+  $ plan_places_gpu (gpu_admit (mget m i)) $;
+
+-- One live cell of an admitted state: the lowering's image is a word the plan
 -- placed, and the plan's ceiling is in bounds, so the cell is.
 theorem cpu_state_cell_hi (m: Mem) (i: u32)
-    (hplan: $ plan_places (cpu_admit (mget m i)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hlive: $ live_cpu_cell m i $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu_cell m i $): $ ule (mget (cpu_admit_state m) i) u100 $;
 theorem gpu_state_cell_hi (m: Mem) (i: u32)
-    (hplan: $ plan_places (gpu_admit (mget m i)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hlive: $ live_gpu_cell m i $)
+    (hceil: $ ule plan_ceiling_gpu u100 $)
     (href: $ refines_gpu_cell m i $): $ ule (mget (gpu_admit_state m) i) u100 $;
 
 -- And a cell the lowering did not rewrite: whatever bound the source cell had,
@@ -163,12 +191,12 @@ theorem source_safe_lo (x: u32): $ safe_lo (source_clamp x) $;
 -- image, `hceil` says the plan's ceiling is inside the model. A build that has
 -- not measured its placement plan cannot instantiate these theorems at all.
 theorem cpu_transfer_hi (src tgt: u32)
-    (hplan: $ plan_places (cpu_admit src) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_cpu (cpu_admit src) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu src tgt $): $ safe_hi tgt $;
 theorem gpu_transfer_hi (src tgt: u32)
-    (hplan: $ plan_places (gpu_admit src) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_gpu (gpu_admit src) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $)
     (href: $ refines_gpu src tgt $): $ safe_hi tgt $;
 
 -- ── The composed pairing: source → CPU edge → GPU edge ──────────────────
@@ -179,8 +207,8 @@ theorem gpu_transfer_hi (src tgt: u32)
 -- the second hop.
 theorem cpu_gpu_transfer_hi (src tgt: u32)
     (hmid: $ refines_gpu (cpu_admit src) tgt $)
-    (hplan: $ plan_places (gpu_admit (cpu_admit src)) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $;
+    (hplan: $ plan_places_gpu (gpu_admit (cpu_admit src)) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ safe_hi tgt $;
 
 -- ── SourceSafe and Refines together ─────────────────────────────────────
 -- The full claim at the admitted source function: the source side is the
@@ -188,8 +216,8 @@ theorem cpu_gpu_transfer_hi (src tgt: u32)
 -- plan's statement about that image. `source_safe_hi` is what makes this the
 -- source-safe instance and not a fresh assumption.
 theorem cpu_transfer_from_clamp (x tgt: u32)
-    (hplan: $ plan_places (cpu_admit (source_clamp x)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_cpu (cpu_admit (source_clamp x)) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $;
 
 -- ── Composed with PC03's clamp chain ─------------------------------
@@ -209,15 +237,15 @@ theorem clamp_ir_bound (x i: u32) (h: $ edge_src_ir x i $): $ ule i u100 $;
 -- placement plan's two facts about that image.
 theorem clamp_chain_cpu_hi (x i tgt: u32)
     (hsrc: $ edge_src_ir x i $) (href: $ refines_cpu i tgt $)
-    (hplan: $ plan_places (cpu_admit i) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $;
+    (hplan: $ plan_places_cpu (cpu_admit i) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $): $ safe_hi tgt $;
 
 -- The same chain with the GPU edge second, which is the pairing the residual
 -- CPU/GPU lowerings name.
 theorem clamp_chain_gpu_hi (x i tgt: u32)
     (hsrc: $ edge_src_ir x i $) (href: $ refines_gpu i tgt $)
-    (hplan: $ plan_places (gpu_admit i) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $;
+    (hplan: $ plan_places_gpu (gpu_admit i) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ safe_hi tgt $;
 
 -- The recorded edges. Each line binds an id in `mm0/trusted_edges.json` to the
 -- theorem that consumes its premise; `scripts/check-trusted-edges` requires the

@@ -160,43 +160,37 @@ module body Example.EgisonFockOrderRunner is
             skip;
         end if;
         let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", base);
-        var answer: Int64 := 0 - 1;
-        var running: Bool := true;
+        let last: Index := count - 1;
         var pos: Int64 := fromPos;
         var baseCell: Int64 := fromPos * 64;
         var i: Index := fromIndex;
-        while running do
-            if (i + 1) >= count then
-                running := false;
-            else
-                --- Adjacent rows come in position order from `fromPos`, and a
-                --- cell's position is its index, so the position is `pos`
-                --- itself: no division decodes it, and the two range checks
-                --- of the general scan are always true here.
-                let leftCode: Int64 := readable[i] - baseCell;
-                --- A code below 16 is Annihilate, at or above 16 is Create,
-                --- and the mode is the code's remainder after removing 16 from
-                --- a Create cell. A Create left cell cannot start a violation,
-                --- so the right cell is not read for it.
-                if leftCode < 16 then
-                    let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
-                    if rightCode >= 16 then
-                        let leftMode: Int64 := leftCode;
-                        let rightMode: Int64 := rightCode - 16;
-                        answer := ((pos * 100) + (leftMode * 10)) + rightMode;
-                        running := false;
-                    else
-                        pos := pos + 1;
-                        baseCell := baseCell + 64;
-                    end if;
+        while i < last do
+            --- Adjacent rows come in position order from `fromPos`, and a
+            --- cell's position is its index, so the position is `pos`
+            --- itself: no division decodes it, and the two range checks
+            --- of the general scan are always true here.
+            let leftCode: Int64 := readable[i] - baseCell;
+            --- A code below 16 is Annihilate, at or above 16 is Create,
+            --- and the mode is the code's remainder after removing 16 from
+            --- a Create cell. A Create left cell cannot start a violation,
+            --- so the right cell is not read for it.
+            if leftCode < 16 then
+                let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
+                if rightCode >= 16 then
+                    let leftMode: Int64 := leftCode;
+                    let rightMode: Int64 := rightCode - 16;
+                    return ((pos * 100) + (leftMode * 10)) + rightMode;
                 else
-                    pos := pos + 1;
-                    baseCell := baseCell + 64;
+                    skip;
                 end if;
-                i := i + 1;
+            else
+                skip;
             end if;
+            pos := pos + 1;
+            baseCell := baseCell + 64;
+            i := i + 1;
         end while;
-        return answer;
+        return 0 - 1;
     end;
 
     """
@@ -504,29 +498,18 @@ module body Example.EgisonFockOrderRunner is
                 let last: Index := count - 1;
                 var leftCode: Int64 := readable[i] - baseCell;
                 while i < last do
-                    if leftCode < 16 then
-                        let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
-                        if rightCode >= 16 then
-                            found := true;
-                            pos := p;
-                            m1 := leftCode;
-                            m2 := rightCode - 16;
-                            i := last;
-                        else
-                            p := p + 1;
-                            baseCell := baseCell + 64;
-                            i := i + 1;
-                            leftCode := rightCode;
-                        end if;
+                    let rightCode: Int64 := readable[i + 1] - (baseCell + 64);
+                    if (leftCode < 16) and (rightCode >= 16) then
+                        found := true;
+                        pos := p;
+                        m1 := leftCode;
+                        m2 := rightCode - 16;
+                        i := last;
                     else
                         p := p + 1;
                         baseCell := baseCell + 64;
                         i := i + 1;
-                        if i < last then
-                            leftCode := readable[i] - baseCell;
-                        else
-                            skip;
-                        end if;
+                        leftCode := rightCode;
                     end if;
                 end while;
             else

@@ -8,16 +8,18 @@
 -- Every transfer proof is one application of the word order's equality-rewrite
 -- law (`ueq_sub_le`, which rewrites the *left* argument of `ule` — the reason
 -- the edge equations are written source-first) to the bound the placement plan
--- supplies. `plan_ceiling_bound` is PC02's `ule_trans` over the plan's two
--- facts; the `_word` helpers are the one place a `def`-typed hypothesis is
+-- supplies. `plan_ceiling_<edge>_bound` is PC02's `ule_trans` over the plan's
+-- two facts; the `_word` helpers are the one place a `def`-typed hypothesis is
 -- unfolded (outside a goal position mm0-rs does not do it), which is what keeps
 -- each transfer one step. The state theorems instantiate the same steps at a
 -- cell index, so a state is covered word by word and no cell is exempt. The
--- source pair is PC02's clamp bound and the carrier's least-element law. A
--- changed edge definition, a changed plan vocabulary, a changed clamp or a
--- changed bound no longer unifies with these terms — which is the point: the
--- only thing that can stay trusted is the plan's measured ceiling, never the
--- step that consumes it.
+-- live-cell domain is the plan's own predicate: `live_<edge>_cell_places`
+-- unfolds it to the plan premise the state theorem consumes, so a cell outside
+-- the domain is not claimed. The source pair is PC02's clamp bound and the
+-- carrier's least-element law. A changed edge definition, a changed plan
+-- vocabulary, a changed clamp or a changed bound no longer unifies with these
+-- terms — which is the point: the only thing that can stay trusted is the
+-- plan's measured ceiling, never the step that consumes it.
 
 -- ── Safety, both ends ───────────────────────────────────────────────────
 def safe_hi (x: u32): Prop = $ ule x u100 $;
@@ -25,17 +27,27 @@ def safe_lo (x: u32): Prop = $ ule uzero x $;
 
 pub theorem safe_lo_any (x: u32): $ safe_lo x $ = '(uzero_le);
 
--- ── The placement plan's bound ──────────────────────────────────────────
-term plan_ceiling: u32;
-def plan_places (x: u32): Prop = $ ule x plan_ceiling $;
+-- ── The placement plan's bound, one per edge ────────────────────────────
+term plan_ceiling_cpu: u32;
+term plan_ceiling_gpu: u32;
+def plan_places_cpu (x: u32): Prop = $ ule x plan_ceiling_cpu $;
+def plan_places_gpu (x: u32): Prop = $ ule x plan_ceiling_gpu $;
 
-pub theorem plan_places_bound (x: u32) (h: $ plan_places x $):
-  $ ule x plan_ceiling $ = 'h;
+pub theorem plan_places_cpu_bound (x: u32) (h: $ plan_places_cpu x $):
+  $ ule x plan_ceiling_cpu $ = 'h;
 
-pub theorem plan_ceiling_bound (x: u32)
-    (hplan: $ plan_places x $)
-    (hceil: $ ule plan_ceiling u100 $): $ ule x u100 $
-  = '(ule_trans (plan_places_bound (hplan)) (hceil));
+pub theorem plan_places_gpu_bound (x: u32) (h: $ plan_places_gpu x $):
+  $ ule x plan_ceiling_gpu $ = 'h;
+
+pub theorem plan_ceiling_cpu_bound (x: u32)
+    (hplan: $ plan_places_cpu x $)
+    (hceil: $ ule plan_ceiling_cpu u100 $): $ ule x u100 $
+  = '(ule_trans (plan_places_cpu_bound (hplan)) (hceil));
+
+pub theorem plan_ceiling_gpu_bound (x: u32)
+    (hplan: $ plan_places_gpu x $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ ule x u100 $
+  = '(ule_trans (plan_places_gpu_bound (hplan)) (hceil));
 
 -- ── The two residual lowering edges ─────────────────────────────────────
 term cpu_admit (x: u32): u32;
@@ -72,19 +84,29 @@ pub theorem frames_cpu_cell_word (m: Mem) (j: u32) (h: $ frames_cpu_cell m j $):
 pub theorem frames_gpu_cell_word (m: Mem) (j: u32) (h: $ frames_gpu_cell m j $):
   $ ueq (mget m j) (mget (gpu_admit_state m) j) $ = 'h;
 
+-- ── The plan's live-cell domain ─────────────────────────────────────────
+def live_cpu_cell (m: Mem) (i: u32): Prop = $ plan_places_cpu (cpu_admit (mget m i)) $;
+def live_gpu_cell (m: Mem) (i: u32): Prop = $ plan_places_gpu (gpu_admit (mget m i)) $;
+
+pub theorem live_cpu_cell_places (m: Mem) (i: u32) (h: $ live_cpu_cell m i $):
+  $ plan_places_cpu (cpu_admit (mget m i)) $ = 'h;
+
+pub theorem live_gpu_cell_places (m: Mem) (i: u32) (h: $ live_gpu_cell m i $):
+  $ plan_places_gpu (gpu_admit (mget m i)) $ = 'h;
+
 pub theorem cpu_state_cell_hi (m: Mem) (i: u32)
-    (hplan: $ plan_places (cpu_admit (mget m i)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hlive: $ live_cpu_cell m i $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu_cell m i $): $ ule (mget (cpu_admit_state m) i) u100 $
   = '(ueq_sub_le (refines_cpu_cell_word (href))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_cpu_bound (live_cpu_cell_places (hlive)) (hceil)));
 
 pub theorem gpu_state_cell_hi (m: Mem) (i: u32)
-    (hplan: $ plan_places (gpu_admit (mget m i)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hlive: $ live_gpu_cell m i $)
+    (hceil: $ ule plan_ceiling_gpu u100 $)
     (href: $ refines_gpu_cell m i $): $ ule (mget (gpu_admit_state m) i) u100 $
   = '(ueq_sub_le (refines_gpu_cell_word (href))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_gpu_bound (live_gpu_cell_places (hlive)) (hceil)));
 
 pub theorem state_frame_cpu_hi (m: Mem) (j: u32)
     (hframe: $ frames_cpu_cell m j $)
@@ -105,32 +127,32 @@ pub theorem source_safe_lo (x: u32): $ safe_lo (source_clamp x) $
 
 -- ── Refines ⇒ TargetSafe ────────────────────────────────────────────────
 pub theorem cpu_transfer_hi (src tgt: u32)
-    (hplan: $ plan_places (cpu_admit src) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_cpu (cpu_admit src) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu src tgt $): $ safe_hi tgt $
   = '(ueq_sub_le (refines_cpu_word (href))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_cpu_bound (hplan) (hceil)));
 
 pub theorem gpu_transfer_hi (src tgt: u32)
-    (hplan: $ plan_places (gpu_admit src) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_gpu (gpu_admit src) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $)
     (href: $ refines_gpu src tgt $): $ safe_hi tgt $
   = '(ueq_sub_le (refines_gpu_word (href))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_gpu_bound (hplan) (hceil)));
 
 pub theorem cpu_gpu_transfer_hi (src tgt: u32)
     (hmid: $ refines_gpu (cpu_admit src) tgt $)
-    (hplan: $ plan_places (gpu_admit (cpu_admit src)) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $
+    (hplan: $ plan_places_gpu (gpu_admit (cpu_admit src)) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ safe_hi tgt $
   = '(ueq_sub_le (refines_gpu_word (hmid))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_gpu_bound (hplan) (hceil)));
 
 pub theorem cpu_transfer_from_clamp (x tgt: u32)
-    (hplan: $ plan_places (cpu_admit (source_clamp x)) $)
-    (hceil: $ ule plan_ceiling u100 $)
+    (hplan: $ plan_places_cpu (cpu_admit (source_clamp x)) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $)
     (href: $ refines_cpu (source_clamp x) tgt $): $ safe_hi tgt $
   = '(ueq_sub_le (refines_cpu_word (href))
-       (plan_ceiling_bound (hplan) (hceil)));
+       (plan_ceiling_cpu_bound (hplan) (hceil)));
 
 -- ── Composed with PC03's clamp chain ────────────────────────────────────
 -- The first hop is PC03's, so these are PC03's own `edge1_bound`/
@@ -140,12 +162,12 @@ pub theorem clamp_ir_bound (x i: u32) (h: $ edge_src_ir x i $):
 
 pub theorem clamp_chain_cpu_hi (x i tgt: u32)
     (hsrc: $ edge_src_ir x i $) (href: $ refines_cpu i tgt $)
-    (hplan: $ plan_places (cpu_admit i) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $
+    (hplan: $ plan_places_cpu (cpu_admit i) $)
+    (hceil: $ ule plan_ceiling_cpu u100 $): $ safe_hi tgt $
   = '(cpu_transfer_hi (hplan) (hceil) (href));
 
 pub theorem clamp_chain_gpu_hi (x i tgt: u32)
     (hsrc: $ edge_src_ir x i $) (href: $ refines_gpu i tgt $)
-    (hplan: $ plan_places (gpu_admit i) $)
-    (hceil: $ ule plan_ceiling u100 $): $ safe_hi tgt $
+    (hplan: $ plan_places_gpu (gpu_admit i) $)
+    (hceil: $ ule plan_ceiling_gpu u100 $): $ safe_hi tgt $
   = '(gpu_transfer_hi (hplan) (hceil) (href));

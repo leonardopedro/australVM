@@ -183,8 +183,8 @@ def main() -> int:
             ok = refused(
                 "UL6: an unrelated premise in place of the plan's ceiling is refused",
                 spec.read_text().replace(
-                    "(hceil: $ ule plan_ceiling u100 $)",
-                    "(hceil: $ ueq plan_ceiling u100 $)",
+                    "(hceil: $ ule plan_ceiling_cpu u100 $)",
+                    "(hceil: $ ueq plan_ceiling_cpu u100 $)",
                     1,
                 ),
                 None,
@@ -195,8 +195,8 @@ def main() -> int:
             ok = refused(
                 "UL6: a plan ceiling outside the admitted model is refused",
                 spec.read_text().replace(
-                    "(hceil: $ ule plan_ceiling u100 $)",
-                    "(hceil: $ ule plan_ceiling u101 $)",
+                    "(hceil: $ ule plan_ceiling_cpu u100 $)",
+                    "(hceil: $ ule plan_ceiling_cpu u101 $)",
                     1,
                 ),
                 None,
@@ -208,8 +208,33 @@ def main() -> int:
             ok = refused(
                 "UL6: a plan premise about the source word, not the image, is refused",
                 spec.read_text().replace(
-                    "(hplan: $ plan_places (cpu_admit src) $)",
-                    "(hplan: $ plan_places src $)",
+                    "(hplan: $ plan_places_cpu (cpu_admit src) $)",
+                    "(hplan: $ plan_places_cpu src $)",
+                    1,
+                ),
+                None,
+            )
+        # 2c. The CPU edge's ceiling replaced by the GPU edge's: the two plans
+        #     are separate figures, so one edge's ceiling cannot bound the other.
+        if ok:
+            ok = refused(
+                "UL6: the GPU plan's ceiling used for the CPU edge is refused",
+                spec.read_text().replace(
+                    "(hceil: $ ule plan_ceiling_cpu u100 $)",
+                    "(hceil: $ ule plan_ceiling_gpu u100 $)",
+                    1,
+                ),
+                None,
+            )
+        # 2d. A live cell of the CPU edge replaced by a GPU live cell: the
+        #     domain predicate is per edge, so the state theorem no longer
+        #     consumes the premise it states.
+        if ok:
+            ok = refused(
+                "UL6: a GPU live cell in place of a CPU live cell is refused",
+                spec.read_text().replace(
+                    "(hlive: $ live_cpu_cell m i $)",
+                    "(hlive: $ live_gpu_cell m i $)",
                     1,
                 ),
                 None,

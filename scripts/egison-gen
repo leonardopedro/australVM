@@ -593,21 +593,55 @@ DEFAULT_FOLD_LOOP = """        while advanceRow(&!c) do
 # stores per row. The DFS order is exactly the nested loop below, so the fold
 # walks it directly and leaves the generic stepping path for breadth-first
 # (whose order is a different traversal).
+# The checksum reduction is delayed for small non-negative target cells, as in
+# `set_pairs`: `total` stays congruent modulo 1000000007, and is divided only
+# when it exceeds 5e15 (every 4 rows for cells <= 1e9). The pre-scan keeps the
+# old per-row path for any larger or negative cell.
 LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
             while advanceRow(&!c) do
 """ + fold_row("                ", "c.left", "c.right") + """            end while;
         else
+            let readable: Pointer[Int64] := c.base;
             var count: Index := c.count;
             var i: Index := c.position;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < count do
+                let value: Int64 := readable[check];
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
             while (i + 2) <= count do
-                let left: Int64 := get(c.target, i);
+                let left: Int64 := readable[i];
                 var j: Index := i + 1;
                 while j < count do
-                    let right: Int64 := get(c.target, j);
-""" + fold_row("                    ", "left", "right") + """                    j := j + 1;
+                    let right: Int64 := readable[j];
+                    case mode of
+                        when SumOf do
+                            total := total + (left + right);
+                        when ChecksumOf do
+                            total := total * 131;
+                            total := total + ((left * 31) + right);
+                            if (not small) or (total > 5000000000000000) then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                    end case;
+                    j := j + 1;
                 end while;
                 i := i + 1;
             end while;
+            case mode of
+                when SumOf do
+                    skip;
+                when ChecksumOf do
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
         end if;
 """
 
@@ -619,12 +653,29 @@ LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
 # ones `advanceRow` applies — `set_even_pairs` admits only even values, and
 # dropping them changes both the rows and the checksum — so each binder's
 # condition is rendered against the value the loop already read.
+# The checksum reduction is delayed for small non-negative representatives:
+# `total` is congruent modulo 1000000007 to the per-row reduced value, so
+# reducing only when it exceeds 5e15 (every 4 rows for values <= 1e9) gives
+# the same result as one division per row while dividing ~4x less. The
+# pre-scan keeps the old per-row path for any larger or negative value, so
+# semantics do not change outside that range.
 SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
             while advanceRow(&!c) do
 """ + fold_row("                ", "c.left", "c.right") + """            end while;
         else
             var reps: Index := c.repCount;
             var i: Index := c.position;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < reps do
+                let value: Int64 := get(c.reps, check);
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
             while i < reps do
                 let left: Int64 := get(c.reps, i);
                 if {left_condition} then
@@ -637,7 +688,19 @@ SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                     while j < reps do
                         let right: Int64 := get(c.reps, j);
                         if {right_condition} then
-""" + fold_row("                            ", "left", "right") + """                        else
+                            case mode of
+                                when SumOf do
+                                    total := total + (left + right);
+                                when ChecksumOf do
+                                    total := total * 131;
+                                    total := total + ((left * 31) + right);
+                                    if (not small) or (total > 5000000000000000) then
+                                        total := total - ((total / 1000000007) * 1000000007);
+                                    else
+                                        skip;
+                                    end if;
+                            end case;
+                        else
                             skip;
                         end if;
                         j := j + 1;
@@ -647,6 +710,69 @@ SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                 end if;
                 i := i + 1;
             end while;
+            case mode of
+                when SumOf do
+                    skip;
+                when ChecksumOf do
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
+        end if;
+"""
+
+# `multiset_pairs` DFS rows are the full `count x count` product with `i = j`
+# skipped, in `i`-major order, so its fold runs the nested loop directly
+# instead of paying `advanceRow` per row. The checksum reduction is delayed
+# like the list and set folds, with the old per-row path kept for cells outside
+# the small non-negative range.
+MULTISET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+""" + fold_row("                ", "c.left", "c.right") + """            end while;
+        else
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.target));
+            var count: Index := c.count;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < count do
+                let value: Int64 := readable[check];
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
+            var i: Index := 0;
+            while i < count do
+                let left: Int64 := readable[i];
+                var j: Index := 0;
+                while j < count do
+                    if j /= i then
+                        let right: Int64 := readable[j];
+                        case mode of
+                            when SumOf do
+                                total := total + (left + right);
+                            when ChecksumOf do
+                                total := total * 131;
+                                total := total + ((left * 31) + right);
+                                if (not small) or (total > 5000000000000000) then
+                                    total := total - ((total / 1000000007) * 1000000007);
+                                else
+                                    skip;
+                                end if;
+                        end case;
+                    else
+                        skip;
+                    end if;
+                    j := j + 1;
+                end while;
+                i := i + 1;
+            end while;
+            case mode of
+                when SumOf do
+                    skip;
+                when ChecksumOf do
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
         end if;
 """
 
@@ -673,7 +799,7 @@ LIST_PAIRS_DFS = """        var i: Index := cursor->position;
             cursor->position := cursor->count;
             return false;
         end if;
-        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let readable: Pointer[Int64] := cursor->base;
         let left: Int64 := readable[i];
         let j: Index := cursor->inner;
         let right: Int64 := readable[j];
@@ -896,24 +1022,19 @@ SET_STREAM_SIGNATURES = '''    """
 SET_STREAM_LOOP = '''
             while searching do
             if cursor->breadth then
-                if i > sum then
-                    sum := sum + (1 : Int64);
-                    i := 0 : Int64;
-                end if;
                 let leftIndex: Int64 := i;
                 let rightIndex: Int64 := sum - i;
                 let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
                 let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
-                if sum > cursor->seriesReach then
-                    cursor->seriesReach := sum;
-                end if;
+                cursor->seriesReach := sum;
                 if i >= sum then
-                    cursor->seriesSum := sum + (1 : Int64);
-                    cursor->seriesIndex := 0 : Int64;
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
                 else
-                    cursor->seriesSum := sum;
-                    cursor->seriesIndex := i + (1 : Int64);
+                    i := i + (1 : Int64);
                 end if;
+                cursor->seriesSum := sum;
+                cursor->seriesIndex := i;
 {accept}
                 sum := cursor->seriesSum;
                 i := cursor->seriesIndex;
@@ -932,6 +1053,44 @@ SET_STREAM_LOOP = '''
             end if;
             end while;
 '''
+
+# The ascending stream's representative test is always true, and its predicates
+# are either absent (`true`) or cheap filters; when both conditions are `true`
+# the generic retry loop can never repeat, so this loop drops `searching`, the
+# zero left index multiply and the dead state reload after the return.
+SET_STREAM_LOOP_DIRECT = '''            if cursor->breadth then
+                let leftIndex: Int64 := i;
+                let rightIndex: Int64 := sum - i;
+                let left: Int64 := cursor->seriesFirst + (cursor->seriesStep * leftIndex);
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                cursor->seriesReach := sum;
+                if i >= sum then
+                    sum := sum + (1 : Int64);
+                    i := 0 : Int64;
+                else
+                    i := i + (1 : Int64);
+                end if;
+                cursor->seriesSum := sum;
+                cursor->seriesIndex := i;
+                cursor->left := left;
+                cursor->right := right;
+                return true;
+            else
+                let rightIndex: Int64 := cursor->seriesSum;
+                let left: Int64 := cursor->seriesFirst;
+                let right: Int64 := cursor->seriesFirst + (cursor->seriesStep * rightIndex);
+                if rightIndex > cursor->seriesReach then
+                    cursor->seriesReach := rightIndex;
+                else
+                    skip;
+                end if;
+                cursor->seriesSum := rightIndex + (1 : Int64);
+                cursor->left := left;
+                cursor->right := right;
+                return true;
+            end if;
+'''
+
 
 def stream_accept(left_condition, right_condition):
     if left_condition == "true" and right_condition == "true":
@@ -1056,20 +1215,36 @@ SET_BUILD_REPRESENTATIVES = '''        var reps: Target := allocate(count);
         let targetReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(target));
         var repsBase: Address[Int64] := addressOf(reps);
         let repsReadable: Pointer[Int64] := @embed(Pointer[Int64], "$1", repsBase);
+        var haveMax: Bool := false;
+        var maxValue: Int64 := 0;
         while at < count do
             let value: Int64 := targetReadable[at];
-            var seen: Bool := false;
-            var k: Index := 0;
-            while (k < repCount) and (not seen) do
-                if repsReadable[k] = value then
-                    seen := true;
-                else
-                    k := k + 1;
-                end if;
-            end while;
-            if not seen then
+            if haveMax and (value > maxValue) then
                 repsBase[repCount] := value;
                 repCount := repCount + 1;
+                maxValue := value;
+            else
+                var seen: Bool := false;
+                var k: Index := 0;
+                while (k < repCount) and (not seen) do
+                    if repsReadable[k] = value then
+                        seen := true;
+                    else
+                        k := k + 1;
+                    end if;
+                end while;
+                if not seen then
+                    repsBase[repCount] := value;
+                    repCount := repCount + 1;
+                    if not haveMax then
+                        haveMax := true;
+                        maxValue := value;
+                    else
+                        skip;
+                    end if;
+                else
+                    skip;
+                end if;
             end if;
             at := at + 1;
         end while;
@@ -1506,7 +1681,7 @@ LIST_PAIRS_BFS = '''            var i: Index := cursor->position;
             else
                 skip;
             end if;
-            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+            let readable: Pointer[Int64] := cursor->base;
             while (i + span) < cursor->count do
                 let left: Int64 := readable[i];
                 let right: Int64 := readable[i + span];
@@ -1667,7 +1842,11 @@ def render(rule):
         rewind_impl=REWIND_IMPL if template == "list_pairs" else "",
         bfs_branch=bfs_branch,
         fold_loop=(
-            LIST_PAIRS_FOLD_LOOP if template == "list_pairs" else DEFAULT_FOLD_LOOP
+            LIST_PAIRS_FOLD_LOOP
+            if template == "list_pairs"
+            else MULTISET_PAIRS_FOLD_LOOP
+            if template == "multiset_pairs"
+            else DEFAULT_FOLD_LOOP
         ),
         stream_impl=(
             LIST_PAIRS_STREAM_IMPL if template == "list_pairs" else ""
@@ -1678,7 +1857,7 @@ def render(rule):
         cursor_fields=(
             "\n        outer: Index;"
             if multiset
-            else "\n        breadth: Bool;"
+            else "\n        breadth: Bool;\n        base: Pointer[Int64];"
             if template == "list_pairs"
             else ""
         ),
@@ -1695,25 +1874,25 @@ def render(rule):
         start_fields=(
             ",\n            outer => 0"
             if multiset
-            else ",\n            breadth => isBreadthFirst(strategy)"
+            else ",\n            breadth => isBreadthFirst(strategy),\n            base => @embed(Pointer[Int64], \"$1\", addressOf(target))"
             if template == "list_pairs"
             else ""
         ),
         finish_fields=(
             ", outer: Index"
             if multiset
-            else ", breadth: Bool"
+            else ", breadth: Bool, base: Pointer[Int64]"
             if template == "list_pairs"
             else ""
         ),
         finish_release="",
-        pragma="pragma Unsafe_Module;\n\n" if template == "list_pairs" else "",
+        pragma="pragma Unsafe_Module;\n\n" if template in ("list_pairs", "multiset_pairs") else "",
         memory_import=(
             "import Austral.Memory (Pointer);\n"
-            if template == "list_pairs"
+            if template in ("list_pairs", "multiset_pairs")
             else ""
         ),
-        address_import=",\n    addressOf" if template == "list_pairs" else "",
+        address_import=",\n    addressOf" if template in ("list_pairs", "multiset_pairs") else "",
     )
 
 
@@ -1796,10 +1975,15 @@ def render_set(rule, module, header, params):
         rewind_impl="",
         bfs_branch="",
         stream_impl=SET_STREAM_IMPL.format(
-            ascending_loop=SET_STREAM_LOOP.format(
-                accept=stream_accept(
-                    ascending_stream_conditions["leftIndex"],
-                    ascending_stream_conditions["rightIndex"],
+            ascending_loop=(
+                SET_STREAM_LOOP_DIRECT
+                if ascending_stream_conditions["leftIndex"] == "true"
+                and ascending_stream_conditions["rightIndex"] == "true"
+                else SET_STREAM_LOOP.format(
+                    accept=stream_accept(
+                        ascending_stream_conditions["leftIndex"],
+                        ascending_stream_conditions["rightIndex"],
+                    )
                 )
             ),
             descending_loop=SET_STREAM_LOOP.format(

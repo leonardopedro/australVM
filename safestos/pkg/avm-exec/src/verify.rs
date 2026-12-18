@@ -47,8 +47,8 @@
 //!    provider before `link_cells`, which is what makes a linked helper's text
 //!    reachable only through bytes this scan has seen.
 //! 5. **A direct branch stays inside the cell.** Every `b`, `bl`, `b.cond`,
-//!    `cbz`/`cbnz` and `tbz`/`tbnz` immediate is decoded and its target must
-//!    land in this cell's text section. A link to another cell is the
+//!    `cbz`/`cbnz`, `tbz`/`tbnz` and compare-and-branch (`cb*`/`cbb*`/`cbh*`)
+//!    immediate is decoded and its target must land in this cell's text section. A link to another cell is the
 //!    `Arm64Call` relocation's job — its word holds a zero immediate before
 //!    linking — so a branch that already leaves the cell here is a jump into a
 //!    mapping this verifier never scanned. Register-indirect `br`/`blr` name no
@@ -484,6 +484,29 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         };
                         return Err(refuse(format!(
                             "{} contains a `{form}` of x{src} into a vector register at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and this scan does not follow vector registers, so a SIMD store could write it to memory untracked",
+                            owner(offset)
+                        )));
+                    }
+                }
+                // ZT0 is the same kind of unmodelled destination: `movt
+                // zt0[...], Xt` moves a general register into ZT0, and a
+                // later `movt Xt, zt0[...]` can move it back into a general
+                // register the branch check does not see.
+                if let Some(src) = zt0_copy_source(word) {
+                    let state = states[index].unwrap_or(State::empty());
+                    let (named, copy) = match state.regs[src] {
+                        Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
+                        None => (src as u32, None),
+                    };
+                    if let Some(why) = named_register(named) {
+                        let copied = match copy {
+                            Some(copied_at) => {
+                                format!(": it was copied from x{named} at offset {copied_at}")
+                            }
+                            None => String::new(),
+                        };
+                        return Err(refuse(format!(
+                            "{} contains a `movt` of x{src} into ZT0 at offset {offset}: x{src} holds an address this scan never admitted{copied} ({why}), and this scan does not follow ZT0, so a `movt` back into a general register could branch to it",
                             owner(offset)
                         )));
                     }
@@ -935,6 +958,33 @@ fn effect(word: u32) -> Option<Effect> {
             });
         }
     }
+    // Data processing (1 source): `rbit`, `rev16`, `rev32`, `rev`, `clz`, `cls`,
+    // and the pointer-authentication forms (`pacia`/`pacib`/`pacda`/`pacdb`,
+    // `autia`/`autib`/`autda`/`autdb`, `paciza`/`pacizb`/`pacdza`/`pacdzb`,
+    // `autiza`/`autizb`/`autdza`/`autdzb`, `xpaci`/`xpacd`). The class fixes
+    // bits 30:21; every valid form writes Rd (bits 4:0) and nothing else.
+    // Register 31 there is the zero register, so it writes no general
+    // register and leaves the tracked slots live.
+    if word & 0x7FE0_0000 == 0x5AC0_0000 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Writes { dst }
+        });
+    }
+    // Min/max (immediate) (FEAT_CSSC): `smax`/`smin`/`umax`/`umin` with an
+    // 8-bit immediate. The class fixes bits 30:20 (mask 0x7FF0_0000 ==
+    // 0x11C0_0000), bits 19:18 select the operation, bits 17:10 the immediate
+    // and bits 4:0 the destination; every form writes only Rd, and register
+    // 31 there is the zero register, so it writes no general register and
+    // leaves the tracked slots live.
+    if word & 0x7FF0_0000 == 0x11C0_0000 {
+        return Some(if dst == 31 {
+            Effect::Inert
+        } else {
+            Effect::Writes { dst }
+        });
+    }
     // System-encoding forms that write a general register, which the system
     // group rule below would otherwise treat as inert. `chkfeat x16` is the
     // hint-space word `0xd503251f` and replaces x16 with the feature status.
@@ -962,6 +1012,55 @@ fn effect(word: u32) -> Option<Effect> {
             store: true,
         });
     }
+    // Tagged add/subtract (`addg`/`subg`, FEAT_MTE): fixed bits 0xFFC0_C000
+    // give 0x9180_0000 and 0xD180_0000 (bits 15:14 are fixed clear, the uimm6
+    // in bits 21:16 is scaled by 16, and the tag shift is in bits 13:10).
+    // They write the destination in bits 4:0; register 31 there is `sp`, so a
+    // write to it drops the tracked slots. A sample of 20,000 words in the
+    // two classes disassembles only to `addg`/`subg`, with the printed
+    // immediate and tag matching those fields on every form.
+    if word & 0xFFC0_C000 == 0x9180_0000 || word & 0xFFC0_C000 == 0xD180_0000 {
+        return Some(Effect::Writes { dst });
+    }
+    // Tagged tag-arithmetic (`subp`/`subps`, `irg`, `gmi`; FEAT_MTE): the
+    // class fixed bits 0xDFE0_E800 give 0x9AC0_0000 (bit 12 and bit 10 select
+    // the operation, bit 29 is the flag-setting S bit for `subp`/`subps`).
+    // `subp`/`subps` write bits 4:0, where register 31 is `xzr` (the `subps`
+    // spelling with `Rd=xzr` disassembles as `cmpp` and writes only flags);
+    // `irg` writes bits 4:0, where register 31 is `sp`; `gmi` writes bits 4:0,
+    // where register 31 is `xzr`. A sample of 20,000 words in each of the
+    // four bit-12/bit-10 classes disassembles only to these forms, with the
+    // printed destination matching bits 4:0 on every valid form and every
+    // other combination an undefined encoding.
+    if word & 0xDFE0_E800 == 0x9AC0_0000 {
+        let op = ((word >> 12) & 1, (word >> 10) & 1);
+        let sets_flags = word & 0x2000_0000 != 0;
+        return match op {
+            (0, 0) => Some(if dst == 31 {
+                Effect::Inert
+            } else {
+                Effect::Writes { dst }
+            }),
+            (1, 0) if !sets_flags => Some(Effect::Writes { dst }),
+            (1, 1) if !sets_flags => Some(if dst == 31 {
+                Effect::Inert
+            } else {
+                Effect::Writes { dst }
+            }),
+            _ => None,
+        };
+    }
+    // Checked pointer add/subtract (`addpt`/`subpt`, FEAT_CPA): fixed bits
+    // 31 and 29:21 and 15:13 give 0x9A00_2000 in mask 0xBFE0_E000, bit 30
+    // selects subtract, bits 20:16 hold Rm, bits 12:10 the left shift, bits
+    // 9:5 Rn and bits 4:0 Rd. Every valid form writes only Rd (register 31
+    // is `sp`, which drops the tracked slots), so the destination and nothing
+    // else is cleared. A sample of 20,000 words in the class disassembles
+    // only to `addpt`/`subpt`, with the printed destination matching bits 4:0
+    // on every form.
+    if word & 0xBFE0_E000 == 0x9A00_2000 {
+        return Some(Effect::Writes { dst });
+    }
     // Exception generation: `svc`/`hvc`/`smc` are refused by the scan, and
     // every other word of this class (`brk`, `hlt`, `dcps1`-`dcps3`,
     // `tenter`, `tcancel` and the undefined encodings between them) writes no
@@ -972,6 +1071,13 @@ fn effect(word: u32) -> Option<Effect> {
     // `bl` and `blr` write the link register; the other branches write none.
     if word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000 {
         return Some(Effect::Writes { dst: 30 });
+    }
+    // Compare-and-branch (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, their
+    // immediate, `cbb*` byte and `cbh*` halfword register forms, FEAT_CMPBR):
+    // a conditional direct branch reads its register operands and writes no
+    // general-purpose register, so a copy stays live across it.
+    if compare_branch_delta(word).is_some() {
+        return Some(Effect::Inert);
     }
     // b, cbz/cbnz, tbz/tbnz, b.cond, br, ret, and the system group's hints,
     // barriers, PSTATE writes and `dc`/`ic` maintenance.
@@ -998,9 +1104,12 @@ fn effect(word: u32) -> Option<Effect> {
     // address from memory and writes Rt (bits 4:0; 31 is the zero register),
     // and the pre-index form (bit 11 set) also writes its base Rn (bits 9:5;
     // 31 is `sp`). The signed-offset form writes Rt only, and bit 23 selects
-    // LDRAA or LDRAB. A load does not write memory, so the tracked `sp` slots
-    // survive except for a write-back to `sp`, which the register mask drops.
-    if word & 0xFF60_0400 == 0xF820_0400 {
+    // LDRAA or LDRAB. The offset is 10-bit signed, with its sign bit in bit 22
+    // and the low nine bits in bits 20:12 (bit 21 is fixed set), so the mask
+    // leaves bit 22 clear; a negative offset would otherwise miss the class.
+    // A load does not write memory, so the tracked `sp` slots survive except
+    // for a write-back to `sp`, which the register mask drops.
+    if word & 0xFF20_0400 == 0xF820_0400 {
         let mut mask = 0u32;
         if rt != 31 {
             mask |= 1 << rt;
@@ -1335,11 +1444,17 @@ fn effect(word: u32) -> Option<Effect> {
     }
     // Integer load/store, unscaled, post-index, pre-index, unprivileged and
     // register offset. Bit 10 is set in the post- and pre-index forms, the
-    // only two that write the base back.
+    // only two that write the base back. The signed loads (`ldrsb`/`ldrsh`/
+    // `ldrsw`, opc 10 and 11) have the same class shapes; opc 10 sign-extends
+    // to 64 bits and opc 11 to 32, and both still write only Rt (and the base
+    // on write-back). The unprivileged signed `ldursb`/`ldursh`/`ldursw` and
+    // `ldtrsb`/`ldtrsh`/`ldtrsw` are the write-back-clear forms here.
     let writeback = word & 0x0400 != 0;
     if matches!(
         word & 0x3FE0_0C00,
         0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800
+            | 0x3880_0000 | 0x3880_0400 | 0x3880_0C00 | 0x3880_0800 | 0x38A0_0800
+            | 0x38C0_0000 | 0x38C0_0400 | 0x38C0_0C00 | 0x38C0_0800 | 0x38E0_0800
     ) {
         let mut mask = 0u32;
         if rt != 31 {
@@ -1397,6 +1512,20 @@ fn effect(word: u32) -> Option<Effect> {
     // 15:12) is 0..=8; the 64-byte block forms share the class with
     // another opcode and stay undecoded.
     if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
+        return Some(Effect::Registers {
+            mask: if rt == 31 { 0 } else { 1 << rt },
+            store: true,
+        });
+    }
+    // Unprivileged atomic read-modify-write (`ldtadd`/`ldtclr`/`ldtset`/
+    // `swpt`, FEAT_LSUI, with or without acquire/release and 32- or 64-bit
+    // size): the fixed bits give 0x1920_0000 in mask 0xBF20_0000, and bits
+    // 15:10 hold the operation (0x01 add, 0x05 clear, 0x0D set, 0x21 swap).
+    // The returning forms write Rt (bits 4:0; 31 is the zero register and the
+    // `stt*` aliases), and every form writes memory, so the tracked slots drop.
+    if word & 0xBF20_0000 == 0x1920_0000
+        && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
+    {
         return Some(Effect::Registers {
             mask: if rt == 31 { 0 } else { 1 << rt },
             store: true,
@@ -1474,12 +1603,96 @@ fn effect(word: u32) -> Option<Effect> {
             _ => {}
         }
     }
+    // Memory copy and memory set (`FEAT_MOPS`): `cpyfp`/`cpyfm`/`cpyfe`,
+    // `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge`
+    // and their option variants share fixed bits 29:24 = 011001 (bit 26
+    // selects the forward-only or bidirectional copy), bit 21 clear, bit 11
+    // clear and bit 10 set, with bits 23:22 selecting prologue/main/epilogue
+    // or the memory-set group. Rd (bits 4:0) is Xd, Rn (bits 9:5) is the
+    // count Xn, and Rs (bits 20:16) is the source pointer Xs in a copy or the
+    // data byte Xs in a set. Every form writes memory; a copy writes all
+    // three general registers and a set writes Xd and Xn only (Xzr in a
+    // written field is not a general register). A sample of 20,000 words in
+    // the class disassembles only to these forms or to undefined encodings.
+    if word & 0xFB20_0C00 == 0x1900_0400 {
+        let rd = (word & 0x1F) as u32;
+        let rn = ((word >> 5) & 0x1F) as u32;
+        let rs = ((word >> 16) & 0x1F) as u32;
+        let mut mask = 0u32;
+        if rd != 31 {
+            mask |= 1 << rd;
+        }
+        if rn != 31 {
+            mask |= 1 << rn;
+        }
+        // In the memory-set group (op1 = 11) Rs is the data source and is
+        // only read; in a copy the source pointer is written back too.
+        if (word >> 22) & 3 != 3 && rs != 31 {
+            mask |= 1 << rs;
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: true,
+        });
+    }
+    // Ordered, acquire and release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp`
+    // and FEAT_LSCP `ldap`/`ldapp`/`stlp`): the fixed bits give 0x9900_0800
+    // in mask 0xBFA0_8C00. Bit 30 selects the 32- or 64-bit form, bit 22
+    // selects load or store, bit 13 distinguishes the RCpc `ldapp` form,
+    // and bits 15:12 select post/pre-index writeback (0000) or a no-offset
+    // form (0001, 0101, 0111). Rt (bits 4:0) and Rt2 (bits 20:16) are the
+    // two transfer registers; Rn (bits 9:5) is the base. A load writes both
+    // transfer registers and, when bits 15:12 are zero, the base; a store
+    // writes memory and writes the base only in the pre-index form, so its
+    // slots drop. Register 31 in a load destination is `xzr`; a base of 31
+    // is `sp` and clears the slots when it writes back.
+    if word & 0xBFA0_8C00 == 0x9900_0800 {
+        let rt = (word & 0x1F) as u32;
+        let rt2 = ((word >> 16) & 0x1F) as u32;
+        let rn = ((word >> 5) & 0x1F) as u32;
+        let load = word & 0x0040_0000 != 0;
+        let writeback = (word >> 12) & 0xF == 0;
+        let mut mask = 0u32;
+        if load {
+            if rt != 31 {
+                mask |= 1 << rt;
+            }
+            if rt2 != 31 {
+                mask |= 1 << rt2;
+            }
+        }
+        if writeback {
+            mask |= 1 << rn;
+        }
+        return Some(Effect::Registers {
+            mask,
+            store: !load,
+        });
+    }
+    // The SIMD/FP unprivileged acquire/release forms (`ldapur`/`stlur`
+    // SIMD&FP, FEAT_FP && FEAT_LRCPC3): fixed bits 29:24 = 011101, bit 21
+    // clear and bits 11:10 = 10, with bit 30 selecting the element width, bit
+    // 23 the 128-bit opcode bit and bit 22 the load (1) or store (0). They
+    // write a SIMD/FP register (no general-purpose register) and have no
+    // write-back; the store half writes memory and drops the tracked slots.
+    // A sample of 50,000 words in the class has 31,522 valid forms (15,910
+    // `ldapur`, 15,612 `stlur`) and 18,478 undefined encodings, with every
+    // valid form's printed operands matching the fields.
+    if matches!(word & 0x3F60_0C00, 0x1D40_0800 | 0x1D00_0800) {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x0040_0000 == 0,
+        });
+    }
     // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
     // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
     // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
     // register and store to memory. The unprivileged bit (bit 24) keeps their
-    // class distinct from the unscaled load/store forms above.
-    if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000) {
+    // class distinct from the unscaled load/store forms above. The bit-22
+    // opcode field splits the signed loads into the 64-bit destination class
+    // (`0x1980_0000`) and the 32-bit `ldapursb`/`ldapursh` class
+    // (`0x19C0_0000`), whose destination is the W register in bits 4:0.
+    if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000 | 0x19C0_0000) {
         return Some(if rt == 31 {
             Effect::Inert
         } else {
@@ -1613,6 +1826,33 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
         return Some((((word >> 16) & 0x1F) as usize, None));
     }
+    // The unprivileged atomic read-modify-write stores (`ldtadd`/`ldtclr`/
+    // `ldtset`/`swpt`, and the `stt*` aliases) take their stored value from
+    // Rs (bits 20:16); the returning forms also write Rt, which `effect`
+    // names. The class mask and opcode field are the same as above.
+    if word & 0xBF20_0000 == 0x1920_0000
+        && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
+    {
+        return Some((((word >> 16) & 0x1F) as usize, None));
+    }
+    // The store half of the ordered, acquire and release pair forms (`stilp`
+    // and `stlp`, FEAT_LRCPC3/FEAT_LSCP): the same mask selects the class, a
+    // clear bit 22 selects a store, and Rt (bits 4:0) and Rt2 (bits 20:16)
+    // are the two stored registers.
+    if word & 0xBFA0_8C00 == 0x9900_0800 && word & 0x0040_0000 == 0 {
+        return Some((
+            (word & 0x1F) as usize,
+            Some(((word >> 16) & 0x1F) as usize),
+        ));
+    }
+    // The memory-set forms (`setp`/`setm`/`sete`, `setgp`/`setgm`/`setge`
+    // and their option variants, FEAT_MOPS) store the least significant byte
+    // of Rs (bits 20:16), their third operand. A memory-copy form stores bytes
+    // read from memory, not a general register, so it is not read as a
+    // register store source.
+    if word & 0xFB20_0C00 == 0x1900_0400 && (word >> 22) & 3 == 3 {
+        return Some((((word >> 16) & 0x1F) as usize, None));
+    }
     // The unprivileged release stores (`stlur`/`stlurb`/`stlurh`, FEAT_LRCPC)
     // name their source in bits 4:0 like the unscaled store. The mask keeps the
     // load/store bit (22), so their acquire twins `ldapur`/`ldapurb`/`ldapurh`
@@ -1663,6 +1903,17 @@ fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
     None
 }
 
+/// The general register a move into ZT0 reads: `movt zt0[...], Xt` (SME2,
+/// direction 2). ZT0 is not followed by the copy pass, so a move of a named
+/// register there is refused before a later `movt Xt, zt0[...]` can return
+/// it to a general register. The source is bits 4:0.
+fn zt0_copy_source(word: u32) -> Option<usize> {
+    if word & 0xFFFC_8FE0 == 0xC04C_03E0 && (word >> 16) & 3 == 2 {
+        return Some((word & 0x1F) as usize);
+    }
+    None
+}
+
 /// The registers a 64-byte store writes to memory: `st64b`, `st64bv` and
 /// `st64bv0` store the eight registers starting at Rt (bits 4:0). Their load
 /// twin `ld64b` has opcode 0xD in bits 15:12 where the stores have 0x9/0xA/0xB,
@@ -1677,12 +1928,39 @@ fn block_store_sources(word: u32) -> Option<(usize, usize)> {
     None
 }
 
+/// The byte offset of a compare-and-branch (`cb<cc>` register, its immediate
+/// form, and the 32-bit `cbb<cc>` byte and `cbh<cc>` halfword register forms,
+/// FEAT_CMPBR), or `None` when `word` is not one. Bits 30:25 are fixed
+/// `111010`; bit 31 selects the 64-bit register/immediate width, bit 24 the
+/// immediate form, bits 23:21 one of the six allocated conditions (0..=3, 6,
+/// 7), and bits 15:14 the register operand kind (`00` base, `10` `cbb`, `11`
+/// `cbh`; `01` is undefined). In the immediate form bit 15 is the low bit of
+/// the 6-bit immediate and bit 14 is zero. The `cbb` and `cbh` forms exist
+/// only with `sf == 0` and have no immediate form. The target is a signed
+/// 9-bit word offset in bits 13:5 (range -1024..+1020 bytes).
+fn compare_branch_delta(word: u32) -> Option<i64> {
+    if word & 0x7E00_0000 != 0x7400_0000 || !matches!((word >> 21) & 7, 0..=3 | 6 | 7) {
+        return None;
+    }
+    let immediate = word & 0x0100_0000 != 0;
+    let form = (word >> 14) & 3;
+    if form == 1 || (immediate && form == 3) || (!immediate && form != 0 && word & 0x8000_0000 != 0)
+    {
+        return None;
+    }
+    let imm9 = (word >> 5) & 0x1FF;
+    Some((((imm9 as i64) << 55) >> 55) * 4)
+}
+
 /// The target of a direct branch, as an instruction offset from the start of
 /// the text, or `None` when `word` is not a branch. The encodings are the
-/// A64 ones: `b`/`bl` (imm26 words), `b.cond`, `cbz`/`cbnz` and `tbz`/`tbnz`
-/// (imm19/imm14 words, sign-extended). `br`/`blr` name a register, so they
-/// carry no target and are not decoded here.
+/// A64 ones: `b`/`bl` (imm26 words), `b.cond`, `cbz`/`cbnz`, `tbz`/`tbnz` and
+/// compare-and-branch (imm19/imm14/imm9 words, sign-extended). `br`/`blr`
+/// name a register, so they carry no target and are not decoded here.
 fn branch_target(word: u32, at: usize) -> Option<(i64, &'static str)> {
+    if let Some(delta) = compare_branch_delta(word) {
+        return Some((at as i64 + delta, "compare-and-branch"));
+    }
     let signed = |value: u32, bits: u32| -> i64 {
         let shift = 64 - bits;
         ((value as i64) << shift) >> shift
@@ -2347,7 +2625,23 @@ mod tests {
             // `cas`/`casp`): stxp w6, x5, x7, [x0]; stlxp w6, x5, x7, [x0];
             // swp x5, x7, [x0]; swpb w5, w7, [x0]; stadd x5, [x0];
             // ldadd x5, x7, [x0]; stset x5, [x0]; cas x0, x5, [x0];
-            // casa x0, x5, [x0]; casp x0, x1, x4, x5, [x0].
+            // casa x0, x5, [x0]; casp x0, x1, x4, x5, [x0]; the
+            // unprivileged atomics `ldtadd x5, x0, [x1]`, `swpt x5, x0, [x1]`
+            // and `sttadd x5, [x1]` take their stored value from Rs too.
+            vec![BTI_C, 0xAA15_03E5, 0x5925_0420],
+            vec![BTI_C, 0xAA15_03E5, 0x5925_8420],
+            vec![BTI_C, 0xAA15_03E5, 0x5925_043F],
+            // The memory-set forms store Rs (their third operand):
+            // mov x5, x21; setp [x0]!, x1!, x5; setgp [x0]!, x1!, x5.
+            vec![BTI_C, 0xAA15_03E5, 0x19C5_0420],
+            vec![BTI_C, 0xAA15_03E5, 0x1DC5_0420],
+            // The ordered and acquire/release pair stores write both source
+            // registers: mov x5, x21; stilp x5, x0, [x0]; stilp x0, x5,
+            // [x0]; stlp x5, x0, [x0]; stlp x0, x5, [x0].
+            vec![BTI_C, 0xAA15_03E5, 0xD900_1805],
+            vec![BTI_C, 0xAA15_03E5, 0xD905_1800],
+            vec![BTI_C, 0xAA15_03E5, 0xD900_5805],
+            vec![BTI_C, 0xAA15_03E5, 0xD905_5800],
             vec![BTI_C, 0xAA15_03E5, 0xC826_1C05],
             vec![BTI_C, 0xAA15_03E5, 0xC826_9C05],
             vec![BTI_C, 0xAA15_03E5, 0xF825_8007],
@@ -2399,7 +2693,7 @@ mod tests {
         // strh w9, [x5]; str w0, [x5]; stxp w6, x0, x9, [x5];
         // swp x0, x9, [x5]; cas x9, x0, [x5]; casp x0, x1, x2, x3, [x5];
         // stlur x0, [x5, #8]; st64b x0, [x5]; st64bv x8, x0, [x5];
-        // stgp x0, x9, [x5]
+        // stgp x0, x9, [x5]; ldtadd x9, x5, [x0]; swpt x9, x0, [x5]
         let words = vec![
             BTI_C,
             0xF900_00A0,
@@ -2416,7 +2710,14 @@ mod tests {
             0xF83F_90A0,
             0xF828_B0A0,
             0x6900_24A0,
-            0xD65F03C0,
+            0x5929_0405,
+            0x5929_84A0,
+            0x1901_0440,
+            0x19C2_0420,
+            0xD901_1840,
+            0xD901_5840,
+            0x1D80_0840,
+            0x1D65_03C0,
         ];
         let doc = avce(
             "aarch64",
@@ -2429,6 +2730,42 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("a store of a value with no provenance is not this rule's concern");
+    }
+
+    /// The SIMD/FP unprivileged acquire/release forms write vector registers
+    /// and no general register, so a copy in x5 survives them: a branch through
+    /// x5 is still refused, including when the vector field is also 5.
+    #[test]
+    fn a_vector_unprivileged_load_and_store_keep_a_copy() {
+        for word in [
+            0x1DC0_0840u32, // ldapur q0, [x2]
+            0x1DC0_0845,    // ldapur q5, [x2]: SIMD q5 is not GPR x5
+            0x1D80_0840,    // stlur q0, [x2]
+            0x1D80_0845,    // stlur q5, [x2]
+            0xDD40_0840,    // ldapur d0, [x2]
+            0xDD00_0840,    // stlur d0, [x2]
+            0x9D40_0840,    // ldapur s0, [x2]
+            0x9D00_0840,    // stlur s0, [x2]
+            0x5D40_0840,    // ldapur h0, [x2]
+            0x5D00_0840,    // stlur h0, [x2]
+        ] {
+            let words = vec![BTI_C, 0xAA15_03E5, word, 0xD61F_00A0];
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a vector unprivileged load or store keeps a copy of x21");
+            assert!(
+                refused.contains("`br x5`") && refused.contains("copied from x21"),
+                "{word:#010x}: {refused}"
+            );
+        }
     }
 
     /// The load twins of the exclusive, ordered and 64-byte stores name their
@@ -2547,6 +2884,75 @@ mod tests {
             .expect("a vector move of a value with no provenance is not this rule's concern");
     }
 
+    /// A move into ZT0 is the ZT0 counterpart of a move into a vector
+    /// register: `movt zt0[...], Xt` puts a general register into state this
+    /// pass does not follow, and a later `movt Xt, zt0[...]` can put it back
+    /// into a general register. Both a named register and a copy of one are
+    /// refused; an ordinary transfer and the `zt0` <- vector direction stay
+    /// admitted.
+    #[test]
+    fn a_zt0_copy_of_the_arena_base_is_refused() {
+        for word in [
+            0xC04E_03F5u32, // movt zt0[0], x21
+            0xC04E_13F5,    // movt zt0[8], x21
+            0xC04E_03F2,    // movt zt0[0], x18
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("ZT0 may not receive the arena base");
+            assert!(
+                refused.contains("into ZT0") && refused.contains("holds an address"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        // The same move through a `mov` copy of x21 names the copy's offset.
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&[BTI_C, 0xAA15_03E5, 0xC04E_13E5, 0xC04C_13E6, 0xD61F_00C0]),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy of the arena base may not reach ZT0");
+        assert!(refused.contains("`movt` of x5"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// A move of an ordinary value into ZT0 stays admitted: the rule is a
+    /// bound on the two named registers and their copies, not a ban on SME.
+    #[test]
+    fn a_zt0_copy_of_an_ordinary_value_is_admitted() {
+        let words = vec![
+            BTI_C,
+            0xC04E_03EC, // movt zt0[0], x12
+            0xC04E_13EC, // movt zt0[8], x12
+            0xC04C_03E5, // movt x5, zt0[0]
+            0xD65F_03C0, // ret
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a ZT0 transfer of a value with no provenance is not this rule's concern");
+    }
+
     /// A word the pass does not decode still ends a `mov` chain: a load's
     /// result is not something the scan can attribute, so the branch after it
     /// is admitted. The plan's “Not claimed” records the gap this leaves.
@@ -2575,8 +2981,14 @@ mod tests {
     /// the general registers they write, so an unrelated load, a store, a
     /// write-back form, a pair load, a prefetch, a memory-tag store, an
     /// exclusive/ordered load or store, an atomic read-modify-write or a
-    /// compare-and-swap between `mov x5, x21` and `br x5` does not launder the
-    /// copy. A load that writes the copy itself, or a write-back, exclusive
+    /// compare-and-swap, an unprivileged atomic read-modify-write form, a
+    /// memory copy or memory set (FEAT_MOPS), an ordered or acquire/release
+    /// pair form (FEAT_LRCPC3 `ldiapp`/`stilp`, FEAT_LSCP `ldap`/`ldapp`/
+    /// `stlp`), a
+    /// data-processing (1 source) form, a min/max immediate (CSSC) form or a
+    /// checked pointer add/subtract (`addpt`/`subpt`) between `mov x5, x21`
+    /// and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
+    /// exclusive
     /// status or atomic destination that overwrites the copy's register, still
     /// ends it.
     #[test]
@@ -2606,6 +3018,31 @@ mod tests {
             0xD920_0805,    // stg x5, [x0]: reads x5 as the tag, writes no register
             0xD960_0006,    // ldg x6, [x0]
             0xD9E0_0006,    // ldgm x6, [x0]
+            0x9AC1_0006,    // subp x6, x0, x1
+            0xBAC1_0006,    // subps x6, x0, x1
+            0x9AC1_001F,    // subp xzr, x0, x1 (writes no general register)
+            0xBAC1_001F,    // cmpp x0, x1 (writes flags only)
+            0x9AC1_1006,    // irg x6, x0, x1
+            0x9AC1_101F,    // irg sp, x0, x1 (writes sp, not a copy)
+            0x9AC1_1406,    // gmi x6, x0, x1
+            0x9AC1_141F,    // gmi xzr, x0, x1 (writes no general register)
+            0x9A02_2026,    // addpt x6, x1, x2
+            0xDA02_2026,    // subpt x6, x1, x2
+            0x9A02_3C26,    // addpt x6, x1, x2, lsl #7
+            0xDA02_2C26,    // subpt x6, x1, x2, lsl #3
+            0x9A02_203F,    // addpt sp, x1, x2 (writes sp, not x5)
+            0x38C0_3C06,    // ldrsb w6, [x0, #3]! (writes x6 and x0)
+            0x38C0_3406,    // ldrsb w6, [x0], #3 (writes x6 and x0)
+            0x38DF_D006,    // ldursb w6, [x0, #-3]
+            0x38E2_6806,    // ldrsb w6, [x0, x2]
+            0x38C0_3806,    // ldtrsb w6, [x0, #3]
+            0x78A2_7806,    // ldrsh x6, [x0, x2, lsl #1]
+            0xB880_3406,    // ldrsw x6, [x0], #3 (writes x6 and x0)
+            0xB880_3806,    // ldtrsw x6, [x0, #3]
+            0x3880_3C06,    // ldrsb x6, [x0, #3]! (writes x6 and x0)
+            0x789F_D006,    // ldursh x6, [x0, #-3]
+            0xF87F_E406,    // ldraa x6, [x0, #-16] (negative offset, bit 22 set)
+            0xF8FF_E406,    // ldrab x6, [x0, #-16] (negative offset, bit 22 set)
             0xD940_8006,    // ldapur x6, [x0, #8]
             0x9940_8006,    // ldapur w6, [x0, #8]
             0x1940_1006,    // ldapurb w6, [x0, #1]
@@ -2613,6 +3050,8 @@ mod tests {
             0x1980_1006,    // ldapursb x6, [x0, #1]
             0x5980_2006,    // ldapursh x6, [x0, #2]
             0x9980_4006,    // ldapursw x6, [x0, #4]
+            0x19C0_1006,    // ldapursb w6, [x0, #1]
+            0x59C0_2006,    // ldapursh w6, [x0, #2]
             0xD900_8020,    // stlur x0, [x1, #8]
             0x9900_8020,    // stlur w0, [x1, #8]
             0x1900_1020,    // stlurb w0, [x1, #1]
@@ -2691,6 +3130,8 @@ mod tests {
             0xBA02_04C0,    // rmif x6, #4, #0
             0x3A00_08CD,    // setf8 w6
             0x3A00_48CD,    // setf16 w6
+            0x9181_0806,    // addg x6, x0, #16, #2 (writes x6, not x5)
+            0xD181_0806,    // subg x6, x0, #16, #2 (writes x6, not x5)
             0xD503_251F,    // chkfeat x16 (writes x16, not x5)
             0xD50B_7726,    // gcspopm x6 (writes x6)
             0xD50B_7766,    // gcsss2 x6 (writes x6)
@@ -2704,6 +3145,30 @@ mod tests {
             0xD420_0000,    // brk #0 (writes no GPR)
             0xD440_0000,    // hlt #0 (writes no GPR)
             0xD4A0_0003,    // dcps3 (writes no GPR)
+            0xF401_0020,    // cbgt x0, x1, +4 (writes no GPR)
+            0xF500_0020,    // cbgt x0, #0, +4
+            0x75D7_8020,    // cbeq w0, #47, +4
+            0x7401_8020,    // cbbgt w0, w1, +4
+            0x7401_C020,    // cbhgt w0, w1, +4
+            0xDAC0_0026,    // rbit x6, x1 (writes x6, not x5)
+            0xDAC0_0426,    // rev16 x6, x1
+            0xDAC0_0826,    // rev32 x6, x1
+            0xDAC0_0C26,    // rev x6, x1
+            0x5AC0_0826,    // rev w6, w1
+            0xDAC0_1026,    // clz x6, x1
+            0x5AC0_1426,    // cls w6, w1
+            0xDAC1_0026,    // pacia x6, x1
+            0xDAC1_1426,    // autib x6, x1
+            0xDAC1_23E6,    // paciza x6
+            0xDAC1_3FE6,    // autdzb x6
+            0xDAC1_43E6,    // xpaci x6
+            0xDAC1_47E6,    // xpacd x6
+            0xDAC0_003F,    // rbit xzr, x1 (writes no GPR)
+            0x91C0_0426,    // smax x6, x1, #1 (writes x6, not x5)
+            0x11CB_FC26,    // smin w6, w1, #-1
+            0x91C4_0426,    // umax x6, x1, #1
+            0x11CC_0426,    // umin w6, w1, #1
+            0x91C0_043F,    // smax xzr, x1, #1 (writes no GPR)
             0x0421_0000,    // add z0.b, z0.b, z1.b
             0x25A1_1400,    // whilelt p0.s, x0, x1
             0x04E1_4C00,    // index z0.d, x0, x1
@@ -2764,6 +3229,31 @@ mod tests {
             0x08A0_7C26,    // casb w0, w6, [x1]
             0x48A0_7C26,    // cash w0, w6, [x1]
             0x4820_7C46,    // casp x0, x1, x6, x7, [x2]
+            0x5920_0426,    // ldtadd x0, x6, [x1]
+            0x5920_1426,    // ldtclr x0, x6, [x1]
+            0x5920_3426,    // ldtset x0, x6, [x1]
+            0x5920_8426,    // swpt x0, x6, [x1]
+            0x1920_0426,    // ldtadd w0, w6, [x1]
+            0x59A0_0426,    // ldtadda x0, x6, [x1]
+            0x5960_0426,    // ldtaddl x0, x6, [x1]
+            0x5920_043F,    // sttadd x0, [x1] (writes no GPR)
+            0x1901_0440,    // cpyfp [x0]!, [x1]!, x2!
+            0x1941_0440,    // cpyfm [x0]!, [x1]!, x2!
+            0x1981_0440,    // cpyfe [x0]!, [x1]!, x2!
+            0x1D01_0440,    // cpyp [x0]!, [x1]!, x2!
+            0x1901_1440,    // cpyfpwt [x0]!, [x1]!, x2!
+            0x1901_07E0,    // cpyfp [x0]!, [x1]!, xzr! (writes no xzr)
+            0x19C2_0420,    // setp [x0]!, x1!, x2
+            0x19C2_8420,    // sete [x0]!, x1!, x2
+            0x1DC2_0420,    // setgp [x0]!, x1!, x2
+            0x19DF_0420,    // setp [x0]!, x1!, xzr (source is xzr)
+            0xD941_0840,    // ldiapp x0, x1, [x2], #16 (writes x0, x1, x2)
+            0xD941_1840,    // ldiapp x0, x1, [x2] (no writeback)
+            0x9941_1840,    // ldiapp w0, w1, [x2] (32-bit no writeback)
+            0xD941_5840,    // ldap x0, x1, [x2]
+            0xD941_7840,    // ldapp x0, x1, [x2]
+            0xD901_1840,    // stilp x0, x1, [x2]
+            0xD901_5840,    // stlp x0, x1, [x2]
             0xF900_0020,    // str x0, [x1]
             0xB900_0020,    // str w0, [x1]
             0xF800_8420,    // str x0, [x1], #8
@@ -2789,7 +3279,23 @@ mod tests {
             );
         }
         for word in [
-            0xF940_0005u32, // ldr x5, [x0]: writes the copy's register
+            0x9181_0805u32, // addg x5, x0, #16, #2: writes the copy's register
+            0xD181_0805,    // subg x5, x0, #16, #2: writes the copy's register
+            0x9AC1_0005,    // subp x5, x0, x1: writes the copy's register
+            0xBAC1_0005,    // subps x5, x0, x1: writes the copy's register
+            0x9AC1_1005,    // irg x5, x0, x1: writes the copy's register
+            0x9AC1_1405,    // gmi x5, x0, x1: writes the copy's register
+            0x9A02_2025,    // addpt x5, x1, x2: writes the copy's register
+            0xDA02_2025,    // subpt x5, x1, x2: writes the copy's register
+            0x38C0_3C05,    // ldrsb w5, [x0, #3]!: writes the copy's register
+            0x38C0_34A6,    // ldrsb w6, [x5], #3: write-back overwrites x5
+            0xB880_3805,    // ldtrsw x5, [x0, #3]: writes the copy's register
+            0x78A2_7805,    // ldrsh x5, [x0, x2, lsl #1]: writes the copy's register
+            0x38DF_D005,    // ldursb w5, [x0, #-3]: writes the copy's register
+            0xB8A1_6805,    // ldrsw x5, [x0, x1]: writes the copy's register
+            0xF87F_E405,    // ldraa x5, [x0, #-16]: writes the copy's register
+            0xF8FF_ECA6,    // ldrab x6, [x5, #-16]!: write-back overwrites x5
+            0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
             0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5
@@ -2798,6 +3304,8 @@ mod tests {
             0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
             0xD940_8005,    // ldapur x5, [x0, #8]: writes the copy's register
             0x9980_4005,    // ldapursw x5, [x0, #4]: writes the copy's register
+            0x19C0_1005,    // ldapursb w5, [x0, #1]: writes the copy's register
+            0x59C0_2005,    // ldapursh w5, [x0, #2]: writes the copy's register
             0xF825_B028,    // st64bv x5, x8, [x1]: status writes the copy's register
             0xF825_A028,    // st64bv0 x5, x8, [x1]: status writes the copy's register
             0xF83F_D005,    // ld64b x5, [x0]: writes the copy's register
@@ -2812,6 +3320,27 @@ mod tests {
             0xF820_8025,    // swp x0, x5, [x1]: Rt writes x5
             0xC8A5_7C26,    // cas x5, x6, [x1]: Ws writes x5
             0x4824_7C46,    // casp x4, x5, x6, x7, [x2]: Ws pair writes x5
+            0x5920_0425,    // ldtadd x0, x5, [x1]: Rt writes x5
+            0x5920_8425,    // swpt x0, x5, [x1]: Rt writes x5
+            0x1901_0445,    // cpyfp [x5]!, [x1]!, x2!: Xd writes x5
+            0x1901_04A0,    // cpyfp [x0]!, [x1]!, x5!: Xn writes x5
+            0x1945_0440,    // cpyfm [x0]!, [x5]!, x2!: Xs writes x5
+            0x19C2_0425,    // setp [x5]!, x1!, x2: Xd writes x5
+            0x19C2_04A0,    // setp [x0]!, x5!, x2: Xn writes x5
+            0xD941_0845,    // ldiapp x5, x1, [x2], #16: Rt writes x5
+            0xD945_0840,    // ldiapp x0, x5, [x2], #16: Rt2 writes x5
+            0xD941_08A0,    // ldiapp x0, x1, [x5], #16: write-back base writes x5
+            0xD941_5845,    // ldap x5, x1, [x2]: Rt writes x5
+            0xD945_5840,    // ldap x0, x5, [x2]: Rt2 writes x5
+            0xD941_7845,    // ldapp x5, x1, [x2]: Rt writes x5
+            0xD945_7840,    // ldapp x0, x5, [x2]: Rt2 writes x5
+            0xD901_08A0,    // stilp x0, x1, [x5, #-16]!: write-back base writes x5
+            0xDAC0_0025,    // rbit x5, x1: writes the copy's register
+            0x5AC0_0825,    // rev w5, w1: writes the copy's register
+            0xDAC1_0025,    // pacia x5, x1: writes the copy's register
+            0xDAC1_43E5,    // xpaci x5: writes the copy's register
+            0x91C0_0425,    // smax x5, x1, #1: writes the copy's register
+            0x11CC_0425,    // umin w5, w1, #1: writes the copy's register
             0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
             0x3C81_04A0,    // str q0, [x5], #16: write-back overwrites x5
             0x3CC1_0CA0,    // ldr q0, [x5, #16]!: write-back overwrites x5
@@ -3036,6 +3565,11 @@ mod tests {
             (0x97FF_FFFE, "`bl`", true),         // bl -8 from offset 4: before it
             (0x5400_0210u32, "`b.cond`", false), // b.eq +64: inside
             (0x547F_FFE0, "`b.cond`", true),     // b.eq +0xffffc: past it
+            (0xF401_0200, "compare-and-branch", false), // cbgt x0, x1, +64: inside
+            (0xF401_2000, "compare-and-branch", true), // cbgt x0, x1, -1024 from offset 4
+            (0x75D7_A000, "compare-and-branch", true), // cbeq w0, #47, -1024 from offset 4
+            (0x7401_A000, "compare-and-branch", true), // cbbgt w0, w1, -1024 from offset 4
+            (0x7401_E000, "compare-and-branch", true), // cbhgt w0, w1, -1024 from offset 4
         ] {
             let mut text = entry_text();
             text[4..8].copy_from_slice(&word.to_le_bytes());
@@ -3163,4 +3697,5 @@ mod tests {
         assert_eq!(report.imports, 1);
         assert_eq!(report.relocations, 1);
     }
+
 }

@@ -44,6 +44,7 @@ module body Egison.Rules.ListPairs is
         inner: Index;
         strategy: SearchStrategy;
         breadth: Bool;
+        base: Pointer[Int64];
         left: Int64;
         right: Int64;
     end;
@@ -60,6 +61,7 @@ module body Egison.Rules.ListPairs is
             inner => 1,
             strategy => strategy,
             breadth => isBreadthFirst(strategy),
+            base => @embed(Pointer[Int64], "$1", addressOf(target)),
             left => 0 : Int64,
             right => 0 : Int64
         );
@@ -82,7 +84,7 @@ module body Egison.Rules.ListPairs is
             else
                 skip;
             end if;
-            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+            let readable: Pointer[Int64] := cursor->base;
             while (i + span) < cursor->count do
                 let left: Int64 := readable[i];
                 let right: Int64 := readable[i + span];
@@ -110,7 +112,7 @@ module body Egison.Rules.ListPairs is
             cursor->position := cursor->count;
             return false;
         end if;
-        let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(cursor->target));
+        let readable: Pointer[Int64] := cursor->base;
         let left: Int64 := readable[i];
         let j: Index := cursor->inner;
         let right: Int64 := readable[j];
@@ -197,13 +199,13 @@ module body Egison.Rules.ListPairs is
     end;
 
     function finish(cursor: Cursor): Unit is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, base: Pointer[Int64], left: Int64, right: Int64 } := cursor;
         release(target);
         return nil;
     end;
 
     function finishKeeping(cursor: Cursor): Target is
-        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, left: Int64, right: Int64 } := cursor;
+        let { target: Target, count: Index, position: Index, inner: Index, strategy: SearchStrategy, breadth: Bool, base: Pointer[Int64], left: Int64, right: Int64 } := cursor;
         return target;
     end;
 
@@ -242,25 +244,47 @@ module body Egison.Rules.ListPairs is
                 end case;
             end while;
         else
+            let readable: Pointer[Int64] := c.base;
             var count: Index := c.count;
             var i: Index := c.position;
+            var small: Bool := true;
+            var check: Index := 0;
+            while check < count do
+                let value: Int64 := readable[check];
+                if (value < 0) or (value > 1000000000) then
+                    small := false;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
             while (i + 2) <= count do
-                let left: Int64 := get(c.target, i);
+                let left: Int64 := readable[i];
                 var j: Index := i + 1;
                 while j < count do
-                    let right: Int64 := get(c.target, j);
+                    let right: Int64 := readable[j];
                     case mode of
                         when SumOf do
                             total := total + (left + right);
                         when ChecksumOf do
                             total := total * 131;
                             total := total + ((left * 31) + right);
-                            total := total - ((total / 1000000007) * 1000000007);
+                            if (not small) or (total > 5000000000000000) then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
                     end case;
                     j := j + 1;
                 end while;
                 i := i + 1;
             end while;
+            case mode of
+                when SumOf do
+                    skip;
+                when ChecksumOf do
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
         end if;
         finish(c);
         return total;
