@@ -88,6 +88,20 @@ module Egison.Rules.SetEvenPairs is
     function streamAllocated(cursor: &![StreamCursor, R]): Int64;
 
     """
+    Fold the first `rows` rows of the stream through `mode` and return the
+    accumulated Int64. The loop runs inside the rule module, so a caller does
+    not pay one cursor step and two field-read calls per row. `ChecksumOf`
+    folds `h*131 + left*31 + right`, matching `foldRows`.
+    """
+    function foldStreamPrefix(
+        seriesFirst: Int64,
+        seriesStep: Int64,
+        seriesStrategy: SearchStrategy,
+        rows: Int64,
+        mode: FoldMode
+    ): Int64;
+
+    """
     Advance to the next row without building a `Verdict`: returns `true` and
     leaves the two values readable through `rowLeft`/`rowRight`, or `false` at
     the end of the search. A caller that only tests the row saves one

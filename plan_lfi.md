@@ -8,15 +8,26 @@ submits a validated batch through the existing `rs_gpu_*` surface, never a
 device), and reconciled with
 [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
 [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) and
-[`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) on 2026-12-04 (§2c).
-- **Owner scope alignment (2026-12-04):** LFI is the execution and sandboxing
-  substrate not only for untrusted Austral CPS modules, but also for **Rust +
-  `cap-std` modules linked through AustralVM (analogous to WASM/WASI)**:
-  `cap-std` defines Rust's capability coupling (like WASI handles), while LFI +
-  `.avm` cell verification (`lfi-verify` + `avm-exec` `load_with_bti` + Cedar
-  `Execute`/`Call:<symbol>`) enforce memory, CFI, fuel, and syscall containment.
-  This replaces the need for a general umbrella compiler or direct-import MIR
-  oracle (`PLAN_umbrella_production.md` `U32` descoped).
+[`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) (reconciled 2026-12-18 in §2c).
+- **Owner scope alignment (2026-12-04, reconciled with `scripts/capstd-probe` 2026-12-08):**
+  LFI is the execution and sandboxing substrate not only for untrusted Austral
+  CPS modules, but also for **untrusted Rust guest cells linked through
+  AustralVM (analogous to WASM/WASI)**:
+  - **`cap-std` lives on the host side** (`safestos/cranelift/src/capstd_mod.rs`,
+    `--features capstd`, `InstanceCaps`, and `trusted-native` Rust providers),
+    since `scripts/capstd-probe` measured that statically linking `cap-std 3.4.6`
+    yields a 24.7 MiB `ET_REL` with 178 undefined libc symbols, 18 TLS symbols,
+    1,572 GOT relocs, 971 writable sections, and `std` syscalls refused by
+    `verify_cell`.
+  - **Untrusted LFI Rust guest cells** compile without libc/`std` staticlib
+    (`no_std` flat `ET_REL` + `.rodata`/`.data.rel.ro` → `avce-from-object` →
+    signed `.avm` **v3** cells with `data_start`), are verified on `0..data_start`
+    by `lfi-verify` (`LFI-4003`) + `load_with_bti` (`LFI-4002`) + Cedar
+    `Execute`/`Call:<symbol>`, and execute in `cps_worker --image` calling host
+    `cap-std` capability verbs (`au_cap_read`, etc., measured on `aarch64` &
+    `x86_64` CI), alongside [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12 for pure
+    Rust compute translation. This replaces the need for a general umbrella
+    compiler or direct-import MIR oracle (`PLAN_umbrella_production.md` `U32` descoped).
 - **Executed:**
   - **L0 / L1:** Why3-proved CPS admission gate (`lib/why3_plugin/cps_gate.mlw` →
     `lib/Cps_gate.ml`, `lib/Cps_audit.ml`, `LFI-2001`/`LFI-2002`).
@@ -74,7 +85,15 @@ device), and reconciled with
     `MAX_DEPTH=32`, `MAX_NODES=4096`), the module-side linear binding
     (`examples/lfi-ring/Ring.aui`/`.aum` + `RingDemo.aum`), and the tier's
     negative control (`scripts/w3-drift-controls lfi-tier-refusal`).
-- **Next executable stages:**
+- **Still open as of 2026-12-18:**
+  - **L4:** indirect branches (`br`/`blr`) and remaining undecoded AArch64 forms
+    beyond the allowlist + `x21` dataflow copy pass.
+  - **L7 / U26:** on-device Android `cps_worker` / termux-app run on hardware,
+    and expanding the host `cap-std` capability-verb table beyond `au_cap_read`
+    (write/list/stat/net) for `no_std` `.avm` v3 guest cells.
+  - **L10 / L11 / L12:** L10 stage C Android renderer, L11 on-device scaling
+    measurements, and L12 C.3(3) vendor-triggered GPU device loss.
+- **Chronological milestone log (historical "Next executable stages" delivered 2026-12-05..2026-12-14):**
   - **L4 (elevated priority, executed 2026-12-05):** `lfi-verify` /
     `scripts/lfi-object-check` load-time verification (the WASM-validation
     equivalent for externally compiled Rust+`cap-std` LFI `.avm` cells linked
@@ -4086,30 +4105,39 @@ refuses — and neither plan claims the other's evidence.
 
 ## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
 
-1. **WASM-analogous Rust+`cap-std` linking through AustralVM (replaces general umbrella compiler):**
-   - `cap-std` (`safestos/cranelift/src/capstd_mod.rs`, `--features capstd`,
-     `Dir` / host capability handles) defines the Rust capability coupling
-     (analogous to WASI file descriptors/handles), while LFI enforces the hard
-     sandbox boundary (memory clamp + `PROT_NONE` guards, `x21` pinning,
-     `bti c`/`PROT_BTI` + `lfi-verify` machine-code validation, fuel metering,
-     and `UK-4001` / Cedar `Call:<symbol>` mediation).
-   - Externally compiled Rust+`cap-std` LFI modules are packaged as signed
-     `.avm` cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), `avm-manifest`
-     `FORMAT_V4` ML-DSA-65 + Cedar capability table + declared imports/exports),
-     verified at load (`lfi-verify` + `avm-exec` `load_with_bti` `LFI-4002` +
-     Cedar `Execute`/`Call:<symbol>`), and linked alongside Austral `.avm` cells
-     through AustralVM (`avm-exec/src/linker.rs` + `cps_worker` / `LFIM` IPC).
-   - Because this covers untrusted/portable Rust without cross-language MIR/ABI
-     synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
+1. **WASM-analogous Rust+`cap-std` linking through AustralVM (reconciled with `scripts/capstd-probe`):**
+   - **Host / `trusted-native` lane:** `cap-std` (`safestos/cranelift/src/capstd_mod.rs`,
+     `--features capstd`, `Dir` / `InstanceCaps`) lives on the **host** side
+     (analogous to `wasmtime-wasi`), because `scripts/capstd-probe` established
+     that a statically linked `cap-std 3.4.6` object produces a 24.7 MiB
+     `ET_REL` with 4,633 functions, 178 undefined libc symbols, 18 TLS symbols,
+     1,572 GOT relocs, 971 writable sections, and `std` syscalls refused by
+     `verify_cell`.
+   - **Untrusted LFI Rust guest cell lane (`no_std` flat `ET_REL` → `.avm` v3 cell):**
+     Guest Rust modules compile without libc/`std` staticlib (`examples/cps-worker-cell/{RustConst,RustCapRead,RustStr,RustPtrTable,RustStrX86}.rs`
+     → `avce-from-object`) into signed `.avm` **v3** cells (`avm-manifest`
+     `FORMAT_V4` ML-DSA-65 + `data_start` rodata boundary + Cedar capability table
+     + declared imports/exports), are verified on `0..data_start` by
+     `lfi-verify` (`LFI-4003`) + `load_with_bti` (`LFI-4002`) + Cedar
+     `Execute`/`Call:<symbol>`, and execute in `cps_worker --image` (or fd 3/4/5
+     + `LFIM` IPC) calling host `cap-std` capability verbs (`au_cap_read`
+     landed on `aarch64` & `x86_64` CI; write/list/stat/net verbs next in U26)
+     by opaque root index.
+   - **Pure Rust compute translation lane:** [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12
+     (`scripts/llm-translate` + `../unfer/logos` `rust_front.rs` CoreIR/CPS +
+     `dnx-verify`) lowers pure Rust fragments directly to Austral CPS,
+     inheriting `lib/Totality.ml` **`fold` termination** and LFI L1–L7 natively.
+   - Because these lanes cover portable/untrusted Rust without cross-language
+     MIR/ABI synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
      descopes `U32` (`rustc_driver` direct-import oracle), `U31` (async), and
-     general untrusted-Cargo/arbitrary-cdylib umbrella sandboxing; `umbrella_worker`
-     + `cap-std` remains scoped to the existing `trusted-native` adapter path.
+     general libc/std/arbitrary-cdylib umbrella sandboxing; `umbrella_worker` +
+     `cap-std` stays scoped to the existing `trusted-native` adapter path.
 2. **Worker and OS isolation boundaries (distinct roles):**
-   - `safestos/cranelift/src/bin/cps_worker.rs` (L7) + `ipc.rs` (`LFIM` port/ring)
-     host **untrusted Austral CPS cells and LFI-sandboxed Rust+`cap-std` cells**
-     in an fd-only fresh `exec` with fixed-base sealed arena memfd
-     (`SHARED_ARENA_BASE`), no arbitrary unverified `dlopen` cdylib loading, and
-     Android `OpenShellSandboxService` hosting.
+   - `safestos/cranelift/src/bin/cps_worker.rs` (`--image` and L7) + `ipc.rs`
+     (`LFIM` port/ring) host **untrusted Austral CPS cells and `no_std` LFI
+     Rust `.avm` v3 cells** calling host `cap-std` verbs, with fixed-base
+     sealed arena memfd (`SHARED_ARENA_BASE`), no arbitrary unverified `dlopen`
+     cdylib loading, and Android `OpenShellSandboxService` hosting.
    - `umbrella/src/bin/umbrella_worker.rs` (`PLAN_umbrella_production.md` `U23`,
      `AWKR` IPC) stays focused on **existing `trusted-native` host adapters**
      (`--project`, `--provider`, `--adapter`, `cap-std`/`rs_cap_*`) one
@@ -4158,13 +4186,18 @@ refuses — and neither plan claims the other's evidence.
    handles and length-checked copies / `LFIM` TLV messages, verifying guest
    `(ptr, len)` spans lie inside `[arena_base, arena_base + arena_len)` rather
    than passing raw host pointers into `__sandbox_load`.
-5. **`avm-pkg` BTI & signing seams:** L4 BTI admission is already live in
-   `safestos/pkg/avm-exec/src/loader.rs` (`load_with_bti`, `LoadError::Bti`,
-   `LFI-4002`, `AVM_CELL_BTI=1`) and `examples/nix-pkg/exec-image-aarch64.rs`
-   (`bti-exec-selfcheck.sh`). `safestos/pkg/avm-manifest` `FORMAT_V4` ML-DSA-65
-   (and `FORMAT_V5` for §11's `prefix_profile`/`prefix_mode`) + `--allow-signer`
-   is the repo's single cryptographic signing layer for manifests and `.avm`
-   cells ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
+5. **`avm-pkg` BTI, `.avm` v3 (`data_start`), & signing seams:** L4 admission is
+   already live in `safestos/pkg/avm-exec/src/loader.rs` (`load_with_bti`,
+   `LoadError::Bti`, `LFI-4002`, `AVM_CELL_BTI=1`) calling `verify::verify_cell`
+   (`LFI-4003`, scanning `0..data_start` for owner and providers before
+   `link_cells`), alongside `avce-from-object` (packing flat `ET_REL` objects
+   and reachable `.rodata`/`.data.rel.ro` into `.avm` **v3** cells) and
+   `examples/nix-pkg/exec-image-aarch64.rs` (`bti-exec-selfcheck.sh`).
+   `safestos/pkg/avm-manifest` `FORMAT_V4` ML-DSA-65 (`FORMAT_V5` for §11's
+   `prefix_profile`/`prefix_mode`) + `--allow-signer` + shared
+   `avm_manifest::cell_builder` provide the repo's single cryptographic layer
+   for manifests and `.avm` cells (`umbrella --emit-cell` + `share/umbrella/trust/store`;
+   [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §10).
 6. **GPU: `PLAN_gpu_kernels.md` G14/G15 are the adapter, L12 is the confinement:**
    the module-facing GPU surface is the `rs_gpu_*` ABI implemented in
    `safestos/gpu/src/service.rs` and declared in `stdlib/gpu/Jobs.aui`/`.aum`
@@ -4175,9 +4208,11 @@ refuses — and neither plan claims the other's evidence.
    evidence: G14 is about the adapter contract, L12 about what a *sandboxed*
    module is allowed to describe.
 7. **Cranelift 0.138 & lockfile hygiene:** L4's Cranelift 0.138 bump requires
-   keeping `umbrella/Cargo.lock` and `fuzz/Cargo.lock` synchronized (`scripts/check-lockfiles`,
-   wired into `scripts/verify-invariants` in Umbrella `U25`); `safestos/pkg`
-   stays independent of Cranelift by calling `cps2cell` out-of-process.
+   keeping downstream workspace locks synchronized (`scripts/check-lockfiles` now
+   checks all 4 locks — `umbrella`, `fuzz`, `safestos/adapter-rt`, and
+   `safestos/pkg` — and is wired into `scripts/verify-invariants` in Umbrella
+   `U25`); `safestos/pkg` stays independent of Cranelift by calling `cps2cell`
+   out-of-process.
 8. **Android Suzuri packaging boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
    On Android (`app.suzuri`), `avm-pkg`'s per-package isolated store
    (`files/s/<26-b32>-<name>/` + `profile/`, `targetSdkVersion=28`, mode `0700`,
@@ -4252,6 +4287,11 @@ scripts/check-jit-parity          # every case; `scripts/check-jit-parity spans`
 3. L2: fuel units. The implementation counts **loop back edges and self-tail
    restarts**, so runtime is proportional to iterations, not instructions.
    Confirm that is the intended accounting before shipping a default budget.
+   *(Reconciled 2026-12-06: package/refined code uses `fold`
+   [`Liquid_Fold` / `Totality.ml` rules 1–2] for compile-time termination rather
+   than fuel, so `umbrella/src/{frontend,cache}.rs` deliberately neither threads
+   nor hashes `AVM_FUEL_BUDGET`; L2 loop-back-edge fuel remains the runtime
+   backstop for non-total hosted LFI modules.)*
 4. L6: **answered** — per module. Each hosted compile reserves its own region
    from `[limits] arena_bytes` and carries the base with the module; a
    per-instance split would need the region inside the instance's own address

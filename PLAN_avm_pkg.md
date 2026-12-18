@@ -1,7 +1,6 @@
 # PLAN_avm_pkg — `avm-pkg`, the content-addressed package engine
 
-**Status (2026-12-04): Sprints 1–5 shipped and Sprints 6–9 substantially
-shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
+**Status (2026-12-18): Sprints 1–5 shipped and Sprints 6–9 + §11–§12 shipped (`§9.2`–`§9.14`, `§11`, `§12`).** Landed across Sprints 6–9 and follow-on work:
 - **Sprint 6 (`§9.2`):** L3 `eval --remote` derivation-index lookup, crash-safe
   `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
   `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
@@ -33,18 +32,22 @@ shipped (`§9.2`–`§9.14`).** Landed across Sprints 6–9:
   codes, `lib/Totality.ml`'s fold-only rule set, and the bridge's real trap
   contract.
 - **Cross-plan status & checkout sync caveats:**
-  1. `avm-exec/src/loader.rs` carries LFI L4 BTI admission (`load_with_bti`,
-     `LoadError::Bti`, `LFI-4002`, `AVM_CELL_BTI=1`) exercised by
-     `examples/nix-pkg/exec-image-aarch64.rs` and `bti-exec-selfcheck.sh`
-     ([`plan_lfi.md`](plan_lfi.md) L4; see §10). Under the 2026-12-04 cross-plan
-     simplification, `.avm` cells + `avm-exec` (`linker.rs`, `loader.rs`,
-     Cedar `Execute`/`Call:<symbol>`) act as the **WASM-analogous module-linking
-     plane** connecting Austral CPS cells and LFI-sandboxed Rust+`cap-std` cells
-     through AustralVM, removing any need for a general umbrella compiler
-     ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
+  1. `avm-exec` carries **`.avm` cell v3** (`data_start` rodata boundary +
+     ML-DSA-65 trailer; v2 without data still executes, v1 refused at verify),
+     `load_with_bti` (`LFI-4002`, `AVM_CELL_BTI=1`, `examples/nix-pkg/exec-image-aarch64.rs`),
+     `lfi-verify` (`verify.rs`, `LFI-4003` scanning `0..data_start` before
+     `link_cells`), `avce-from-object` (`object_avce.rs`, packing flat
+     `ET_REL` objects into `.avm` v3 cells), and `elf_audit.rs` (§11).
+     Under the reconciled WASM/WASI architecture (`scripts/capstd-probe`
+     2026-12-08): **`cap-std` lives on the host side** (`capstd_mod.rs` /
+     `InstanceCaps`), while untrusted LFI Rust guest objects compile without
+     libc/`std` staticlib (`no_std` flat `ET_REL` → `avce-from-object` → `.avm`
+     v3 cells) and invoke host `cap-std` capability verbs (`au_cap_read`, etc.)
+     through `cps_worker --image`, alongside `§12` for pure-Rust→Austral
+     translation ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
      [`plan_lfi.md`](plan_lfi.md) §2c).
-  2. The current local `../graft` checkout is at `74f4a2e` (2026-11-24), which
-     predates the `../graft/crates/graft-avm` commits recorded in `§9.3`–`§9.6`.
+  2. The current local `../graft` checkout is at `1472b24` (predating any
+     `../graft/crates/graft-avm` directory recorded in `§9.3`–`§9.6`).
      `safestos/pkg/avm-cas/src/{pack,cover}.rs` carry the local `GAVMPK02` pack
      codec (ML-DSA-65; the retired `GAVMPK01` layout is refused, so pack
      interop with a v1 `graft-avm` needs both sides moved to v2).
@@ -80,7 +83,7 @@ the gear table (§4.1).
 ```text
 safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.lock)
 ├── avm-manifest/ shared root manifest v1–v4 + ML-DSA-65 sign/verify + chunker profile
-│                 + D24 claim envelope/gate + evidence/unbound gate
+│                 + cell_builder.rs (.avm v3 layout) + D24 claim envelope/gate + evidence/unbound gate
 ├── avm-cas/      dual-tier storage: cold CAS + ephemeral hot store
 │   ├── chunker.rs     FastCDC-style CDC, min 16K/avg 64K/max 256K, deterministic gear table
 │   ├── engine.rs      append-only packfiles, manifests (via avm-manifest), atomic index, GC
@@ -95,13 +98,18 @@ safestos/pkg/                    cargo workspace (offline-only deps; own Cargo.l
 │   ├── graph.rs       Plan / Merkle resolution / topo order / cycle detection
 │   └── memo.rs        L0 closure-guarded name lookup + L1 session memo
 │                      + L2 id-keyed store presence + L3 remote derivation-index tier
-├── avm-exec/     Sprint 3 / Sprint 9 executor
-│   ├── cell_builder.rs AVCE -> `.avm` (AVMC) serialize/parse/verify, §3.4 layout
-│   ├── loader.rs       Cedar Execute / Call:<symbol> gate + LFI L4 BTI admission (`load_with_bti`, `LFI-4002`)
+├── avm-exec/     Sprint 3 / Sprint 9 / Sprint 10 executor & verifiers
+│   ├── cell_builder.rs re-exports avm_manifest::cell_builder (AVCE -> `.avm` v3, `data_start`)
+│   ├── object_avce.rs  ELF64 `ET_REL` -> AVCE v3 (`STT_FUNC` + reachable `.rodata`/`.data.rel.ro`)
+│   ├── verify.rs       AArch64 LFI cell verifier (`LFI-4003`: text `0..data_start`, BTI, branches, copies)
+│   ├── elf_audit.rs    Android Bionic / prefix ELF role & `p_align >= 0x4000` audit (§11.4)
+│   ├── loader.rs       Cedar Execute / Call:<symbol> + `load_with_bti` (`LFI-4002`) + `verify_cell` (`LFI-4003`)
 │   ├── runner.rs       Cedar-gated, `unshare` + probed `pivot_root` + `memfd` builder/executor spawn
-│   └── linker.rs       relocations resolved against hot-store-mapped provider cells (incl. Arm64Call)
+│   ├── builder.rs      prefix-aware `stdenv.build` derivation executor (`§9.13`/`§11`)
+│   ├── linker.rs       relocations against hot-store cells (`Arm64Call`/`AdrPrelPgHi21`/`AddAbsLo12Nc`/`Prel32`, x86 PC32)
+│   └── bin/            `lfi-verify` (`--selftest`, `--dump-text`, `--emit-fixtures`), `avce-from-object`
 └── avm-cli/      `avm-pkg` binary: init, put, get, stat, store-stats, hot-stats,
-                  gc, drv-hash, eval, build, push, pull, load, hot-bench, serve, pack-repo, deploy
+                  gc, drv-hash, eval, build, push, pull, load, hot-bench, serve, pack-repo, deploy, claim, install
 ```
 
 Also in this tree but not part of this plan's surface: `avm-virtio` and
@@ -946,9 +954,13 @@ package → round-trip → execute, §4.16) and an `avm-pkg` job running
 `cargo test --workspace`, `scripts/avm-test-census` (pinned by `selftest` +
 `scripts/avm-test-census.golden`), `avm-pkg hot-bench --require`, and
 `scripts/avm-hot-bench-report` (pinned by `selftest` +
-`scripts/avm-hot-bench-report.golden`). Additionally `.github/workflows/pkg-chain.yml`
-runs the scheduled two-root four-stage bootstrap chain (`scripts/pkg-bootstrap-chain`)
-checked by `scripts/pkg-chain-report-check`. Everything else in this plan stays a
+`scripts/avm-hot-bench-report.golden`), plus `capstd-probe` (measuring why
+`cap-std 3.4.6` staticlibs fail `avce-from-object` and must remain on the
+host) and `x86_64 cell execution (U26)` (running `avce-from-object` +
+`avm-pkg` + `cps_worker` on `ubuntu-latest`). Additionally
+`.github/workflows/pkg-chain.yml` runs the scheduled two-root four-stage
+bootstrap chain (`scripts/pkg-bootstrap-chain`) checked by
+`scripts/pkg-chain-report-check`. Everything else in this plan stays a
 local-gate claim with the reproduction commands in §3 and §9; the workspace
 aggregate gate covers this tree's docs.
 
@@ -3114,66 +3126,81 @@ landed in `§9.3`–`§9.14` above.)*
 
 ## §10 Cross-plan compatibility (`plan_lfi.md`, `PLAN_umbrella_production.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
 
-1. **WASM-analogous Rust+`cap-std` LFI cell linking through AustralVM (2026-12-04 convergence):**
-   Because no general umbrella compiler is needed and `cap-std` suffices in Rust
-   ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
-   [`plan_lfi.md`](plan_lfi.md) §2c), `.avm` cells + `avm-exec` serve as the
-   shared linking plane between Austral CPS modules (`cps2cell`) and
-   LFI-sandboxed Rust+`cap-std` modules:
-   - Both sides distribute signed `.avm` cells (`avm-manifest` `FORMAT_V4`
-     ML-DSA-65 + Cedar capability table + declared imports/exports).
+1. **WASM-analogous Rust+`cap-std` LFI cell linking through AustralVM (reconciled 2026-12-18):**
+   Because no general umbrella compiler is needed and `cap-std` suffices on the
+   **host** side (`safestos/cranelift/src/capstd_mod.rs` / `InstanceCaps`),
+   `.avm` **v3** cells + `avm-exec` serve as the shared linking plane between
+   Austral CPS modules (`cps2cell`) and untrusted `no_std` LFI Rust modules
+   (`avce-from-object`), while `scripts/capstd-probe` establishes why `std`+`cap-std`
+   staticlibs stay off guest cells (24.7 MiB `ET_REL`, 178 undefined libc
+   symbols, 18 TLS, 1,572 GOT relocs, 971 writable sections):
+   - Both Austral and `no_std` Rust guest modules distribute signed `.avm` **v3**
+     cells (`avm-manifest` `FORMAT_V4` ML-DSA-65 + `data_start` rodata boundary +
+     Cedar capability table + declared imports/exports).
    - `avm-exec` verifies signer allowlists (`--allow-signer`), enforces BTI and
-     LFI admission (`load_with_bti` `LFI-4002` + `lfi-verify` when wired) and
-     Cedar `Execute`/`Call:<symbol>` (`EPERM`), links cells across the hot store
-     (`linker.rs`: `x86_64` relocations + `Arm64Call`), and hands the relocated
-     image via `memfd` (`AVM_CELL_BTI=1`) into `Runner::hermetic` (`pivot_root`)
-     or LFI's `cps_worker`, with `cap-std` capabilities mediated across the
-     boundary as opaque host handles (analogous to WASI descriptors).
-2. **LFI L4 BTI cell-loader seam (landed):** `safestos/pkg/avm-exec/src/loader.rs`
-   implements LFI L4 Branch Target Identification admission for `.avm` cells via
-   `load_with_bti` / `LoadError::Bti`: when `AVM_LFI_BTI=1` is active (or
-   `require_bti = true`), every declared AArch64 entry in the cell and its
-   providers must begin with `bti c` (`0xD503245F`) or fail closed with
-   `LFI-4002` before any execution image is rendered. Accepted BTI images emit
-   `bti: true` in JSON and pass `AVM_CELL_BTI=1` into the child environment so
-   the executor maps text pages with `PROT_BTI` (`examples/nix-pkg/exec-image-aarch64.rs`
-   and `bti-exec-selfcheck.sh`; see [`plan_lfi.md`](plan_lfi.md) L4).
+     LFI admission (`load_with_bti` `LFI-4002` + `verify_cell` `LFI-4003` over
+     `0..data_start`) and Cedar `Execute`/`Call:<symbol>` (`EPERM`), links cells
+     across the hot store (`linker.rs`: `x86_64` relocations + `Arm64Call` /
+     `Arm64AdrPrelPgHi21` / `Arm64AddAbsLo12Nc` / `Arm64Prel32`), and hands the
+     relocated image via `memfd` (`AVM_CELL_BTI=1`) into `cps_worker --image`
+     (measured end-to-end with `au_cap_read` on `aarch64` & `x86_64` CI) or
+     `Runner::hermetic` (`pivot_root`), with host `cap-std` capabilities
+     mediated as opaque root indices (analogous to WASI descriptors).
+   - Pure Rust compute can alternatively lower directly into Austral via **§12**
+     (`scripts/llm-translate` + `../unfer/logos` Rust→CoreIR/CPS + `dnx-verify`),
+     inheriting `lib/Totality.ml` `fold` termination and LFI natively.
+2. **LFI L4 BTI & opcode verification cell-loader seam (landed):** `safestos/pkg/avm-exec/src/loader.rs`
+   implements LFI L4 Branch Target Identification (`load_with_bti` / `LoadError::Bti`,
+   `LFI-4002`) and invokes `verify::verify_cell` (`LFI-4003`, scanning
+   `0..data_start` for owner and providers before `link_cells`): when
+   `AVM_LFI_BTI=1` is active (or `require_bti = true`), every declared AArch64
+   entry in the cell and its providers must begin with `bti c` (`0xD503245F`)
+   or fail closed before any execution image is rendered. Accepted BTI images
+   emit `bti: true` in JSON and pass `AVM_CELL_BTI=1` into the child
+   environment so the executor maps text pages with `PROT_BTI`
+   (`examples/nix-pkg/exec-image-aarch64.rs` and `bti-exec-selfcheck.sh`; see
+   [`plan_lfi.md`](plan_lfi.md) L4).
 3. **Shared ML-DSA-65 signing identity (`avm-manifest`):**
    `safestos/pkg/avm-manifest` (`FORMAT_V4` ML-DSA-65 FIPS 204; `FORMAT_V5`
    adds §11's `prefix_profile` + `prefix_mode`; legacy v1–v3 Ed25519 encodings
    parse but are refused at verification) + `--allow-signer` allowlist checks
-   provide the single cryptographic signature layer in `australVM`.
-   [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U25` aligns
-   signed bundle manifests and `D24` claim identity with `avm-manifest` v4/v5 +
-   `.avm` cells v2 rather than creating a second signing system; since
-   2026-12-05 `umbrella --emit-bundle-manifest` produces that canonical claim
-   payload and deliberately carries no signature, so `avm-manifest` remains the
-   only format that signs it, and [`plan_lfi.md`](plan_lfi.md) (§2c, Open
-   Decision 6) reuses `avm-manifest` keys if optional third-party trust-tier
-   attestation is added beyond host-enforced `[limits] ipc`.
+   and shared `avm_manifest::cell_builder` (`.avm` v3) provide the single
+   cryptographic layer in `australVM`.
+   [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U25` builds
+   and signs `.avm` cells directly via `--emit-cell` (2026-12-16), verifies
+   them against path-anchored `share/umbrella/trust/store`, produces canonical
+   unsigned `D24` claim payloads (`--emit-bundle-manifest`, checked by
+   `avm-pkg claim verify`, with `avm-pkg deploy` owning the step-3 deployment
+   gate), and [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses
+   `avm-manifest` keys if optional third-party trust-tier attestation is added
+   beyond host-enforced `[limits] ipc`.
 4. **Layered isolation roles (distinct processes; `U26` simplified):**
    - `avm-exec` `Runner` (`runner.rs`): zero-`unsafe` `unshare(1)` + probed
      `pivot_root` + Cedar `EPERM` + `memfd` (`--image /dev/fd/<n>`) for hermetic
      package derivations (`stdenv.build`, four-stage bootstrap) and `.avm` cell execution.
-   - [`plan_lfi.md`](plan_lfi.md) `cps_worker` (L7) + `ipc.rs` (`LFIM` port/ring):
+   - [`plan_lfi.md`](plan_lfi.md) `cps_worker` (`--image` / L7) + `ipc.rs` (`LFIM` port/ring):
      fd-only fresh-image `exec` with fixed-base sealed memfd arena (`SHARED_ARENA_BASE`)
      and fuel/`--lfi-sandbox`/BTI/`x21` guards for untrusted Austral CPS cells
-     and LFI-sandboxed Rust+`cap-std` `.avm` cells.
+     and `no_std` LFI Rust `.avm` v3 cells calling host `cap-std` verbs.
    - [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `umbrella_worker`
      (`U23` `AWKR`) stays scoped to existing `trusted-native` adapters with
-     `cap-std`; `U26` routes untrusted Rust through LFI+`cap-std` `.avm` cells
-     rather than building a general untrusted-Cargo/arbitrary-cdylib sandbox, and
-     `U32` (`rustc_driver` direct-import oracle) / `U31` are descoped. `sandbox.rs`
-     and [`docs/spectrum_plan.md`](docs/spectrum_plan.md) VMs remain optional
-     OS/hypervisor defense-in-depth.
-5. **Workspace decoupling, Cranelift 0.138, & compiler-flag cache keys:**
+     host `cap-std`; `U26` routes untrusted Rust through `no_std` LFI `.avm` v3
+     cells + host `cap-std` verbs (and §12 Rust→Austral translation) rather than
+     building a general libc/std or untrusted-Cargo sandbox, and `U32` / `U31`
+     are descoped. `sandbox.rs` and [`docs/spectrum_plan.md`](docs/spectrum_plan.md)
+     VMs remain optional OS/hypervisor defense-in-depth.
+5. **Workspace decoupling, Cranelift 0.138, & compiler-flag cache keys (landed):**
    `safestos/pkg` retains its own `Cargo.lock` and stays independent of Cranelift
    (spawning `cps2cell` out-of-process), so the Cranelift 0.131 → 0.138 bump in
-   `safestos/cranelift` (LFI L4, synced in Umbrella `U25` via `scripts/check-lockfiles`)
-   does not break `safestos/pkg` resolution. If [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
-   `umbrella/src/{frontend,cache}.rs` invokes `--pkg-totality` or
-   `--lfi-sandbox`, it must pass those flags explicitly and bump `cache::SCHEMA`
-   so totality-/LFI-hardened CPS artifacts cannot collide with ordinary cached CPS.
+   `safestos/cranelift` does not break `safestos/pkg` resolution;
+   `scripts/check-lockfiles` now monitors all 4 locks (`umbrella`, `fuzz`,
+   `safestos/adapter-rt`, `safestos/pkg`). On the front-end side (landed
+   2026-12-06), `umbrella/src/frontend.rs` (`frontend::Hardening`) and
+   `umbrella/src/cache.rs` (`cache::SCHEMA = "umbrella.frontend-cache/2"`) pass
+   and key `--pkg-totality=true`, `--lfi-sandbox`, and `AVM_LFI_ALLOW`/`DENY`,
+   deliberately excluding `AVM_FUEL_BUDGET` because bounded iteration uses
+   `fold` (`Liquid_Fold` / `Totality.ml` rules 1–2, counting `while` withdrawn
+   2026-12-06 in §9.11).
 6. **Suzuri Android packaging & isolated Termux conversion ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
    Suzuri (`app.suzuri`, official F-Droid-eligible, zero bundled bootstrap blob)
    consumes §11's Android profile with per-package isolated store paths

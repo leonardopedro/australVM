@@ -1017,6 +1017,20 @@ SET_STREAM_SIGNATURES = '''    """
     """
     generic [R: Region]
     function streamAllocated(cursor: &![StreamCursor, R]): Int64;
+
+    """
+    Fold the first `rows` rows of the stream through `mode` and return the
+    accumulated Int64. The loop runs inside the rule module, so a caller does
+    not pay one cursor step and two field-read calls per row. `ChecksumOf`
+    folds `h*131 + left*31 + right`, matching `foldRows`.
+    """
+    function foldStreamPrefix(
+        seriesFirst: Int64,
+        seriesStep: Int64,
+        seriesStrategy: SearchStrategy,
+        rows: Int64,
+        mode: FoldMode
+    ): Int64;
 '''
 
 SET_STREAM_LOOP = '''
@@ -1108,6 +1122,113 @@ def stream_accept(left_condition, right_condition):
         "                    end if;\n"
         "                end if;"
     ) % (left_condition, right_condition)
+
+def stream_fold_accept(pad, left_condition, right_condition, stop_searching=False):
+    body = [
+        "case mode of",
+        "    when SumOf do",
+        "        total := total + (left + right);",
+        "    when ChecksumOf do",
+        "        total := (total * 131) + ((left * 31) + right);",
+        "        if total > 5000000000000000 then",
+        "            total := total - ((total / 1000000007) * 1000000007);",
+        "        else",
+        "            skip;",
+        "        end if;",
+        "end case;",
+        "collected := collected + (1 : Int64);",
+    ]
+    if stop_searching:
+        body.append("searching := false;")
+    if left_condition == "true" and right_condition == "true":
+        return "\n".join(pad + line for line in body)
+    inner = "\n".join(pad + "        " + line for line in body)
+    return (
+        f"{pad}if {left_condition} then\n"
+        f"{pad}    if {right_condition} then\n"
+        f"{inner}\n"
+        f"{pad}    end if;\n"
+        f"{pad}end if;"
+    )
+
+
+def stream_fold_impl(ascending_conditions, descending_conditions):
+    asc_bf = stream_fold_accept(
+        "                    ",
+        ascending_conditions["leftIndex"],
+        ascending_conditions["rightIndex"],
+    )
+    asc_dfs = stream_fold_accept(
+        "                    ",
+        ascending_conditions["leftIndex"],
+        ascending_conditions["rightIndex"],
+    )
+    desc_accept = stream_fold_accept(
+        "                ",
+        descending_conditions["leftIndex"],
+        descending_conditions["rightIndex"],
+        stop_searching=True,
+    )
+    desc_loop = SET_STREAM_LOOP.format(accept=desc_accept).replace("cursor->", "cursor.")
+    return '''    function foldStreamPrefix(
+        seriesFirst: Int64,
+        seriesStep: Int64,
+        seriesStrategy: SearchStrategy,
+        rows: Int64,
+        mode: FoldMode
+    ): Int64 is
+        var cursor: StreamCursor := startStream(seriesFirst, seriesStep, seriesStrategy);
+        var total: Int64 := 0;
+        var collected: Int64 := 0;
+        if cursor.seriesStep > (0 : Int64) then
+            if cursor.breadth then
+                while collected < rows do
+                    let leftIndex: Int64 := cursor.seriesIndex;
+                    let rightIndex: Int64 := cursor.seriesSum - leftIndex;
+                    let left: Int64 := cursor.seriesFirst + (cursor.seriesStep * leftIndex);
+                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
+                    cursor.seriesReach := cursor.seriesSum;
+                    if leftIndex >= cursor.seriesSum then
+                        cursor.seriesSum := cursor.seriesSum + (1 : Int64);
+                        cursor.seriesIndex := 0 : Int64;
+                    else
+                        cursor.seriesIndex := leftIndex + (1 : Int64);
+                    end if;
+{asc_bf}
+                end while;
+            else
+                while collected < rows do
+                    let rightIndex: Int64 := cursor.seriesSum;
+                    let left: Int64 := cursor.seriesFirst;
+                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
+                    if rightIndex > cursor.seriesReach then
+                        cursor.seriesReach := rightIndex;
+                    else
+                        skip;
+                    end if;
+                    cursor.seriesSum := rightIndex + (1 : Int64);
+{asc_dfs}
+                end while;
+            end if;
+        else
+            while collected < rows do
+                var sum: Int64 := cursor.seriesSum;
+                var i: Int64 := cursor.seriesIndex;
+                var searching: Bool := true;
+{desc_loop}
+            end while;
+        end if;
+        finishStream(cursor);
+        case mode of
+            when SumOf do
+                skip;
+            when ChecksumOf do
+                total := total - ((total / 1000000007) * 1000000007);
+        end case;
+        return total;
+    end;
+'''.format(asc_bf=asc_bf, asc_dfs=asc_dfs, desc_loop=desc_loop)
+
 
 SET_STREAM_IMPL = '''
     record StreamCursor: Linear is
@@ -1207,6 +1328,7 @@ SET_STREAM_IMPL = '''
         let cells: Int64 := (0 : Int64);
         return cells;
     end;
+{fold_impl}
 '''
 
 SET_BUILD_REPRESENTATIVES = '''        var reps: Target := allocate(count);
@@ -1991,6 +2113,10 @@ def render_set(rule, module, header, params):
                     stream_conditions["leftIndex"],
                     stream_conditions["rightIndex"],
                 )
+            ),
+            fold_impl=stream_fold_impl(
+                ascending_stream_conditions,
+                stream_conditions,
             ),
         ),
         cursor_helpers="",

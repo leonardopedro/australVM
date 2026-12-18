@@ -18,12 +18,7 @@ import Egison.Core (
 );
 import Egison.Rules.SetPairs (
     foldRows,
-    StreamCursor,
-    startStream,
-    advanceStreamRow,
-    streamRowLeft,
-    streamRowRight,
-    finishStream
+    foldStreamPrefix
 );
 
 module body Example.EgisonBenchSet is
@@ -85,29 +80,8 @@ module body Example.EgisonBenchSet is
     --- fair BFS order is the diagonal `x+y`, so the two choices advance
     --- together instead of the first one never leaving cell 0.
     ---
-    function streamPrefix(rows: Index): Int64 is
-        var cursor: StreamCursor := startStream(0 : Int64, 1 : Int64, BreadthFirst());
-        var total: Int64 := 0;
-        var steps: Index := 0;
-        var running: Bool := true;
-        while running and (steps < rows) do
-            if advanceStreamRow(&!cursor) then
-                let left: Int64 := streamRowLeft(&!cursor);
-                let right: Int64 := streamRowRight(&!cursor);
-                total := ((total * 131) + (left * 31)) + right;
-                if total > 5000000000000000 then
-                    total := total - ((total / 1000000007) * 1000000007);
-                else
-                    skip;
-                end if;
-            else
-                running := false;
-            end if;
-            steps := steps + 1;
-        end while;
-        finishStream(cursor);
-        total := total - ((total / 1000000007) * 1000000007);
-        return total;
+    function streamPrefix(rows: Int64): Int64 is
+        return foldStreamPrefix(0 : Int64, 1 : Int64, BreadthFirst(), rows, ChecksumOf());
     end;
 
     function bs_stream_first(): Int64 is
