@@ -202,6 +202,89 @@ fn the_worker_maps_a_linked_image_and_calls_its_entry() {
     );
 }
 
+/// The optional OS sandbox re-execs the same worker under the user/net/IPC
+/// namespaces, seccomp deny-list and Landlock profile in `sandbox.rs`, keeping
+/// the image descriptor, stdout and exit status. A host without unprivileged
+/// user namespaces cannot exercise it, and the test says so.
+#[test]
+fn the_os_sandbox_option_runs_the_image_confined() {
+    if returning_42().is_empty() {
+        eprintln!("SKIP (explained gap, not a pass): no synthesized function for this arch");
+        return;
+    }
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        return;
+    }
+    let path = scratch("cell-image-os-sandbox.json");
+    std::fs::write(&path, image_document(false)).expect("write the image");
+
+    let out = worker()
+        .arg("--image")
+        .arg(&path)
+        .arg("--os-sandbox")
+        .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_OS_SANDBOX_ACTIVE")
+        .output()
+        .expect("run cps_worker");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the OS-sandboxed image run failed ({}): {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("entry=main x0=42"),
+        "the confined entry did not return 42: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("sandbox=os"),
+        "the run did not report the active OS sandbox: {stdout:?}"
+    );
+}
+
+/// A granted capability root under `--os-sandbox` stays readable: the Landlock
+/// rule follows the same `--cap-root`/`--cap-rights` pair the worker parses, so
+/// the host read still returns the file's length inside the confinement.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn the_os_sandbox_option_keeps_a_granted_capability_read_working() {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        return;
+    }
+    let root = scratch("cap-os-sandbox-root");
+    std::fs::create_dir_all(&root).expect("create the granted root");
+    std::fs::write(root.join("hello.txt"), b"hello world").expect("write the granted file");
+    let image = scratch("cap-os-sandbox.json");
+    std::fs::write(&image, cap_read_image(b"hello.txt", false)).expect("write the image");
+
+    let out = worker()
+        .arg("--image")
+        .arg(&image)
+        .arg("--cap-root")
+        .arg(&root)
+        .arg("--cap-read")
+        .arg(format!("{CAP_READ:#x}"))
+        .arg("--os-sandbox")
+        .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_OS_SANDBOX_ACTIVE")
+        .output()
+        .expect("run cps_worker");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the OS-sandboxed capability run failed ({}): {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("x0=11") && stdout.contains("sandbox=os"),
+        "the confined capability read did not return 11: {stdout:?}"
+    );
+}
+
 #[test]
 fn a_provider_image_is_mapped_at_its_recorded_base() {
     if returning_42().is_empty() {

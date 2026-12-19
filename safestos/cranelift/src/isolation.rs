@@ -225,6 +225,13 @@ pub fn call_exec(
         .arg(entry)
         .arg("--fuel")
         .arg(fuel.to_string());
+    // Optional OS defense-in-depth: the worker wraps itself in the userns /
+    // netns / seccomp / Landlock profile before compiling the CPS. Off by
+    // default because the parent's `isolate = "process"` already gives a fresh
+    // address space, and an older kernel may not grant the extra layers.
+    if std::env::var("AUSTRALVM_CPS_WORKER_OS_SANDBOX").ok().as_deref() == Some("1") {
+        command.arg("--os-sandbox");
+    }
     for arg in args {
         command.arg("--arg").arg(arg.to_string());
     }

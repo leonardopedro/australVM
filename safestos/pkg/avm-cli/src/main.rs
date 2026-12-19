@@ -771,6 +771,9 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
     };
 
     let payload = store.read_assembled(&manifest).map_err(|e| e.to_string())?;
+    if let Some(report) = &claim_report {
+        bind_claim_to_artifact(report, &payload)?;
+    }
 
     // A canonical package archive installs into its own isolated slot under
     // the store root (§3.2). A bare payload keeps the single-file projection
@@ -5144,6 +5147,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             "class": c.class.as_str(),
         })).collect::<Vec<_>>(),
         "unbound": summary.unbound,
+        "cps_sha256": summary.cps_sha256,
         "channel": summary.channel.map(|channel| serde_json::json!({
             "name": channel.channel,
             "packs": channel.packs.len(),
@@ -5176,6 +5180,52 @@ fn bind_claim_to_manifest(manifest: &Manifest, claim_signer: Option<&str>) -> Re
             hex(&manifest.identity_digest())
         )),
     }
+}
+
+/// D24 payload-digest-to-artifact binding: the deployed bytes must be the
+/// `.avm` cell the signed bundle claim measured. The cell's derivation hash
+/// carries the bundle's `cps.sha256` digest, and the cell trailer must verify
+/// under the claim signer, so a claim cannot authorize another artifact even
+/// when the same signer signs both.
+fn bind_claim_to_artifact(
+    claim: &serde_json::Value,
+    artifact: &[u8],
+) -> Result<(), String> {
+    let signer = claim["signer"]
+        .as_str()
+        .ok_or_else(|| "claim report has no signer to bind the artifact".to_string())?;
+    let claimed_cps = claim["cps_sha256"]
+        .as_str()
+        .ok_or_else(|| {
+            "claim carries no bundle CPS digest (a channel claim is not a deployment bundle claim): \
+             cannot bind the deployed artifact"
+                .to_string()
+        })?;
+    let expected = unhex(claimed_cps).map_err(|e| format!("claim cps.sha256: {e}"))?;
+    if expected.len() != 32 {
+        return Err(format!(
+            "claim cps.sha256 `{claimed_cps}` is not a 32-byte digest"
+        ));
+    }
+    let view = avm_manifest::cell_builder::CellView::parse(artifact).map_err(|e| {
+        format!(
+            "claim binds a deployed .avm cell, but the artifact is not a readable cell: {e}"
+        )
+    })?;
+    let actual = hex(&view.drv_hash);
+    if actual != claimed_cps {
+        return Err(format!(
+            "claim cps.sha256 {claimed_cps} does not match the deployed cell derivation {actual}: \
+             the claim was not signed for this artifact"
+        ));
+    }
+    let verifying_key = unhex_bytes(signer).map_err(|e| format!("claim signer: {e}"))?;
+    view.verify_signature(&verifying_key).map_err(|e| {
+        format!(
+            "deployed cell signature does not verify under the claim signer {signer}: {e}"
+        )
+    })?;
+    Ok(())
 }
 
 /// `claim sign|verify` — the same gate `deploy` runs, without a deployment.
@@ -5220,6 +5270,7 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
 
     let mut claim_report: Option<serde_json::Value> = None;
+    let mut verified_claim: Option<serde_json::Value> = None;
     let mut claim_signer: Option<String> = None;
 
     // 1. Sign an emitted payload, if asked. The signer's clock and epoch are
@@ -5236,6 +5287,7 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     if let Some(path) = flag(args, "--claim") {
         let report = verify_bundle_claim(args, path)?;
         claim_signer = report["signer"].as_str().map(str::to_string);
+        verified_claim = Some(report.clone());
         claim_report = Some(report);
     }
 
@@ -5257,6 +5309,11 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     check_manifest_trust(&manifest, &trust)?;
     bind_claim_to_manifest(&manifest, claim_signer.as_deref())?;
     let deployment = Deployment::open(deployment_root(args)?);
+    if let Some(report) = &verified_claim {
+        let artifact = block_on(deployment.assemble_payload(&repo, &id))
+            .map_err(|e| e.to_string())?;
+        bind_claim_to_artifact(report, &artifact)?;
+    }
     let report = block_on(deployment.deploy(&repo, &id)).map_err(|e| e.to_string())?;
     let mut out = serde_json::json!({
         "deployment": report.deployment,
@@ -8830,6 +8887,23 @@ cp '{plan}' "$PLAN"
         serde_json::to_vec(&root).unwrap()
     }
 
+    /// A minimal `.avm` cell carrying `drv` and signed with `seed`, so a D24
+    /// claim can bind to it (`cps.sha256` is `2222…` in `claim_payload`).
+    fn claim_cell_with_drv(drv: [u8; 32], seed: [u8; 32]) -> Vec<u8> {
+        let doc = parse_avce(&avce_bytes()).expect("AVCE fixture");
+        build_cell(&BuildCell {
+            drv_hash: drv,
+            capability_table: &serde_json::json!([]),
+            avce: &doc,
+            signing_seed: &seed,
+        })
+        .expect("cell fixture")
+    }
+
+    fn claim_cell(seed: [u8; 32]) -> Vec<u8> {
+        claim_cell_with_drv([0x22u8; 32], seed)
+    }
+
     /// D24 item 3: deploy signs an emitted payload, and a deployment refuses
     /// a stale, untrusted or over-claimed claim before `current` moves.
     #[test]
@@ -8845,14 +8919,27 @@ cp '{plan}' "$PLAN"
         let seed_hex = avm_cas::engine::hex(&seed);
         let other_seed_hex = avm_cas::engine::hex(&other_seed);
         let mut ids = Vec::new();
-        for (name, body, sign) in [
-            ("one.bin", b"first".as_slice(), Some(seed_hex.as_str())),
-            ("two.bin", b"second".as_slice(), Some(seed_hex.as_str())),
-            ("unsigned.bin", b"third".as_slice(), None),
-            ("foreign.bin", b"fourth".as_slice(), Some(other_seed_hex.as_str())),
-        ] {
+        let files: Vec<(&str, Vec<u8>, Option<&str>)> = vec![
+            ("one.bin", b"first".to_vec(), Some(seed_hex.as_str())),
+            ("two.bin", claim_cell(seed), Some(seed_hex.as_str())),
+            ("unsigned.bin", b"third".to_vec(), None),
+            ("foreign.bin", b"fourth".to_vec(), Some(other_seed_hex.as_str())),
+            // Same signer, different derivation: wrong bundle bytes.
+            (
+                "wrong-drv.bin",
+                claim_cell_with_drv([0x11u8; 32], seed),
+                Some(seed_hex.as_str()),
+            ),
+            // Right derivation, cell signed by another key: not the claim signer.
+            (
+                "bad-cell-sig.bin",
+                claim_cell_with_drv([0x22u8; 32], other_seed),
+                Some(seed_hex.as_str()),
+            ),
+        ];
+        for (name, body, sign) in files {
             let f = src._dir.path().join(name);
-            write(&f, body);
+            write(&f, &body);
             let mut put = vec![f.display().to_string()];
             if let Some(seed) = sign {
                 put.push("--sign".into());
@@ -9019,6 +9106,42 @@ cp '{plan}' "$PLAN"
         )
         .unwrap_err();
         assert!(foreign.contains("does not match manifest signer"), "{foreign}");
+
+        // D24 payload-digest-to-artifact binding: the same signer's claim for
+        // this bundle is refused for a cell with a different derivation hash
+        // and for a cell whose signature is not under the claim signer.
+        let wrong_drv = deploy_id(
+            &ids[4],
+            &[
+                "--claim".into(),
+                claim.display().to_string(),
+                "--trust".into(),
+                trusted.clone(),
+                "--now".into(),
+                "1050".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            wrong_drv.contains("does not match the deployed cell derivation"),
+            "{wrong_drv}"
+        );
+        let bad_cell_sig = deploy_id(
+            &ids[5],
+            &[
+                "--claim".into(),
+                claim.display().to_string(),
+                "--trust".into(),
+                trusted.clone(),
+                "--now".into(),
+                "1050".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            bad_cell_sig.contains("signature does not verify under the claim signer"),
+            "{bad_cell_sig}"
+        );
 
         // The successful deployment is still the active one.
         let status: serde_json::Value = serde_json::from_str(
@@ -9567,10 +9690,9 @@ cp '{plan}' "$PLAN"
     fn install_runs_the_d24_claim_gate_before_writing() {
         let ts = TempStore::new();
         let seed = [0x42u8; 32];
-        let id = package_cell_signed(
+        let id = store_file_signed(
             &ts.ctx,
-            "dir-claimed",
-            "claimed",
+            &claim_cell(seed),
             "claimed",
             "1",
             seed,
@@ -9601,7 +9723,7 @@ cp '{plan}' "$PLAN"
         )
         .unwrap_err();
         assert!(error.contains("not trusted"), "{error}");
-        assert!(!ts.ctx.prefix.join("pkg/dir-claimed").exists());
+        assert!(!ts.ctx.prefix.join("lib/avm/claimed-1").exists());
         assert!(!ts.ctx.prefix.join("etc/avm/installed.toml").exists());
 
         let report: serde_json::Value = serde_json::from_str(
@@ -9621,7 +9743,32 @@ cp '{plan}' "$PLAN"
         )
         .unwrap();
         assert_eq!(report["claim"]["epoch"], 7);
-        assert!(ts.ctx.prefix.join("pkg/dir-claimed").is_dir());
+        assert!(ts.ctx.prefix.join("lib/avm/claimed-1").is_file());
+
+        // A cell with another derivation hash cannot borrow this claim.
+        let wrong = store_file_signed(
+            &ts.ctx,
+            &claim_cell_with_drv([0x11u8; 32], seed),
+            "wrong-drv",
+            "1",
+            seed,
+        );
+        let error = cmd_install(
+            &ts.ctx,
+            &[
+                wrong,
+                "--claim".into(),
+                claim_arg.clone(),
+                "--trust".into(),
+                trusted.clone(),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("does not match the deployed cell derivation"),
+            "{error}"
+        );
+        assert!(!ts.ctx.prefix.join("lib/avm/wrong-drv-1").exists());
 
         // The same claim cannot bind an unsigned artifact or one signed by a
         // different key; neither refusal writes anything.

@@ -45,10 +45,15 @@ avm-pkg deploy "$MANIFEST_HEX" \
 6. refuse an issue time beyond `--clock-skew` in the future;
 7. refuse an age beyond `--max-age`;
 8. check the shape of every measured field, then its evidence class and
-   `unbound` coverage, plus any `--require FIELD=CLASS` floors.
+   `unbound` coverage, plus any `--require FIELD=CLASS` floors;
+9. require the deployed artifact to be a readable `.avm` cell whose derivation
+   hash equals the payload's `cps.sha256`, and verify the cell's ML-DSA-65
+   trailer under the claim signer.
 
-A failure at any step exits non-zero and writes nothing; `deploy` does not
-touch `current` until the whole list passes.
+A failure at any step exits non-zero and leaves `current` and the prefix
+untouched; the artifact-binding step may cache immutable packs under the
+deployment root before refusing, and `deploy` does not switch `current` until
+the whole list passes.
 
 `deploy --claim` and `install --claim` also bind the claim to the manifest:
 the manifest's own ML-DSA-65 signature is verified (`deploy` accepts
@@ -56,10 +61,20 @@ the manifest's own ML-DSA-65 signature is verified (`deploy` accepts
 claim's verifying key must equal the manifest's signing key. A claim signed by
 another key is refused (`does not match manifest signer`), and a claim cannot
 bind an unsigned manifest (`unsigned manifest`). Both refusals happen before
-the deployment root or prefix is touched. **Limit:** this binds the two
-signatures to one signer, not the payload's measured digests to the artifact
-bytes; a signer can still attach a claim for one bundle to another artifact it
-signed.
+the deployment root or prefix is touched.
+
+The payload is then bound to the deployed bytes: `umbrella --emit-cell` puts
+the bundle's `cps.sha256` digest into the cell's derivation-hash field, and
+the gate parses the deployed artifact as that cell, refuses a different
+derivation hash (`does not match the deployed cell derivation`), and refuses
+a cell trailer not signed by the claim signer (`signature does not verify
+under the claim signer`). A channel claim (`suzuri-channel/1`) names no
+bundle digest and is refused for deployment. **Limit:** the binding covers the
+compiled cell (CPS digest via the cell derivation hash and the cell signature);
+source, provider-library and descriptor digests remain build-time identities
+that cannot be reconstructed from the cell bytes. A package archive is not a
+cell, so `deploy --claim`/`install --claim` accept bundle claims only for a
+single `.avm` cell artifact.
 
 ## Key trust
 

@@ -66,6 +66,21 @@
 //! an unsupported operation (UDP, listen, raw) and -1 for any other refusal.
 //! The handle is the root index, as for the filesystem verbs.
 //!
+//! ## Optional OS sandbox
+//!
+//! `--os-sandbox` re-execs this worker through
+//! `austral_cranelift_bridge::sandbox` (user/network/IPC namespaces,
+//! `no_new_privs`, the seccomp deny-list and Landlock), inheriting the worker's
+//! descriptors so the image/CPS/arena/result handoff is unchanged. The child
+//! sees only the worker binary, the standard runtime directories, the `--image`
+//! file's directory, the `--cap-root` directories, and the network identity
+//! files. A root granted write/create/delete/rename is the only writable
+//! directory. The profile is uniform over the `--image` and L7 modes; an empty
+//! network namespace means the guest network verbs need no ambient socket and
+//! fail when no endpoint is reachable. L7's parent enables the flag with
+//! `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1` (`isolation::call_exec`). The explicit
+//! flag refuses to run unconfined when the host grants no user namespace.
+//!
 //! `--cap-name TEXT` (repeatable) allocates `TEXT` on the host and passes
 //! `(pointer, length)` to the entry after the root indices. It exists for a
 //! caller that has no `.rodata` of its own; a cell that carries a data region
@@ -153,6 +168,11 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--os-sandbox")
+        && std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() != Some("1")
+    {
+        return run_os_sandboxed(&args);
+    }
     if let Some(image) = optional_flag(&args, "image") {
         return run_image(&args, &image);
     }
@@ -217,6 +237,123 @@ fn run() -> Result<(), String> {
         written += n as usize;
     }
     Ok(())
+}
+
+/// Push `path` onto `list` once, resolved when it exists so two spellings of
+/// one directory do not become two Landlock rules.
+fn push_sandbox_dir(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    if !list.contains(&resolved) {
+        list.push(resolved);
+    }
+}
+
+/// The confinement profile for `--os-sandbox`, derived from the same flags the
+/// worker itself parses. Writable directories exist only for capability roots
+/// whose granted rights include a mutating operation; every other input is
+/// readable, never writable.
+fn os_sandbox_profile(
+    args: &[String],
+) -> Result<austral_cranelift_bridge::sandbox::SandboxProfile, String> {
+    use austral_cranelift_bridge::capstd_mod::caps::FsRights;
+    let mut writable = Vec::new();
+    let mut readable = Vec::new();
+    let roots = repeated(args, "cap-root");
+    let rights_args = repeated(args, "cap-rights");
+    for (index, root) in roots.iter().enumerate() {
+        let rights = match rights_args.get(index) {
+            Some(text) => FsRights::parse(text)
+                .map_err(|e| format!("LFI-7003: --cap-rights {text:?}: {e}"))?,
+            None => FsRights::READ.union(FsRights::LIST),
+        };
+        let may_write = rights.contains(FsRights::WRITE)
+            || rights.contains(FsRights::CREATE)
+            || rights.contains(FsRights::DELETE)
+            || rights.contains(FsRights::RENAME);
+        if may_write {
+            push_sandbox_dir(&mut writable, std::path::PathBuf::from(root));
+        } else {
+            push_sandbox_dir(&mut readable, std::path::PathBuf::from(root));
+        }
+    }
+    for name in ["cap-net-ca", "cap-net-client-cert", "cap-net-client-key"] {
+        if let Some(path) = optional_flag(args, name) {
+            let path = std::path::Path::new(&path);
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            push_sandbox_dir(&mut readable, parent.to_path_buf());
+        }
+    }
+    if let Some(path) = optional_flag(args, "image") {
+        // avm-pkg hands the image as `/dev/fd/<memfd>`; the descriptor needs no
+        // directory grant, and `/dev`/`/proc` are already below. A real path
+        // needs its directory so Landlock lets the read through.
+        if !path.starts_with("/dev/fd/") {
+            let path = std::path::Path::new(&path);
+            if let Some(parent) = path.parent() {
+                push_sandbox_dir(&mut readable, parent.to_path_buf());
+            }
+        }
+    }
+    for dir in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc",
+        "/nix/store",
+        "/run/current-system",
+        "/proc",
+        "/dev",
+    ] {
+        push_sandbox_dir(&mut readable, std::path::PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(real) = std::fs::canonicalize(&exe) {
+            if let Some(parent) = real.parent() {
+                push_sandbox_dir(&mut readable, parent.to_path_buf());
+            }
+        }
+    }
+    Ok(austral_cranelift_bridge::sandbox::SandboxProfile {
+        writable_dirs: writable,
+        readable_dirs: readable,
+        memory_max_bytes: None,
+    })
+}
+
+/// Re-exec this worker under `sandbox.rs`'s user/net/IPC namespace, seccomp and
+/// Landlock profile, then propagate the confined child's outcome.
+fn run_os_sandboxed(args: &[String]) -> Result<(), String> {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        return Err(
+            "LFI-7003: --os-sandbox needs unprivileged user namespaces, which this host refuses"
+                .into(),
+        );
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("LFI-7003: --os-sandbox cannot resolve the worker path: {e}"))?;
+    let profile = os_sandbox_profile(args)?;
+    let mut command = austral_cranelift_bridge::sandbox::sandboxed_command_with_io(&exe, &profile);
+    command.args(args);
+    command.env("AVM_OS_SANDBOX_ACTIVE", "1");
+    let status = command
+        .status()
+        .map_err(|e| format!("LFI-7003: cannot start the OS-sandboxed worker: {e}"))?;
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(70) => Err("LFI-7004: the OS-sandboxed worker refused the arena mapping".into()),
+        Some(code) => Err(format!(
+            "LFI-7003: the OS-sandboxed worker exited with status {code}"
+        )),
+        None => Err(format!(
+            "LFI-7003: the OS-sandboxed worker was killed by signal {}",
+            status.signal().unwrap_or(0)
+        )),
+    }
 }
 
 // ── the cell image mode ─────────────────────────────────────────────────
@@ -741,8 +878,13 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         }
     };
     let bti_state = if page_has_bti(entry) { "on" } else { "off" };
+    let sandbox_state = if std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
+        " sandbox=os"
+    } else {
+        ""
+    };
     println!(
-        "entry={} x0={result} f64_bits={:#018x} bti={bti_state}{}",
+        "entry={} x0={result} f64_bits={:#018x} bti={bti_state}{}{sandbox_state}",
         entry_name,
         result as u64,
         match &bti_degraded {

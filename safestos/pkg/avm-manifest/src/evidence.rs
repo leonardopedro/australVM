@@ -208,6 +208,10 @@ pub struct PayloadSummary {
     pub format: String,
     pub claims: Vec<ClaimEvidence>,
     pub unbound: Vec<String>,
+    /// The bundle's CPS digest (64 lowercase hex), present only for a bundle
+    /// payload. A deployment compares it with the deployed `.avm` cell's
+    /// derivation hash (D24 artifact binding).
+    pub cps_sha256: Option<String>,
     /// Present only for a channel payload, which carries no evidence classes.
     pub channel: Option<ChannelSummary>,
 }
@@ -479,6 +483,7 @@ pub fn verify_payload(
             format: format.to_string(),
             claims: Vec::new(),
             unbound: Vec::new(),
+            cps_sha256: None,
             channel: Some(parse_channel(root)?),
         });
     }
@@ -639,10 +644,16 @@ pub fn verify_payload(
         }
     }
 
+    let cps_sha256 = root
+        .get("cps")
+        .and_then(|cps| cps.get("sha256"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     Ok(PayloadSummary {
         format: format.to_string(),
         claims,
         unbound,
+        cps_sha256,
         channel: None,
     })
 }

@@ -69,28 +69,36 @@ const LANDLOCK_ACCESS_FS_ALL_WRITE: u64 = LANDLOCK_ACCESS_FS_WRITE_FILE
 const LANDLOCK_ACCESS_FS_ALL_READ: u64 =
     LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
 
-const DENY_LIST: &[i64] = &[
-    libc::SYS_ptrace,
-    libc::SYS_mount,
-    libc::SYS_umount2,
-    libc::SYS_pivot_root,
-    libc::SYS_reboot,
-    libc::SYS_kexec_load,
-    libc::SYS_init_module,
-    libc::SYS_finit_module,
-    libc::SYS_delete_module,
-    libc::SYS_open_by_handle_at,
-    libc::SYS_setns,
-    libc::SYS_perf_event_open,
-    libc::SYS_bpf,
-    libc::SYS_userfaultfd,
-    libc::SYS_quotactl,
-    libc::SYS_swapon,
-    libc::SYS_swapoff,
-    libc::SYS_ioperm,
-    libc::SYS_iopl,
-    libc::SYS_kcmp,
-];
+fn deny_list() -> Vec<i64> {
+    let mut denied = vec![
+        libc::SYS_ptrace,
+        libc::SYS_mount,
+        libc::SYS_umount2,
+        libc::SYS_pivot_root,
+        libc::SYS_reboot,
+        libc::SYS_kexec_load,
+        libc::SYS_init_module,
+        libc::SYS_finit_module,
+        libc::SYS_delete_module,
+        libc::SYS_open_by_handle_at,
+        libc::SYS_setns,
+        libc::SYS_perf_event_open,
+        libc::SYS_bpf,
+        libc::SYS_userfaultfd,
+        libc::SYS_quotactl,
+        libc::SYS_swapon,
+        libc::SYS_swapoff,
+    ];
+    // `ioperm`/`iopl` exist only on x86 in libc; on other arches the denial
+    // list is the portable set above.
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        denied.push(libc::SYS_ioperm);
+        denied.push(libc::SYS_iopl);
+    }
+    denied.push(libc::SYS_kcmp);
+    denied
+}
 
 /// Whether the kernel exposes the sandbox primitives (unprivileged user namespaces).
 pub fn supported() -> bool {
@@ -118,13 +126,11 @@ fn userns_ok() -> bool {
     }
     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
 }
-/// Build a `Command` whose child runs `program` confined by `profile`. The caller then
-/// spawns it as usual; sandbox setup happens in the forked child just before `execve`.
-pub fn sandboxed_command(program: &Path, profile: &SandboxProfile) -> Command {
+/// Build a `Command` whose child runs `program` confined by `profile`, leaving the
+/// child's stdin/stdout/stderr inherited. The caller then spawns it as usual;
+/// sandbox setup happens in the forked child just before `execve`.
+pub fn sandboxed_command_with_io(program: &Path, profile: &SandboxProfile) -> Command {
     let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
 
     // Pre-canonicalize Landlock path_beneath targets so the kernel sees the resolved path.
     let resolve =
@@ -138,6 +144,17 @@ pub fn sandboxed_command(program: &Path, profile: &SandboxProfile) -> Command {
             Ok(())
         });
     }
+    cmd
+}
+
+/// Build a `Command` whose child runs `program` confined by `profile`, with stdin
+/// and stdout null and stderr inherited (the sidecar shape). The caller then
+/// spawns it as usual; sandbox setup happens in the forked child just before `execve`.
+pub fn sandboxed_command(program: &Path, profile: &SandboxProfile) -> Command {
+    let mut cmd = sandboxed_command_with_io(program, profile);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
     cmd
 }
 
@@ -249,13 +266,14 @@ fn apply_seccomp() -> std::io::Result<()> {
 /// | BPF_W | BPF_ABS on seccomp_data.nr at offset 0; 0x15 = BPF_JMP | BPF_JEQ | BPF_K; 0x06 =
 /// BPF_RET | BPF_K.)
 fn build_deny_filter() -> Vec<(u16, u8, u8, u32)> {
-    // Each JEQ must skip (DENY_LIST.len() - i) instructions — all later JEQs plus the ALLOW —
+    let denied = deny_list();
+    // Each JEQ must skip (denied.len() - i) instructions — all later JEQs plus the ALLOW —
     // so a match lands on the ERRNO tail. jt=1 (only skipping the next JEQ) would let the
     // denied syscall fall through to ALLOW.
-    let mut filters = Vec::with_capacity(DENY_LIST.len() + 2);
+    let mut filters = Vec::with_capacity(denied.len() + 2);
     filters.push((0x20, 0, 0, 0));
-    for (i, &nr) in DENY_LIST.iter().enumerate() {
-        filters.push((0x15, (DENY_LIST.len() - i) as u8, 0, nr as u32));
+    for (i, &nr) in denied.iter().enumerate() {
+        filters.push((0x15, (denied.len() - i) as u8, 0, nr as u32));
     }
     filters.push((0x06, 0, 0, 0x7fff_0000)); // SECCOMP_RET_ALLOW
     filters.push((0x06, 0, 0, 0x0005_0000 | 1)); // ERRNO|EPERM
@@ -358,9 +376,10 @@ mod tests {
 
     #[test]
     fn deny_list_contains_mount_and_ptrace() {
-        assert!(DENY_LIST.contains(&libc::SYS_ptrace));
-        assert!(DENY_LIST.contains(&libc::SYS_mount));
-        assert!(DENY_LIST.contains(&libc::SYS_pivot_root));
+        let denied = deny_list();
+        assert!(denied.contains(&libc::SYS_ptrace));
+        assert!(denied.contains(&libc::SYS_mount));
+        assert!(denied.contains(&libc::SYS_pivot_root));
     }
 
     #[test]
@@ -380,7 +399,7 @@ mod tests {
         // [0] LD nr
         assert_eq!(f[0].0, 0x20);
         // [1..=n] JEQs, [n+1] ALLOW, [n+2] ERRNO
-        let n = DENY_LIST.len();
+        let n = deny_list().len();
         assert_eq!(f.len(), n + 3);
         for (i, instr) in f[1..1 + n].iter().enumerate() {
             assert_eq!(instr.0, 0x15, "instruction {i} must be a JEQ");

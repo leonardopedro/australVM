@@ -39,7 +39,6 @@ pub mod module;
 pub mod netstd_mod;
 #[cfg(feature = "cedar")]
 pub mod policy;
-#[cfg(feature = "sandbox")]
 pub mod sandbox;
 pub mod tick;
 pub mod tidepool_mod;

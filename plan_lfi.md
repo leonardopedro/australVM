@@ -93,7 +93,8 @@ device), and reconciled with
     (`au_cap_write`/`au_cap_list`/`au_cap_stat`/`au_cap_delete`/`au_cap_rename`/
     `au_cap_net_*` and optional mTLS client identity flags
     `--cap-net-client-cert`/`--cap-net-client-key` landed 2026-12-18;
-    optional OS/VM wrapping remains) for `no_std` `.avm` v3 guest cells.
+    the opt-in `cps_worker --os-sandbox` OS profile landed 2026-12-19;
+    optional VM/hypervisor wrapping remains) for `no_std` `.avm` v3 guest cells.
   - **L10 / L11 / L12:** L10 stage C Android renderer, L11 on-device scaling
     measurements, and L12 C.3(3) vendor-triggered GPU device loss.
 - **Chronological milestone log (historical "Next executable stages" delivered 2026-12-05..2026-12-14):**

@@ -166,6 +166,40 @@ fn an_exec_worker_runs_in_a_fresh_image() {
     std::env::remove_var("AUSTRALVM_CPS_WORKER");
 }
 
+/// The optional OS sandbox is additive to L7: the worker re-execs itself under
+/// the userns/netns/seccomp/Landlock profile and still maps the shared arena
+/// memfd, reads the CPS memfd and writes the result pipe across the exec.
+#[test]
+fn an_exec_worker_can_run_through_the_os_sandbox() {
+    let _guard = serial();
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        return;
+    }
+    std::env::set_var("AUSTRALVM_CPS_WORKER", env!("CARGO_BIN_EXE_cps_worker"));
+    std::env::set_var("AUSTRALVM_CPS_WORKER_OS_SANDBOX", "1");
+    let base = cps::install_shared_arena(64 * 1024).expect("install a shared arena");
+    let (base, len, used) = cps::arena_state(base).expect("installed");
+    let cps = cps_return_const(77);
+    let (result, reached) = isolation::call_exec(
+        isolation::WorkerImage {
+            cps: &cps,
+            entry: "run",
+        },
+        base,
+        len,
+        used,
+        &[],
+        10_000,
+        Duration::from_secs(20),
+    )
+    .unwrap_or_else(|e| panic!("the OS-sandboxed worker must return a result: {e}"));
+    assert_eq!(result, 77);
+    assert_eq!(reached, used, "this entry allocates nothing");
+    std::env::remove_var("AUSTRALVM_CPS_WORKER");
+    std::env::remove_var("AUSTRALVM_CPS_WORKER_OS_SANDBOX");
+}
+
 /// Without a worker binary the isolated mode refuses instead of quietly running
 /// the module in the host's address space.
 #[test]

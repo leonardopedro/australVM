@@ -1493,9 +1493,20 @@ fn main() {
         let seed_hex = cli.cell_seed.as_deref().expect("validated by the parser");
         let seed = decode_hex32(seed_hex)
             .unwrap_or_else(|| die("`--cell-seed` is not 64 hex digits"));
-        let drv_hex = cli.cell_drv.as_deref().expect("validated by the parser");
-        let drv = decode_hex32(drv_hex)
-            .unwrap_or_else(|| die("`--cell-drv` is not 64 hex digits"));
+        // D24 artifact binding: the cell's derivation hash is the CPS bundle
+        // digest recorded in the claim payload, so a deployment can bind the
+        // claim to this cell's bytes. An explicit `--cell-drv` must agree.
+        let drv_hex = cps_sha256.clone();
+        if let Some(requested) = cli.cell_drv.as_deref() {
+            if requested != drv_hex {
+                die(format!(
+                    "`--cell-drv {requested}` does not match the CPS bundle digest {drv_hex}: \
+                     the cell's derivation hash binds it to the bundle claim"
+                ));
+            }
+        }
+        let drv = decode_hex32(&drv_hex)
+            .unwrap_or_else(|| die("the CPS bundle digest is not 64 hex digits"));
         let caps: serde_json::Value = match &cli.cell_caps {
             Some(cap_path) => {
                 let text = std::fs::read_to_string(cap_path).unwrap_or_else(|e| {

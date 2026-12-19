@@ -881,8 +881,19 @@ manifest's own ML-DSA-65 signature (and accepts `--allow-signer`/
 `--require-signatures`) before anything moves, and `deploy --claim` /
 `install --claim` require the claim's verifying key to equal the manifest's
 signing key: a claim cannot bind an unsigned manifest or one signed by another
-key. This binds both signatures to one signer; matching the payload's own
-measured digests against the deployed bytes remains open.
+key. This binds both signatures to one signer.
+
+**Payload-digest-to-artifact binding (U25, 2026-12-19):** `umbrella
+--emit-cell` now records the bundle's `cps.sha256` digest as the `.avm`
+cell's derivation hash (`--cell-drv` is optional; an explicit value must
+equal that digest). `deploy --claim` and `install --claim` reassemble the
+deployed bytes before anything moves, parse them as that cell, require the
+cell derivation hash to equal the payload's `cps.sha256`, and verify the
+cell's ML-DSA-65 trailer under the claim signer; a channel claim (no bundle
+digest) is refused for deployment. **Limit:** the binding covers the compiled
+cell (CPS digest and signature); source, provider-library and descriptor
+digests stay build-time identities not reconstructable from cell bytes, and a
+package archive is refused a bundle claim because it is not a cell.
 
 **Field-shape gate and mutation matrix (U25/D24 item 3, 2026-12-18):**
 `verify_payload` now validates the declared shape of every measured field
@@ -898,8 +909,9 @@ feature order, grant type, CPS bytes/digest, provider needed order, adapter
 digest, export name, and an unknown root field — re-signs each, and requires the
 shape gate to refuse it; it now runs **26 passed, 0 failed**. **Limit:** this
 refuses malformed fields and a changed valid field is a different signed claim
-identity; the gate does not know a deployment's policy intent, and payload
-measured digests are still not compared with the deployed artifact bytes.
+identity; the gate does not know a deployment's policy intent. The measured
+CPS digest is compared with the deployed cell's derivation hash by the
+artifact-binding check above (2026-12-19).
 
 **Legacy signature migration (U25, 2026-12-06):** the binary manifest is
 format **v4**, with length-framed ML-DSA-65 keys (1952 bytes) and signatures

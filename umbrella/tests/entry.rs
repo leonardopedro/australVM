@@ -354,14 +354,23 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
     let dir = scratch("emit-cell");
     let so = build_stageprobe(&dir);
     let project = project_with_provider(&dir, &so);
-    let austral = fake_front_end(&dir, &cps("compute", 0, 0x01));
+    let cps_bytes = cps("compute", 0, 0x01);
+    let austral = fake_front_end(&dir, &cps_bytes);
     let helper = fake_cps2cell(&dir, &avce("compute"));
     std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
     let caps = dir.join("caps.json");
     std::fs::write(&caps, r#"[{"kind":"fs.read","path":"/data"}]"#).unwrap();
     let cell = dir.join("bundle.avm");
     let seed = "44".repeat(32);
-    let drv = "55".repeat(32);
+    // D24: the derivation hash is the bundle CPS digest, so the cell binds to
+    // its claim payload without a caller-chosen value.
+    let mut framed = (cps_bytes.len() as u64).to_le_bytes().to_vec();
+    framed.extend_from_slice(&cps_bytes);
+    let cps_sha = umbrella::trust::sha256_bytes(&framed);
+    let mut expected_drv = [0u8; 32];
+    for i in 0..32 {
+        expected_drv[i] = u8::from_str_radix(&cps_sha[i * 2..i * 2 + 2], 16).unwrap();
+    }
     let out = Command::new(env!("CARGO_BIN_EXE_umbrella"))
         .arg("--project")
         .arg(&project)
@@ -375,8 +384,6 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
         .arg(&cell)
         .arg("--cell-seed")
         .arg(&seed)
-        .arg("--cell-drv")
-        .arg(&drv)
         .arg("--cell-caps")
         .arg(&caps)
         .arg("--cps2cell")
@@ -392,7 +399,7 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
     let bytes = std::fs::read(&cell).expect("cell bytes");
     let view = avm_manifest::cell_builder::CellView::parse(&bytes).expect("valid cell layout");
     assert_eq!(view.version, avm_manifest::cell_builder::AVMC_VERSION);
-    assert_eq!(view.drv_hash, [0x55u8; 32]);
+    assert_eq!(view.drv_hash, expected_drv);
     assert_eq!(
         view.capability_table,
         serde_json::json!([{"kind": "fs.read", "path": "/data"}])
@@ -422,8 +429,6 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
         .arg(&cell)
         .arg("--cell-seed")
         .arg(&seed)
-        .arg("--cell-drv")
-        .arg(&drv)
         .arg("--")
         .arg(dir.join("M.aum"))
         .output()
@@ -433,6 +438,36 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
         stderr(&refused).contains("`--emit-cell` requires `--project <json>`"),
         "{}",
         stderr(&refused)
+    );
+
+    // An explicit derivation hash that disagrees with the bundle CPS digest is
+    // refused: it would build a cell no claim could bind to.
+    let wrong = Command::new(env!("CARGO_BIN_EXE_umbrella"))
+        .arg("--project")
+        .arg(&project)
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--expect")
+        .arg("7")
+        .arg("--emit-cell")
+        .arg(&cell)
+        .arg("--cell-seed")
+        .arg(&seed)
+        .arg("--cell-drv")
+        .arg("55".repeat(32))
+        .arg("--cps2cell")
+        .arg(&helper)
+        .arg("--")
+        .arg(dir.join("M.aum"))
+        .output()
+        .expect("run umbrella");
+    assert_ne!(wrong.status.code(), Some(0), "{}", stderr(&wrong));
+    assert!(
+        stderr(&wrong).contains("does not match the CPS bundle digest"),
+        "{}",
+        stderr(&wrong)
     );
 }
 

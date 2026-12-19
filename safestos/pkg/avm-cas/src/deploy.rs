@@ -88,6 +88,70 @@ impl Deployment {
         &self.root
     }
 
+    /// Fetch any pack the root lacks and reassemble `manifest`'s bytes,
+    /// without creating a deployment directory or switching `current`. The
+    /// D24 claim gate uses this to compare the signed payload with the bytes
+    /// that would be deployed before anything moves. Fetched packs are the
+    /// same immutable content-addressed cache `deploy` reuses.
+    pub async fn assemble_payload(
+        &self,
+        repo: &PackRepo,
+        manifest: &Digest,
+    ) -> Result<Vec<u8>, CasError> {
+        let bytes = repo.get_manifest(manifest).await?;
+        let parsed = Manifest::from_bytes(&bytes)
+            .map_err(|e| CasError::Corrupt(format!("manifest {}: {e}", hex(manifest))))?;
+        if parsed.identity_digest() != *manifest {
+            return Err(CasError::Corrupt(format!(
+                "manifest {} does not hash to its identity",
+                hex(manifest)
+            )));
+        }
+        std::fs::create_dir_all(self.root.join("packs"))?;
+        let lookup = repo.lookup(&parsed.chunks).await?;
+        if !lookup.missing.is_empty() {
+            return Err(CasError::NotFound(format!(
+                "{} chunk(s) of manifest {} are in no repository pack (first {})",
+                lookup.missing.len(),
+                hex(manifest),
+                hex(&lookup.missing[0])
+            )));
+        }
+        for id in &lookup.packs {
+            if self.pack_path(id).exists() {
+                continue;
+            }
+            let pack_bytes = repo.get_pack(id).await?;
+            let pack = Pack::open(&pack_bytes)
+                .map_err(|e| CasError::Corrupt(format!("pack {}: {e}", hex(id))))?;
+            if pack.id() != *id {
+                return Err(CasError::Corrupt(format!(
+                    "downloaded pack {} does not hash to its name",
+                    hex(id)
+                )));
+            }
+            write_atomic(&self.pack_path(id), &pack_bytes)?;
+        }
+        let mut out = Vec::with_capacity(parsed.total_size as usize);
+        for chunk in &parsed.chunks {
+            let data = self.read_chunk(chunk)?.ok_or_else(|| {
+                CasError::Corrupt(format!(
+                    "deployment root is missing chunk {} after fetching packs",
+                    hex(chunk)
+                ))
+            })?;
+            out.extend_from_slice(&data);
+        }
+        if out.len() as u64 != parsed.total_size {
+            return Err(CasError::Corrupt(format!(
+                "assembled size {} disagrees with manifest {}",
+                out.len(),
+                parsed.total_size
+            )));
+        }
+        Ok(out)
+    }
+
     /// Install `manifest` from `repo` into a new deployment and switch
     /// `current` atomically. Only packs the root lacks are downloaded.
     pub async fn deploy(

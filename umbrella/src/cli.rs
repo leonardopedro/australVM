@@ -31,8 +31,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--emit-trust-record <json>] [--emit-bundle-manifest <json>]\n\
        \x20            [--claim-out <file> --claim-seed <hex32> --claim-epoch <n>\n\
        \x20             [--claim-issued-unix <n>]]\n\
-       \x20            [--emit-cell <file> --cell-seed <hex32> --cell-drv <hex32>\n\
-       \x20             [--cell-caps <json>] [--cps2cell <bin>]]\n\
+       \x20            [--emit-cell <file> --cell-seed <hex32>\n\
+       \x20             [--cell-drv <hex32>] [--cell-caps <json>] [--cps2cell <bin>]]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -665,9 +665,9 @@ where
             ));
         }
     }
-    if cli.emit_cell.is_some() && (cli.cell_seed.is_none() || cli.cell_drv.is_none()) {
+    if cli.emit_cell.is_some() && cli.cell_seed.is_none() {
         return Err(UsageError::new(
-            "`--emit-cell` needs `--cell-seed <hex32>` and `--cell-drv <hex32>`",
+            "`--emit-cell` needs `--cell-seed <hex32>`",
         ));
     }
 
@@ -1244,7 +1244,21 @@ mod tests {
         assert!(p(&["--emit-cell", "bundle.avm", "D.aum"])
             .unwrap_err()
             .0
-            .contains("needs `--cell-seed <hex32>` and `--cell-drv <hex32>`"));
+            .contains("needs `--cell-seed <hex32>`"));
+        // The derivation hash is optional: without it the emitter uses the
+        // bundle CPS digest so the cell binds to its claim.
+        let default_drv = p(&[
+            "--project",
+            "project.json",
+            "--emit-cell",
+            "bundle.avm",
+            "--cell-seed",
+            &hex,
+        ])
+        .expect("valid grammar")
+        .cli;
+        assert!(default_drv.cell_drv.is_none(), "no explicit derivation hash");
+        assert_eq!(default_drv.cell_seed.as_deref(), Some(hex.as_str()));
         assert!(p(&[
             "--emit-cell",
             "bundle.avm",

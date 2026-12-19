@@ -6281,3 +6281,70 @@ umbrella/Cargo.toml --lib trust::tests` → **13 passed**. **Limit:** this
 refuses malformed fields; a changed valid field is a different signed claim
 identity, not a semantic refusal. The gate still does not compare the payload's
 measured digests with the deployed artifact bytes.
+
+## D24 item 3 — payload-digest-to-artifact binding (2026-12-19)
+
+The deployment gate now binds the signed claim payload to the deployed bytes,
+not only to the signer. `umbrella --emit-cell` writes the bundle's
+`cps.sha256` digest into the `.avm` cell's derivation-hash field; `--cell-drv`
+is optional and an explicit value must equal that digest (a mismatch is
+refused). `avm-pkg deploy`/`install --claim` reassemble the deployed artifact
+before anything moves, parse it as an `.avm` cell, require its derivation hash
+to equal the payload's `cps.sha256` (`does not match the deployed cell
+derivation`), and verify the cell trailer under the claim signer
+(`signature does not verify under the claim signer`). A channel claim carries
+no bundle digest and is refused for deployment. `PayloadSummary` now exposes
+`cps_sha256` and `claim verify` reports it.
+
+Measured (2026-12-19, host aarch64): `cargo test --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-manifest --lib -- evidence` → **18 passed**;
+`cargo test --locked --offline --manifest-path safestos/pkg/Cargo.toml -p
+avm-cli -- deploy_ install_runs_the_d24_claim_gate` → **3 passed** (claim
+deploy, wrong-derivation refusal, wrong-cell-signature refusal, install claim
+and wrong-derivation refusal); `cargo build --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-cli` → debug `avm-pkg` rebuilt; `bash
+scripts/check-claim-manifest --pkg safestos/pkg/target/debug/avm-pkg` → **26
+passed, 0 failed**; `cargo test --locked --offline --manifest-path
+umbrella/Cargo.toml --lib -- cli::` → **25 passed**; `cargo test --locked
+--offline --manifest-path umbrella/Cargo.toml --test entry --
+umbrella_builds_and_signs_a_cell_from_the_admitted_bundle
+the_emitted_bundle_manifest_signs_into_a_d24_claim
+the_bundle_identity_is_normalized_across_project_roots` → **3 passed**;
+`python3 scripts/umbrella-release-gate --selftest` → **151 selftest check(s),
+all hold**; `python3 scripts/umbrella-release-gate --package` → `[pass] package:
+the moved prefix ran the Demo module from outside the checkout` (exit 0);
+`bash scripts/check-lockfiles` → **4/4 `[pass]`** (umbrella, fuzz, adapter-rt,
+pkg). **Limit:** the binding covers the compiled cell (CPS digest via its
+derivation hash and the cell signature); source, provider-library and
+descriptor digests are build-time identities that cannot be reconstructed from
+cell bytes, and a package archive is refused a bundle claim because it is not
+a cell. On a host without a warm cargo registry, `safestos/pkg` still reports
+`[gap]` in `check-lockfiles`.
+
+## U26 — optional OS sandbox for `cps_worker` (2026-12-19)
+
+`cps_worker --os-sandbox` re-execs the worker under
+`austral_cranelift_bridge::sandbox` (unprivileged user/network/IPC namespaces,
+`no_new_privs`, seccomp deny-list and Landlock), inheriting the worker's
+image/CPS/arena/result descriptors so the handoff is unchanged. The profile
+follows the worker's own flags: readable system/runtime directories, the
+`--image` file's directory, the `--cap-root` directories and the network
+CA/client-cert/client-key directories; only a root granted
+`write`/`create`/`delete`/`rename` is writable. The confined image run adds
+`sandbox=os` to its report line. L7's `isolation::call_exec` passes the flag
+when `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`. The `sandbox` module is now compiled
+unconditionally (it was behind a non-default feature), and its seccomp
+deny-list omits the x86-only `ioperm`/`iopl` entries on other architectures so
+it builds on aarch64. An explicit `--os-sandbox` on a host without
+unprivileged user namespaces refuses (`LFI-7003`) rather than running
+unconfined.
+
+Measured (2026-12-19, host aarch64): `cargo test --offline --test
+cps_worker_image` → **26 passed** (the new cases: the confined image run
+returns `entry=main x0=42` and `sandbox=os`; a granted `--cap-root` capability
+read still returns `x0=11` inside the sandbox); `cargo test --offline --test
+isolation` → **7 passed** (the new case runs the L7 handoff through
+`AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`); `--lib -- sandbox::tests` → **3 passed**.
+**Limit:** the OS sandbox is opt-in; its empty network namespace has no
+reachable endpoint, so guest network verbs are unavailable under it; optional
+VM/hypervisor wrapping and wrapping legacy native workers remain open.
