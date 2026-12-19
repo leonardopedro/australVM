@@ -1,0 +1,6 @@
+module Example.EgisonMultisetHeadRunner is
+    function mh_exhaustive(): Int64;
+    function mh_bfs(): Int64;
+    function mh_elements(): Int64;
+    function mh_lengths(): Int64;
+end module.

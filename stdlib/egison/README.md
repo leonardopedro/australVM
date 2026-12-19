@@ -56,6 +56,18 @@ runs it before the JIT cases. The generated module's header
 records the source rule, target kind, pattern and strategy so a compiled
 artifact says what it is.
 
+A `@certified_rewrite` block (PLAN_egison.md `E7.1`) declares one opt-in
+symbolic rewrite, not a matcher rule: `lhs`, `rhs` and the `site` the
+left-hand side occurs in. The generator proves `lhs = rhs` once with
+`../unfer/logos`'s `iso` subcommand (UNF/TED equivalence, one witness per
+rule) and refuses the build when the proof gives no equivalence witness, when
+the site does not hold the left-hand side, or when the declarations disagree
+with `rules/certified_rewrites.egison`. Without `logos` the generator prints
+the proof as a gap and still builds the rule modules. The rewritten mode of
+`scripts/egison-conformance` (`EGISON_CERTIFIED_REWRITES=1`) applies the same
+literal substitution to a scratch copy of `FockOrderRunner.aum`, and every
+conformance case must give the same result as the unrewritten run.
+
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` — a predicate
 pattern — and `@ #K` or `@ #(p + K)` — a value pattern. The predicate is a typed
 `PredicateMode` union in `Egison.Core`, not a function value, because a called
@@ -237,7 +249,11 @@ adjacent
 equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences (including
 the nonlinear `Multiset Eql` pattern `$x : $x : _`, where a repeated binder
 name requires equal values: `[7, 8, 7]` gives `(7, 7)` twice, fixture rule
-`multiset_eql_pairs`), ordered pairs `(x, y)`, the two-orientation unordered
+`multiset_eql_pairs`), the multiset cons with its ordered remainder —
+`$x : $xs` reports the remainder by the checksum `acc*131 + (value + 1)`
+over its cells in target order, and `$x : _` is the wildcard fast path that
+reads no remainder cell and reports the remainder's length (fixture rules
+`multiset_cons` and `multiset_head`) — ordered pairs `(x, y)`, the two-orientation unordered
 pair with a consumer-defined child matcher (`FilterMode`), the set matcher and
 the predicate patterns `(? even)`, `(? odd)`, `(? prime)` on set and stream
 binders, including the follow-up operators `!`, `&&` and `||` over those atoms
@@ -302,7 +318,9 @@ resumed matching, first-result, no-match, overlapping
 rows, duplicate values (including `[1, 1, 2]` as the set `{1, 2}`), predicate
 patterns on the set matcher, producer hand-off, resuming a producer across two
 `take` calls, a nine-row BFS prefix taken by early cancellation while
-siblings are still queued (`lp_bfs_prefix`), three unbounded cases over
+siblings are still queued (`lp_bfs_prefix`), one cursor reused across two
+breadth-first scans through `rewind` (`lp_rewind`, the L6 reuse path), three
+unbounded cases over
 `0, 1, 2, …`: the fair nine-row `BreadthFirst` prefix, the lexicographic
 `DepthFirst` prefix, and the demanded-input count (`lp_stream_*`), and seven
 twin-prime cases over the odd series: the nine-row prefix under both
@@ -318,6 +336,12 @@ fails the run.
 scripts/egison-conformance
 python3 test-programs/runner.py 040-egison   # linearity negatives
 ```
+
+`scripts/egison-cell [RULE]` packages one rule slice as a signed `.avm` v3 cell
+(`--emit-cps-only --emit-cps-bundle`, then `cps2cell` and `avm-pkg build`),
+admits it with `lfi-verify`, refuses a tampered copy by signature, and runs it
+under `cps_worker --image`; the cell must return `x0=217` from
+`foldRows(target, 1, ChecksumOf())`. The default slice is `MultisetHead`.
 
 `scripts/egison-gen-drift-control` exercises the generator check: it drifts the
 `(p, p+6)` rule's offset in a scratch copy of the rule tree and requires

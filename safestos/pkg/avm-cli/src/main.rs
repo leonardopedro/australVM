@@ -4098,6 +4098,9 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             .ok_or_else(|| format!("--env wants KEY=VALUE, got `{value}`"))?;
         common_env.push((key.to_string(), val.to_string()));
     }
+    let termux_plan = common_env
+        .iter()
+        .any(|(key, _)| key == "AVM_TERMUX_SCRIPTDIR");
 
     let mut built: Vec<(String, StageResult)> = Vec::new();
     let mut report: Vec<serde_json::Value> = Vec::new();
@@ -4148,6 +4151,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             .map_err(|e| format!("read {}: {e}", script_path.display()))?;
         let mut spec = avm_exec::BuildSpec::from_json(value, script).map_err(|e| e.to_string())?;
         spec.support_digest = Some(support_digest.clone());
+        spec.strip_first_source = termux_plan;
         // A translated recipe names its downloads by URL and sha256; hydrate
         // each into the store and hand the stage the content address, so a
         // `termux2avm` plan builds with no manual source checkout.
@@ -4183,11 +4187,10 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             }
         }
 
-        // Dependency outputs first: the first dependency archive that carries
-        // a shell is also this stage's unpacker, so an archive holding `tar`
-        // must be unpacked before the ones it will unpack.
-        let own_sources = std::mem::take(&mut spec.sources);
-        let mut sources = Vec::with_capacity(dependencies.len() + own_sources.len());
+        // Dependency digests feed the derivation hash, not the source tree;
+        // dependencies reach the stage through their output directories, the
+        // merged sysroot and the compiler wrappers.
+        let mut dependency_outputs = Vec::with_capacity(dependencies.len());
         let mut dep_outputs: Vec<(String, PathBuf)> = Vec::new();
         let mut runtime = avm_exec::BuildRuntime::default();
         let mut runtime_supplier: Option<String> = None;
@@ -4203,7 +4206,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             let digest = outcome.stored_digest().map(str::to_string).ok_or_else(|| {
                 format!("`{dependency}` finished without a stored output to give `{name}`")
             })?;
-            sources.push(digest);
+            dependency_outputs.push(digest);
             // In a hermetic run the child reaches the dependency through the
             // fixed guest root, and this value is part of the derivation's
             // hashed environment: naming the guest path keeps the key the
@@ -4237,8 +4240,7 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                 runtime_supplier = Some(dependency.clone());
             }
         }
-        sources.extend(own_sources);
-        spec.sources = sources;
+        spec.dependency_outputs = dependency_outputs;
 
         // Task 2.2: a per-package merged sysroot of exactly the declared
         // dependencies, plus compiler/linker wrappers that turn `-L`/`-l`
@@ -4256,7 +4258,12 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             None
         } else {
             let dir = work.join("wrappers").join(name);
-            write_dependency_wrappers(&dir, merged_sysroot.as_deref(), &dep_outputs)?;
+            write_dependency_wrappers(
+                &dir,
+                merged_sysroot.as_deref(),
+                &dep_outputs,
+                &toolchain.path,
+            )?;
             Some(dir)
         };
         if let Some(sysroot) = &merged_sysroot {
@@ -4344,6 +4351,14 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             Some(target) => builder.with_elf_audit(target),
             None => builder,
         };
+        let mut placeholder_rewrites = vec![(
+            stage_dir.join("out"),
+            "@SELF@".to_string(),
+        )];
+        for (slot, out) in &dep_outputs {
+            placeholder_rewrites.push((out.clone(), format!("@STORE_ROOT@/{slot}")));
+        }
+        let builder = builder.with_placeholder_rewrites(placeholder_rewrites);
         // The derivation's input hash decides its output, so a manifest
         // stored under the same hash is this stage already built: hydrate it
         // instead of running the script. The hash covers the sources (a
@@ -4472,6 +4487,7 @@ fn write_dependency_wrappers(
     dir: &Path,
     sysroot: Option<&Path>,
     deps: &[(String, PathBuf)],
+    toolchain_path: &[PathBuf],
 ) -> Result<(), String> {
     if dir.exists() {
         std::fs::remove_dir_all(dir).map_err(|e| format!("clear {}: {e}", dir.display()))?;
@@ -4517,13 +4533,63 @@ fn write_dependency_wrappers(
          PATH=$rest\n\
          export PATH\n\
          ";
-    for tool in ["cc", "gcc", "g++", "c++", "clang", "clang++"] {
-        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {compile_flags} \"$@\"\n"))?;
+    let (compilers, linkers) = dependency_tool_names(toolchain_path);
+    for tool in compilers {
+        write_wrapper(
+            dir,
+            &tool,
+            &format!("{preamble}exec {tool} {compile_flags} \"$@\"\n"),
+        )?;
     }
-    for tool in ["ld", "ld.lld", "lld", "gold"] {
-        write_wrapper(dir, tool, &format!("{preamble}exec {tool} {link_flags} \"$@\"\n"))?;
+    for tool in linkers {
+        write_wrapper(
+            dir,
+            &tool,
+            &format!("{preamble}exec {tool} {link_flags} \"$@\"\n"),
+        )?;
     }
     Ok(())
+}
+
+/// The compiler and linker names a build can invoke. A cross toolchain suffixes
+/// a target triple (`aarch64-linux-android26-clang`), so wrapping only `clang`
+/// would let every recipe that uses `$CC` bypass the `$ORIGIN` wrapper. Names
+/// from the toolchain directories are added to the portable base set.
+fn dependency_tool_names(search_paths: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+    let mut compilers: std::collections::BTreeSet<String> =
+        ["cc", "gcc", "g++", "c++", "clang", "clang++", "cpp"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+    let mut linkers: std::collections::BTreeSet<String> = ["ld", "ld.lld", "lld", "gold"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    for path in search_paths {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let is_compiler = ["-cc", "-gcc", "-g++", "-c++", "-clang", "-clang++", "-cpp"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix));
+            let is_linker = ["-ld", "-ld.lld", "-lld"]
+                .iter()
+                .any(|suffix| name.ends_with(suffix));
+            if is_compiler {
+                compilers.insert(name);
+            } else if is_linker {
+                linkers.insert(name);
+            }
+        }
+    }
+    (
+        compilers.into_iter().collect(),
+        linkers.into_iter().collect(),
+    )
 }
 
 fn write_wrapper(dir: &Path, tool: &str, body: &str) -> Result<(), String> {
@@ -6649,6 +6715,11 @@ mod tests {
             facts.runpath
         );
 
+        assert!(
+            !work.join("stages/app/src/include/foo.h").exists(),
+            "a dependency output must not be unpacked into the stage source tree"
+        );
+
         // The install layout: app and its dependency in sibling slots. The
         // merged sysroot is removed first, so only the relative hop can resolve
         // the library (the host cc records its own absolute search dirs in
@@ -6677,6 +6748,69 @@ mod tests {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&run.stdout), "7\n");
+    }
+
+    /// Task 2.2: built text files store `@SELF@` instead of the staging
+    /// prefix, and dependency paths become `@STORE_ROOT@/<slot>`, so the
+    /// stored package is independent of where the stage ran.
+    #[test]
+    fn build_chain_rewrites_staging_paths_to_placeholders() {
+        let ts = TempStore::new();
+        cmd_init(&ts.ctx).unwrap();
+        let scripts = ts._dir.path().join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        write(
+            &scripts.join("base.sh"),
+            b"mkdir -p \"$out/share\"\nprintf 'prefix=%s\\n' \"$out\" > \"$out/share/base.conf\"\n",
+        );
+        write(
+            &scripts.join("app.sh"),
+            b"mkdir -p \"$out/share\"\nprintf 'dep=%s\\napp=%s\\n' \"${AVM_BASE_OUT:?}\" \"$out\" > \"$out/share/app.conf\"\n",
+        );
+        let plan = ts._dir.path().join("plan.json");
+        std::fs::write(
+            &plan,
+            serde_json::json!({
+                "derivations": [
+                    {"name": "base", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": [], "sources": [], "env_vars": []},
+                    {"name": "app", "version": "1", "builder_symbol": "stdenv.build",
+                     "dependencies": ["base"], "sources": [], "env_vars": []},
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let work = ts._dir.path().join("work");
+        let text = cmd_build_chain(
+            &ts.ctx,
+            &[
+                plan.display().to_string(),
+                "--scripts".into(),
+                scripts.display().to_string(),
+                "--work".into(),
+                work.display().to_string(),
+            ],
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let base_digest = report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["derivation"] == "base")
+            .and_then(|entry| entry["tree_digest"].as_str())
+            .unwrap();
+        let slot = avm_exec::slot_dirname(base_digest, "base").unwrap();
+        let base_conf =
+            std::fs::read_to_string(work.join("stages/base/out/share/base.conf")).unwrap();
+        assert_eq!(base_conf, "prefix=@SELF@\n");
+        let app_conf =
+            std::fs::read_to_string(work.join("stages/app/out/share/app.conf")).unwrap();
+        assert_eq!(
+            app_conf,
+            format!("dep=@STORE_ROOT@/{slot}\napp=@SELF@\n")
+        );
     }
 
     /// `--audit-profile` is fail-closed: a produced ELF the profile refuses
@@ -10462,7 +10596,14 @@ cp '{plan}' "$PLAN"
             ("aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo".to_string(), lib),
             ("bbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_string(), tool),
         ];
-        write_dependency_wrappers(&wrappers, Some(&sysroot), &deps).unwrap();
+        let toolbin = root.path().join("toolbin");
+        std::fs::create_dir_all(&toolbin).unwrap();
+        std::fs::write(
+            toolbin.join("aarch64-linux-android26-clang"),
+            b"#!/bin/sh\n",
+        )
+        .unwrap();
+        write_dependency_wrappers(&wrappers, Some(&sysroot), &deps, &[toolbin]).unwrap();
         let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
         assert!(
             cc.contains(&format!("-isystem '{}'", sysroot.join("include").display())),
@@ -10481,6 +10622,12 @@ cp '{plan}' "$PLAN"
         assert!(
             cc.contains("-rpath,'$ORIGIN/../lib:$ORIGIN/../../aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo/lib:$ORIGIN/../../bbbbbbbbbbbbbbbbbbbbbbbbbb-tool/lib'"),
             "{cc}"
+        );
+        let triple =
+            std::fs::read_to_string(wrappers.join("aarch64-linux-android26-clang")).unwrap();
+        assert!(
+            triple.contains("-rpath,'$ORIGIN/../lib:"),
+            "a triple-prefixed compiler must get the same wrapper: {triple}"
         );
         let ld = std::fs::read_to_string(wrappers.join("ld")).unwrap();
         assert!(ld.contains("-rpath '$ORIGIN/../lib"), "{ld}");

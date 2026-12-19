@@ -13,6 +13,7 @@
   - Extensibility contract: rule `user_pair_adjacent` resolves the consumer-defined `Example.UserPairMatcher` module statically by target type `MatcherTarget` and constructor `pair(eql, eql)`, enumerates its two decompositions through the matcher's indexed functions, and applies the nested value test `$b @ #(a + 1)`; `scripts/egison-conformance` checks it against the Python oracle, and the generator refuses a value test on a non-`eql` child (`--selftest`). Both `user_pair_free` (`(1, 1)` twice) and `user_pair_filter_first` (`(2, 1)` on `(1, 2)` under `$a @ #2`) are checked by `scripts/egison-conformance`.
   - Collection join candidates: multiset and set join fixtures from pinned upstream `test/lib/core/collection.egi` are kept in `docs/data/egison/collection-join-candidates.tsv` as candidates beyond v1 (which has list join only); `scripts/egison-conformance` checks every recorded row against its family's join law, and `scripts/egison-gen` names that record when a rule asks for either join (`--selftest`).
   - List-split exit test: rule `list_splits` (`$xs ++ $ys`) enumerates every split of a list, both empty ends included, as the lengths of its two parts (`(0, 5)` to `(5, 0)` for five elements), because a v1 row holds two `Int64` values; `scripts/egison-conformance` checks the exhaustive checksum, breadth-first equality, a resumed walk, the first split and the six-row count.
+  - Multiset cons with its ordered remainder: rule `multiset_cons` (`$x : $xs`) gives one row per occurrence — the element and the ordered remainder, reported by the checksum `acc*131 + (value + 1)` over the remaining cells in target order, because a v1 row holds two `Int64` values and the remainder is a list — and rule `multiset_head` (`$x : _`) is the wildcard fast path on the same cons: it reads no remainder cell and reports the remainder's length. `scripts/egison-conformance` checks both against the Python oracle (the fast path's expectation derives from the general path's own remainder), and compares the two paths' element columns at runtime across their two JIT processes, since one process links one rule module.
 
 ## Starting point
 
@@ -139,7 +140,35 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
 
 - **E7.1 — Certified Symbolic Rewrite Rules (`@certified_rewrite`, aligned with [`extended.md`](extended.md) `EX4`):**
   Extend [`stdlib/egison/`](stdlib/egison/README.md), [`scripts/egison-gen`](scripts/egison-gen), and `examples/egison/FockOrderRunner.aum` directly (do **not** write a duplicate `Egison.aum`). Pure operator/algebraic rewrite rules — such as `2M` `±1`-commutator `Tent2M` Fock/Mehler normalizations for `../unfer` — may be declared as opt-in canonicalization hooks, provided each rule is proved sound once via `../unfer/logos` UNF/TED equivalence (under A1 no-wrap bounds, `UL7b` pattern) or Why3/MM0 and recorded in [`mm0/trusted_edges.json`](mm0/trusted_edges.json) before simplified goals reach `LiquidWhy3`. Unverified pre-SMT rewrites are out of scope.
+  **Started (2026-12-19):** `stdlib/egison/rules/rules.egison` declares
+  `@certified_rewrite fock_not_found_literal` (`0 - 1` → `-1`, site
+  `examples/egison/FockOrderRunner.aum`), and `scripts/egison-gen` proves every
+  declaration with `../unfer/logos` `iso` and refuses an unproved rule, a site
+  without the left-hand side, or a declaration that disagrees with
+  `stdlib/egison/rules/certified_rewrites.egison`; its `--selftest` pins the
+  three refusals. `scripts/egison-certified-rewrites check` certifies the
+  `egison.certified_rewrites` edge and the 34 frozen checksums. The opt-in mode
+  (`EGISON_CERTIFIED_REWRITES=1`) rewrites the three `0 - 1` sites in a scratch
+  copy of `FockOrderRunner.aum` and reproduces every conformance result
+  (measured 2026-12-19: 3 occurrences, 117 `ok`, no `FAIL`), so the two modes
+  agree case by case; `examples/egison/run.sh` runs both.
 - **E7.2 — LFI `.avm` v3 Cell Packaging & L6 Bump-Arena Cursor Reuse:**
+  **Started (2026-12-19):** `scripts/egison-cell` bundles `Egison.Core`, `Egison.Producer`, one generated `Egison.Rules.*` module and a scratch entry through `--emit-cps-only --emit-cps-bundle`, builds a signed ML-DSA-65 `.avm` cell with `cps2cell` + `avm-pkg build`, admits it through `lfi-verify` (`LFI-4003`) with `--lfi-sandbox`/`AVM_LFI_PINNED_REG=1`, refuses a tampered cell by signature, and runs the entry inside `cps_worker --image`; each cell's `x0` must equal the CPS/JIT reference for the same entry. `scripts/egison-cell all` covers all 17 generated rule modules (target, unordered, user-pair, stream and a `ListPairs` entry that reuses one cursor across two scans through `rewind`), and the default `Egison.Rules.MultisetHead` slice is pinned to `x0=217`. It also compiles each bundle with `--egison-specialize` and requires the `__sandbox_load`/`__sandbox_store` counts to stay unchanged (L3/L5 non-elision); `make egison-cell` runs the full sweep.
+  Measured 2026-12-19 on both slices: `MultisetHead` (23 611 B, 32 functions,
+  49 `__sandbox_load` / 5 `__sandbox_store` in the bundled CPS) and
+  `MultisetCons` (24 124 B, 32 functions, 51/5) are admitted and return
+  `x0=217`, and the tampered cell exits 1 on its signature. The same bundle
+  compiled with `--egison-specialize` is byte-identical, so the sandbox calls
+  are not elided (L3/L5). The JIT side pins `rewind` itself: `lp_rewind`
+  in `scripts/egison-conformance` scans six cells under breadth-first order,
+  rewinds the same cursor and scans again, and must return the oracle
+  checksum 948 499 900; a `rewind` at count 5 returns `-1` instead, so the case
+  bites (measured 2026-12-19). All 17 slices pass when built one invocation at a
+  time (17/17 `[ok]`, the `ListPairs` rewind cell among them, `x0` equal to its
+  JIT reference); one `all` invocation reaches 10 of 17 on this host and then
+  stops with `E6001 … Disk quota exceeded`, because each rule keeps its
+  hardware certificate under the work dir (2.8 GB after 10), so the `/tmp` size
+  is the limit and not the slice.
   Package `stdlib/egison/` and generated `Egison.Rules.*` modules as signed `.avm` **v3** cells (`avm-manifest` `FORMAT_V4`/`FORMAT_V5` ML-DSA-65, `cps2cell` → `avm-exec` `linker.rs`) admitted by `lfi-verify` (`LFI-4003`), `load_with_bti` (`LFI-4002`), and `audit_sandbox_addresses` (`LFI-5001`), and runnable inside `cps_worker --image`.
   - **L6 bump-arena invariant:** because [`plan_lfi.md`](plan_lfi.md) L6's `PROT_NONE`-guarded bump arena treats `au_free` as a no-op (`LFI-6001` on exhaustion), E5's borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` reuse is mandatory for bounded-memory iterative matching/rewriting inside LFI cells.
   - **L3/L5 Non-Elision Invariant:** `--egison-specialize` and Liquid bounds proofs must **never** elide `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (`plan_lfi.md` L3) or bypass `LFI-5001` on untrusted/hosted cells.

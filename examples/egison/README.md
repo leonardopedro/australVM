@@ -13,6 +13,8 @@ line and still returns `Int64`).
 | `ListPairsRunner` | `ListPairs` | exhaustive `i < j` pairs, breadth-first order, a BFS prefix closed mid-frontier, producer hand-off, and fair/lexicographic prefixes over an unbounded series |
 | `ListSplitsRunner` | `ListSplits` | E0/E2's every-split exit test: a five-element list yields six splits `(0,5)` … `(5,0)`, BFS equality, a resumed walk, the first split, and the six-row count |
 | `MultisetRunner` | `MultisetPairs` | exhaustive ordered occurrence pairs, breadth-first order, duplicate values, producer hand-off |
+| `MultisetConsRunner` | `MultisetCons` | E0/E2's multiset cons: each occurrence with its ordered remainder, reported by an order-sensitive checksum, BFS equality, a resumed walk, the first row, and the element column the wildcard path is checked against |
+| `MultisetHeadRunner` | `MultisetHead` | the same cons with the remainder wildcarded — the fast path reads no remainder cell and reports the remainder's length — checked at runtime against `MultisetConsRunner.mc_elements` |
 | `UnorderedRunner` | `UnorderedPair` | both orientations for every pair, with each child-matcher mode, BFS |
 | `UserPairRunner` | `UserPairAdjacent` | a consumer-defined matcher (`UserPairMatcher`: target type `MatcherTarget`, constructor `pair(eql, eql)`, two decompositions) with the nested value test `$b @ #(a + 1)`, BFS equality |
 | `UserPairFreeRunner` | `UserPairFree` | the same consumer matcher with two free bindings: on `(1, 1)` both orientations survive, so the row appears twice |
@@ -32,9 +34,9 @@ Run everything with:
 examples/egison/run.sh
 ```
 
-That typechecks all fifteen rules together, typechecks the minimal entry, and
+That typechecks all seventeen rules together, typechecks the minimal entry, and
 then runs `scripts/egison-conformance`, which computes the ordered results in
-Python and compares them with the checksums from fifteen separate JIT processes,
+Python and compares them with the checksums from seventeen separate JIT processes,
 then replays the editor goldens in one more.
 
 The two Fock consumers are the E4 port of B9b's Haskell functions. The
