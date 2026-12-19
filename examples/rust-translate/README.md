@@ -82,6 +82,7 @@ only when the gates agree. An explicit input set adds the behavioural gate.
 | `LoopWhileElseNestedWhileLet.rs` / `LoopWhileElseNestedWhileLet.aum` | the M3 loop-while-else-nested-while-let pair: a `let` local inside a bounded `while` loop nested inside the `else` arm of a bounded `while` loop |
 | `LoopWhileNestedWhileTwoLet.rs` / `LoopWhileNestedWhileTwoLet.aum` | the M3 loop-while-nested-while-two-let pair: two `let` locals inside a bounded `while` loop nested inside another bounded `while` loop |
 | `LoopWhileBothArmsNestedWhileLet.rs` / `LoopWhileBothArmsNestedWhileLet.aum` | the M3 loop-while-both-arms-nested-while-let pair: a `let` local inside a bounded `while` loop nested in both arms of an `if`/`else` inside a bounded `while` loop |
+| `LoopWhileNestedWhileNestedWhile.rs` / `LoopWhileNestedWhileNestedWhile.aum` | the M3 loop-while-nested-while-nested-while pair: a bounded `while` loop nested inside a bounded `while` loop nested inside a bounded `while` loop |
 | `BoolPick.rs` / `BoolPick.aum` | the `Bool` pair: a `bool`/`Bool` parameter and return for the MIR reader, `run`, the behavioural gate (`true`/`false` input tokens) and the `rust-cps` statement-`if` differential |
 | `BoolLit.rs` | the G12.7 bool-literal fixture: `const true` / `const false` on a bool place read as `bool_const` |
 | `BoolAnd.rs` / `BoolOr.rs` / `BoolNot.rs` / `BoolMixed.rs` | the Bool-operator fixtures: `&&`, `||`, `!` and a nested expression for the `rust-cps` differential against `BoolOps.aum` (and the behavioural gate for `mixed`) |
@@ -558,7 +559,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: two hundred and nineteen rows over the fixtures, no model involved
+# the whole selftest: two hundred and twenty-two rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
