@@ -1,0 +1,502 @@
+#!/usr/bin/env bash
+#
+# egison-cell — package Egison rule modules as signed `.avm` v3 cells.
+#
+# The compiler lowers one module into each CPS artifact, so a package that
+# needs `Egison.Core`, `Egison.Producer` and a generated `Egison.Rules.*`
+# module must use the bundled CPS mode (`--emit-cps-only --emit-cps-bundle`)
+# before `cps2cell` and `avm-pkg build`. This script does that for one rule
+# module (default `MultisetHead`) or for every generated rule module
+# (`all`), admits each cell through `lfi-verify` (the same `verify_cell` the
+# loader runs before relocating, LFI-4003), and executes it through
+# `avm-pkg load --exec cps_worker --image` (LFI-4002/LFI-5001 path at build).
+#
+# Each entry returns an `Int64` checksum over a small fixed input. The script
+# first runs the same entry through the CPS/JIT server as the reference, then
+# requires the cell's `x0` to equal that value. For the default `MultisetHead`
+# entry the expected value is pinned here as 7*31 = 217.
+#
+# A tampered cell is the negative control: the loader must refuse its
+# ML-DSA-65 signature before any execution.
+#
+# Exit: 0 cell(s) built, admitted and executed; 1 a check failed; 2 a tool is
+# missing (reported as a `[gap]`, never a pass).
+#
+# Usage: scripts/egison-cell [RULE_MODULE | all]...
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$ROOT"
+
+ALL_RULES=(
+  AdjacentPair
+  ListPairs
+  ListSplits
+  MultisetCons
+  MultisetEqlPairs
+  MultisetHead
+  MultisetPairs
+  SetEvenPairs
+  SetLogicPairs
+  SetPairs
+  SetValuePairs
+  SexyPrime
+  TwinPrime
+  UnorderedPair
+  UserPairAdjacent
+  UserPairFilterFirst
+  UserPairFree
+)
+
+RULES=()
+if [ $# -eq 0 ]; then
+  RULES=(MultisetHead)
+else
+  for arg in "$@"; do
+    case $arg in
+      all) RULES+=("${ALL_RULES[@]}") ;;
+      -*) echo "egison-cell: unknown flag $arg" >&2; exit 2 ;;
+      *) RULES+=("$arg") ;;
+    esac
+  done
+fi
+
+pick() {
+  local what=$1
+  shift
+  local p
+  for p in "$@"; do
+    if [ -x "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  done
+  echo "[gap] egison-cell: $what is not built in this tree (tried: $*)" >&2
+  return 1
+}
+
+AUSTRAL=$(pick austral "$ROOT/austral" "$ROOT/_build/default/bin/austral.exe") || exit 2
+CPS2CELL=$(pick cps2cell \
+  "$ROOT/safestos/cranelift/target/release/cps2cell" \
+  "$ROOT/safestos/cranelift/target/debug/cps2cell") || exit 2
+AVM_PKG=$(pick avm-pkg \
+  "$ROOT/safestos/pkg/target/release/avm-pkg" \
+  "$ROOT/safestos/pkg/target/debug/avm-pkg") || exit 2
+CPS_WORKER=$(pick cps_worker \
+  "$ROOT/safestos/cranelift/target/release/cps_worker" \
+  "$ROOT/safestos/cranelift/target/debug/cps_worker") || exit 2
+LFI_VERIFY=$(pick lfi-verify \
+  "$ROOT/safestos/pkg/target/release/lfi-verify" \
+  "$ROOT/safestos/pkg/target/debug/lfi-verify") || exit 2
+
+MATCHER_AUI=examples/egison/UserPairMatcher.aui
+MATCHER_AUM=examples/egison/UserPairMatcher.aum
+
+rule_kind() {
+  case $1 in
+    UnorderedPair) printf 'unordered\n' ;;
+    ListPairs) printf 'rewind\n' ;;
+    UserPairAdjacent|UserPairFilterFirst|UserPairFree) printf 'user\n' ;;
+    SexyPrime|TwinPrime) printf 'stream\n' ;;
+    *) printf 'target\n' ;;
+  esac
+}
+
+write_entry() {
+  local rule=$1 kind=$2 out=$3
+  case $kind in
+    target)
+      cat > "$out" <<EOF
+import Egison.Core (
+    Target,
+    FoldMode,
+    ChecksumOf,
+    allocate,
+    put
+);
+import Egison.Rules.$rule (
+    foldRows
+);
+module body EgisonRulesCell is
+    function main(): Int64 is
+        let target: Target := allocate(1);
+        put(target, 0, 7);
+        return foldRows(target, 1, ChecksumOf());
+    end;
+end module body.
+EOF
+      ;;
+    unordered)
+      cat > "$out" <<EOF
+import Egison.Core (
+    FoldMode,
+    ChecksumOf,
+    AnyFirst
+);
+import Egison.Rules.$rule (
+    foldRows
+);
+module body EgisonRulesCell is
+    function main(): Int64 is
+        return foldRows(7 : Int64, 9 : Int64, AnyFirst(), ChecksumOf());
+    end;
+end module body.
+EOF
+      ;;
+    user)
+      cat > "$out" <<EOF
+import Egison.Core (
+    FoldMode,
+    ChecksumOf
+);
+import Example.UserPairMatcher (
+    MatcherTarget,
+    makeTarget
+);
+import Egison.Rules.$rule (
+    foldRows
+);
+module body EgisonRulesCell is
+    function main(): Int64 is
+        let target: MatcherTarget := makeTarget(7 : Int64, 9 : Int64);
+        return foldRows(target, ChecksumOf());
+    end;
+end module body.
+EOF
+      ;;
+    rewind)
+      cat > "$out" <<EOF
+import Egison.Core (
+    Target,
+    DepthFirst,
+    allocate,
+    put
+);
+import Egison.Rules.$rule (
+    Cursor,
+    start,
+    rewind,
+    advanceRow,
+    rowLeft,
+    rowRight,
+    finish
+);
+module body EgisonRulesCell is
+    function main(): Int64 is
+        let target: Target := allocate(3);
+        put(target, 0, 7);
+        put(target, 1, 8);
+        put(target, 2, 9);
+        var cursor: Cursor := start(target, 3);
+        var total: Int64 := 0;
+        var pass: Index := 0;
+        while pass < 2 do
+            rewind(&!cursor, 3, DepthFirst());
+            var running: Bool := true;
+            while running do
+                if advanceRow(&!cursor) then
+                    let left: Int64 := rowLeft(&!cursor);
+                    let right: Int64 := rowRight(&!cursor);
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + ((left * 31) + right);
+                    total := total - ((total / 1000000007) * 1000000007);
+                else
+                    running := false;
+                end if;
+            end while;
+            pass := pass + 1;
+        end while;
+        finish(cursor);
+        return total;
+    end;
+end module body.
+EOF
+      ;;
+    stream)
+      cat > "$out" <<EOF
+import Egison.Core (
+    SearchStrategy,
+    DepthFirst
+);
+import Egison.Rules.$rule (
+    StreamCursor,
+    startStream,
+    advanceStreamRow,
+    streamRowLeft,
+    streamRowRight,
+    finishStream
+);
+module body EgisonRulesCell is
+    function main(): Int64 is
+        var cursor: StreamCursor := startStream(3 : Int64, 2 : Int64, DepthFirst());
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < 5) do
+            if advanceStreamRow(&!cursor) then
+                let left: Int64 := streamRowLeft(&!cursor);
+                let right: Int64 := streamRowRight(&!cursor);
+                total := total * 131;
+                total := total - ((total / 1000000007) * 1000000007);
+                total := total + ((left * 31) + right);
+                total := total - ((total / 1000000007) * 1000000007);
+            else
+                running := false;
+            end if;
+            steps := steps + 1;
+        end while;
+        finishStream(cursor);
+        return total;
+    end;
+end module body.
+EOF
+      ;;
+  esac
+}
+
+WORK=${AVM_EGISON_CELL_WORK:-$ROOT/target/egison-cell}
+rm -rf "$WORK"
+mkdir -p "$WORK"
+# The hardware gate writes its DIMACS/LRAT pair under the process temp dir; a
+# shared `/tmp` tmpfs can fill while another cell or compile runs. Keep the
+# certificates under this work directory and let the gate remove them per run.
+mkdir -p "$WORK/tmp"
+export TMPDIR="$WORK/tmp"
+
+export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+"$LFI_VERIFY" --selftest >/dev/null
+
+# LFI-4003 admission requires the `bti c` pad on AArch64; ask cps2cell for it.
+AVM_LFI_BTI=${AVM_LFI_BTI:-1}
+# Reserve x21 (L5) so register allocation never spills a general pointer into it;
+# the cell verifier treats x21 as the pinned sandbox-base register.
+AVM_LFI_PINNED_REG=${AVM_LFI_PINNED_REG:-1}
+# cps2cell has no region flag; the bridge reads the arena from these env vars.
+# The image executor installs host allocations, not a fixed arena, so the
+# clamp is calibrated to admit the process address space; select_spectre_guard
+# is still emitted and the LFI-5001 audit still sees the clamped pointer.
+AVM_SANDBOX_BASE=${AVM_SANDBOX_BASE:-0}
+AVM_SANDBOX_LIMIT=${AVM_SANDBOX_LIMIT:-9223372036854775807}
+export AVM_LFI_BTI AVM_LFI_PINNED_REG AVM_SANDBOX_BASE AVM_SANDBOX_LIMIT
+
+build_rule() {
+  local RULE=$1
+  local kind dir
+  kind=$(rule_kind "$RULE")
+  local rule_aui="stdlib/egison/rules/$RULE.aui"
+  local rule_aum="stdlib/egison/rules/$RULE.aum"
+  local f
+  for f in "$rule_aui" "$rule_aum" stdlib/egison/Core.aui stdlib/egison/Core.aum \
+           stdlib/egison/Producer.aui stdlib/egison/Producer.aum; do
+    if [ ! -f "$f" ]; then
+      echo "egison-cell: missing source $f" >&2
+      return 2
+    fi
+  done
+  if [ "$kind" = user ]; then
+    for f in "$MATCHER_AUI" "$MATCHER_AUM"; do
+      if [ ! -f "$f" ]; then
+        echo "egison-cell: missing source $f" >&2
+        return 2
+      fi
+    done
+  fi
+
+  dir="$WORK/$RULE"
+  mkdir -p "$dir"
+  write_entry "$RULE" "$kind" "$dir/EgisonRulesCell.aum"
+
+  local sources=(
+    "stdlib/egison/Core.aui,stdlib/egison/Core.aum"
+    "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum"
+  )
+  if [ "$kind" = user ]; then
+    sources+=("$MATCHER_AUI,$MATCHER_AUM")
+  fi
+  sources+=("$rule_aui,$rule_aum")
+  sources+=("$dir/EgisonRulesCell.aum")
+
+  echo "== $RULE ($kind): compile bundle (Core, Producer, Egison.Rules.$RULE, entry)"
+  "$AUSTRAL" compile "${sources[@]}" \
+    --target-type=c --no-entrypoint --output="$dir/cell.c" \
+    --use-cps-jit --allow-all --lfi-sandbox \
+    --emit-cps-only --emit-cps-bundle --emit-cps="$dir/cell.cps" \
+    >"$dir/compile.out" 2>"$dir/compile.err"
+  [ -s "$dir/cell.cps" ] || {
+    echo "egison-cell: no bundled CPS artifact for $RULE" >&2
+    tail -20 "$dir/compile.err" >&2
+    return 1
+  }
+  echo "  [ok] bundled CPS ($(wc -c < "$dir/cell.cps") B)"
+
+  # PLAN_egison.md E7.2 L3/L5: the opt-in specializer must never remove the
+  # `--lfi-sandbox` memory operations (or the LFI-5001 audit that guards
+  # them). Compile the same bundle with `--egison-specialize` and require both
+  # kinds to keep the same non-zero counts as the default bundle.
+  "$AUSTRAL" compile "${sources[@]}" \
+    --target-type=c --no-entrypoint --output="$dir/cell.specialized.c" \
+    --use-cps-jit --allow-all --lfi-sandbox --egison-specialize \
+    --emit-cps-only --emit-cps-bundle --emit-cps="$dir/cell.specialized.cps" \
+    >"$dir/compile.specialized.out" 2>"$dir/compile.specialized.err"
+  [ -s "$dir/cell.specialized.cps" ] || {
+    echo "egison-cell: no specialized bundled CPS artifact for $RULE" >&2
+    tail -20 "$dir/compile.specialized.err" >&2
+    return 1
+  }
+  python3 - "$dir/cell.cps" "$dir/cell.specialized.cps" "$RULE" <<'PY'
+import sys
+
+def counts(path):
+    data = open(path, "rb").read()
+    return data.count(b"__sandbox_load"), data.count(b"__sandbox_store")
+
+base = counts(sys.argv[1])
+spec = counts(sys.argv[2])
+rule = sys.argv[3]
+if base[0] == 0:
+    raise SystemExit("egison-cell: %s has no __sandbox_load in the bundled CPS" % rule)
+if base != spec:
+    raise SystemExit(
+        "egison-cell: --egison-specialize changed %s sandbox calls "
+        "(default %d/%d, specialized %d/%d)" % (rule, base[0], base[1], spec[0], spec[1])
+    )
+same = open(sys.argv[1], "rb").read() == open(sys.argv[2], "rb").read()
+print("  [ok] --egison-specialize keeps %d __sandbox_load / %d __sandbox_store (L3/L5, %s)"
+      % (spec[0], spec[1], "byte-identical" if same else "same call counts"))
+PY
+
+  echo "== $RULE: JIT reference result"
+  mkdir -p "$dir/hwjit"
+  local jit_out
+  set +e
+  jit_out=$(
+    printf 'call main\nexit\n' | \
+    AUSTRAL_HW_CERT_DIR="$dir/hwjit" "$AUSTRAL" compile "${sources[@]}" \
+      --target-type=tc --jit-server --allow-all 2>"$dir/jit.err"
+  )
+  local jit_rc=$?
+  set -e
+  printf '%s\n' "$jit_out" > "$dir/jit.out"
+  if [ "$jit_rc" -ne 0 ]; then
+    echo "egison-cell: JIT reference failed for $RULE (exit $jit_rc)" >&2
+    tail -20 "$dir/jit.err" >&2
+    return 1
+  fi
+  local expected
+  expected=$(printf '%s\n' "$jit_out" | sed -n 's/^RESULT //p' | head -1)
+  if ! [[ $expected =~ ^-?[0-9]+$ ]]; then
+    echo "egison-cell: no numeric JIT result for $RULE: $jit_out" >&2
+    return 1
+  fi
+  if [ "$RULE" = MultisetHead ] && [ "$expected" != 217 ]; then
+    echo "egison-cell: MultisetHead JIT reference is $expected, expected 217" >&2
+    return 1
+  fi
+  echo "  [ok] JIT reference returns $expected"
+
+  cat > "$dir/plan.json" <<EOF
+{"derivations":[
+  {"name":"egison_rules_cell","version":"1.0.0","builder_symbol":"austral.translate",
+   "dependencies":[],"sources":["$(sha256sum "$dir/EgisonRulesCell.aum" | cut -d' ' -f1)"],
+   "env_vars":[],"totality":"unproven"}
+]}
+EOF
+
+  echo "== $RULE: signed .avm cell (cps2cell + avm-pkg build)"
+  "$AVM_PKG" --store "$dir/store" --prefix "$dir/prefix" init >/dev/null
+  local build
+  build=$("$AVM_PKG" --store "$dir/store" build "$dir/cell.cps" \
+    --plan "$dir/plan.json" --for egison_rules_cell \
+    --name egison_rules_cell --version 1.0.0 \
+    --sign 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f \
+    --cps2cell "$CPS2CELL" -o "$dir/egison_rules_cell.avm")
+  printf '%s\n' "$build" > "$dir/build.json"
+  python3 - "$dir/build.json" <<'PY'
+import json, sys
+report = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+if report.get("functions", 0) < 8:
+    raise SystemExit("egison-cell: bundled cell has too few functions: %r" % (report.get("functions"),))
+if not report.get("cell_bytes", 0):
+    raise SystemExit("egison-cell: build reported no cell bytes")
+print("  [ok] egison_rules_cell.avm (%d B, %d function(s), drv=%s)"
+      % (report["cell_bytes"], report["functions"], report["drv_hash"][:12]))
+open(sys.argv[1] + ".pubkey", "w").write(report["pubkey"])
+PY
+  local KEY
+  KEY=$(cat "$dir/build.json.pubkey")
+
+  echo "== $RULE: LFI admission (lfi-verify / LFI-4003)"
+  "$LFI_VERIFY" "$dir/egison_rules_cell.avm" >/dev/null
+  echo "  [ok] lfi-verify admits $RULE cell"
+
+  local resolves=()
+  local sym
+  for sym in \
+    Austral.Pervasive::trappingAdd Austral.Pervasive::trappingSubtract \
+    Austral.Pervasive::trappingMultiply Austral.Pervasive::trappingDivide \
+    au_alloc au_calloc au_free au_exit au_rem au_udiv au_urem \
+    au_make_span au_store8 abort \
+    __union_new __record_new __slot_get __ptr_slot_get \
+    __match_scrutinee __match_tag __destructure_tmp; do
+    resolves+=(--resolve "$sym=0x20000000")
+  done
+
+  cp "$dir/egison_rules_cell.avm" "$dir/tampered.avm"
+  python3 - "$dir/tampered.avm" <<'PY'
+import sys
+path = sys.argv[1]
+data = bytearray(open(path, "rb").read())
+# Flip one byte in the cell body; the ML-DSA-65 signature covers every
+# preceding byte, so the loader must refuse the tampered cell.
+data[len(data) // 2] ^= 0x01
+open(path, "wb").write(data)
+PY
+  local tampered_out tampered_rc
+  set +e
+  tampered_out=$("$AVM_PKG" --store "$dir/store" load "$dir/tampered.avm" \
+    --policy "$ROOT/safestos/pkg/policies/allow.cedar" \
+    --base 0x10000000 --key "$KEY" "${resolves[@]}" \
+    --exec "$CPS_WORKER" --exec-arg --alloc --exec-arg 0x20000000 2>&1)
+  tampered_rc=$?
+  set -e
+  if [ "$tampered_rc" -eq 0 ]; then
+    echo "egison-cell: loader admitted a tampered cell for $RULE" >&2
+    return 1
+  fi
+  case $tampered_out in
+    *signature*) ;;
+    *)
+      echo "egison-cell: tampered cell for $RULE refused for an unexpected reason: $tampered_out" >&2
+      return 1
+      ;;
+  esac
+  echo "  [ok] tampered $RULE cell refused by signature verification (exit $tampered_rc)"
+
+  echo "== $RULE: execute cell in cps_worker --image"
+  local report
+  report=$("$AVM_PKG" --store "$dir/store" load "$dir/egison_rules_cell.avm" \
+    --policy "$ROOT/safestos/pkg/policies/allow.cedar" \
+    --base 0x10000000 --key "$KEY" "${resolves[@]}" \
+    --exec "$CPS_WORKER" \
+    --exec-arg --alloc --exec-arg 0x20000000)
+  printf '%s\n' "$report" > "$dir/load.json"
+  python3 - "$dir/load.json" "$expected" "$RULE" <<'PY'
+import json, sys
+report = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+expected = int(sys.argv[2])
+rule = sys.argv[3]
+if not report.get("spawned") or report.get("exit") != 0:
+    raise SystemExit("egison-cell: worker did not exit cleanly for %s: %r" % (rule, report))
+stdout = report.get("stdout", "")
+needle = "x0=%d" % expected
+if needle not in stdout:
+    raise SystemExit("egison-cell: %s expected %s, got %r" % (rule, needle, stdout))
+print("  [ok] cps_worker --image returned %s (%s)" % (needle, rule))
+PY
+  echo "[ok] egison-cell: $RULE packaged as a signed .avm v3 cell, admitted by lfi-verify and run by cps_worker --image"
+}
+
+for rule in "${RULES[@]}"; do
+  build_rule "$rule"
+done

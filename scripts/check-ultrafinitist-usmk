@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# extended.md EX5: optional out-of-process ANTT_CORE_BIN recheck.
+#
+# `../rattle/antt` is an unmaintained, unaudited research preview. It is never
+# linked into `safestos/cranelift`, `safestos/adapter-rt`, or `safestos/pkg`.
+# This script checks that no-linkage invariant (Cargo manifests/lockfiles and
+# ldd on built artifacts) and, when `ANTT_CORE_BIN` names an external binary,
+# invokes it strictly out-of-process on a trivial probe before accepting it.
+#
+# Exit: 0 the external binary ran and no forbidden linkage exists; 1 a linkage
+# or probe failure; 2 ANTT_CORE_BIN is absent (a `[gap]`, never a silent pass).
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mode="${1:-check}"
+
+FORBIDDEN='antt[-_]core|antt_core|why3|^name = "z3"|cvc5|rattle'
+
+check_linkage() {
+    local base="$1" bad=0
+    local crates=(
+        "$base/safestos/cranelift/Cargo.toml"
+        "$base/safestos/adapter-rt/Cargo.toml"
+        "$base/safestos/pkg/Cargo.toml"
+    )
+    local locks=(
+        "$base/safestos/cranelift/Cargo.lock"
+        "$base/safestos/adapter-rt/Cargo.lock"
+        "$base/safestos/pkg/Cargo.lock"
+    )
+    for f in "${crates[@]}" "${locks[@]}"; do
+        [ -f "$f" ] || continue
+        if grep -Eqi "$FORBIDDEN" "$f"; then
+            echo "[FAIL] forbidden verifier/ANTT dependency in $f" >&2
+            grep -Ein "$FORBIDDEN" "$f" >&2 | head -5
+            bad=1
+        fi
+    done
+    for bin in \
+        "$base/safestos/cranelift/target/release/libaustral_cranelift_bridge.so" \
+        "$base/safestos/cranelift/target/release/cps_worker" \
+        "$base/safestos/cranelift/target/release/modhost" \
+        "$base/safestos/pkg/target/release/lfi-verify"; do
+        [ -f "$bin" ] || continue
+        if command -v ldd >/dev/null 2>&1; then
+            if ldd "$bin" 2>/dev/null | grep -Eqi 'antt|why3|libz3|libcvc5'; then
+                echo "[FAIL] $bin links a forbidden library" >&2
+                ldd "$bin" | grep -Ei 'antt|why3|libz3|libcvc5' >&2
+                bad=1
+            fi
+        fi
+    done
+    return "$bad"
+}
+
+selftest() {
+    local tmp rc=0
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' RETURN
+    mkdir -p "$tmp/safestos/cranelift"
+    printf '[[package]]\nname = "safestos-cranelift"\n' >"$tmp/safestos/cranelift/Cargo.lock"
+    if ! check_linkage "$tmp" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: a clean lockfile was refused" >&2
+        rc=1
+    fi
+    printf '[[package]]\nname = "antt-core"\n' >>"$tmp/safestos/cranelift/Cargo.lock"
+    if check_linkage "$tmp" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: an antt-core dependency was accepted" >&2
+        rc=1
+    fi
+    if [ "$rc" = 0 ]; then
+        echo "[ok] check-ultrafinitist-usmk selftest: clean accepted, antt-core linkage refused"
+    fi
+    return "$rc"
+}
+
+if [ "$mode" = "--selftest" ] || [ "$mode" = "selftest" ]; then
+    selftest
+    exit $?
+fi
+
+check_linkage "$root" || exit 1
+
+bin="${ANTT_CORE_BIN:-}"
+if [ -z "$bin" ]; then
+    for candidate in "$root/../rattle/antt/target/release/antt" \
+                     "$root/../rattle/antt/target/debug/antt"; do
+        if [ -x "$candidate" ]; then bin="$candidate"; break; fi
+    done
+fi
+if [ -z "$bin" ] || [ ! -x "$bin" ]; then
+    echo "[gap] check-ultrafinitist-usmk: ANTT_CORE_BIN is not set (or not executable); no out-of-process recheck ran. Linkage check passed." >&2
+    exit 2
+fi
+
+out="$(timeout 30 "$bin" --version 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "[FAIL] $bin --version exited $rc" >&2
+    exit 1
+fi
+if [ -n "${ANTT_CORE_INPUT:-}" ]; then
+    out="$("$bin" "$ANTT_CORE_INPUT" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "[FAIL] $bin $ANTT_CORE_INPUT exited $rc" >&2
+        exit 1
+    fi
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    digest="$(printf '%s' "$out" | sha256sum | cut -d' ' -f1)"
+else
+    digest="unavailable"
+fi
+echo "[ok] check-ultrafinitist-usmk: out-of-process ANTT probe ran; output sha256=$digest; no forbidden linkage"
+exit 0

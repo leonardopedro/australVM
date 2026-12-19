@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+# Part of the Austral project, under the Apache License v2.0 with LLVM Exceptions.
+# See LICENSE file for details.
+#
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Certified symbolic rewrite rules for Egison (PLAN_egison.md E7.1 / EX4).
+
+Every rule in `stdlib/egison/rules/certified_rewrites.egison` is proved once
+by `../unfer/logos`'s `iso` subcommand, which lowers both Austral expressions,
+reduces them to a unique normal form and returns an isomorphism witness. A
+rule without an equivalent verdict and a non-empty witness is refused, and the
+certificate is anchored by the `egison.certified_rewrites` edge in
+`mm0/trusted_edges.json`.
+
+Modes:
+  check                     prove every rule, verify the trusted edge
+  frozen                    run scripts/egison-bench --check (all 34 frozen checksums)
+  apply SRC OUT             write SRC with the certified substitutions applied
+  selftest                  require a drifted rule (and a missing witness) to be refused
+
+Exit: 0 ok, 1 a rule refused or an edge is missing, 2 logos not found (gap).
+"""
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+RULES = ROOT / "stdlib" / "egison" / "rules" / "certified_rewrites.egison"
+EDGES = ROOT / "mm0" / "trusted_edges.json"
+EDGE_ID = "egison.certified_rewrites"
+
+
+class Refused(Exception):
+    pass
+
+
+def logos_bin() -> str | None:
+    override = os.environ.get("UNFER_LOGOS_BIN")
+    candidates = [
+        override,
+        ROOT.parent / "unfer" / "target" / "release" / "logos",
+        ROOT.parent / "unfer" / "target" / "debug" / "logos",
+    ]
+    for c in candidates:
+        if c and pathlib.Path(c).is_file() and os.access(c, os.X_OK):
+            return str(c)
+    found = shutil.which("logos")
+    return found
+
+
+def parse_rules(path: pathlib.Path) -> list[dict]:
+    rules: list[dict] = []
+    current: dict | None = None
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("rewrite ") or line.startswith("@certified_rewrite "):
+            if current is not None:
+                rules.append(current)
+            current = {"name": line.split(None, 1)[1].strip(), "line": number}
+            continue
+        if current is None:
+            raise Refused(f"{path}:{number}: field outside a rewrite block")
+        if ":" not in line:
+            raise Refused(f"{path}:{number}: expected `key: value`")
+        key, value = line.split(":", 1)
+        key = key.strip()
+        if key not in ("lhs", "rhs", "site"):
+            raise Refused(f"{path}:{number}: unknown rewrite field `{key}`")
+        current[key] = value.strip()
+    if current is not None:
+        rules.append(current)
+    for r in rules:
+        for key in ("lhs", "rhs", "site"):
+            if not r.get(key):
+                raise Refused(f"{r['name']}: missing `{key}`")
+    if not rules:
+        raise Refused(f"{path}: no rewrite blocks")
+    return rules
+
+
+def iso(logos: str, lhs: str, rhs: str) -> dict:
+    result = subprocess.run(
+        [logos, "iso", lhs, rhs, "--json"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode not in (0, 2):
+        raise Refused(f"logos iso did not run: {result.stderr.strip()}")
+    try:
+        data = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise Refused(f"logos iso printed no JSON: {exc}") from None
+    if result.returncode == 0:
+        if not data.get("equivalent"):
+            raise Refused(f"logos iso exited 0 without equivalent=true: {data}")
+        witness = data.get("witness")
+        if not isinstance(witness, list) or not witness:
+            raise Refused(f"logos iso returned no witness for {lhs} = {rhs}")
+    else:
+        if data.get("equivalent") or data.get("witness") is not None:
+            raise Refused(f"logos iso exited 2 with an equivalence claim: {data}")
+    return data
+
+
+def verify_rules(logos: str) -> list[dict]:
+    rules = parse_rules(RULES)
+    for rule in rules:
+        data = iso(logos, rule["lhs"], rule["rhs"])
+        if not data.get("equivalent") or not data.get("witness"):
+            raise Refused(
+                f"{rule['name']}: `{rule['lhs']}` and `{rule['rhs']}` are not "
+                "certified equivalent"
+            )
+    return rules
+
+
+def check_edge(rules: list[dict]) -> None:
+    edges = json.loads(EDGES.read_text(encoding="utf-8")).get("edges", [])
+    edge = next((e for e in edges if e.get("id") == EDGE_ID), None)
+    if edge is None:
+        raise Refused(f"mm0/trusted_edges.json has no `{EDGE_ID}` edge")
+    for rel in edge.get("producers", []) + [edge.get("artifact", "")]:
+        if not (ROOT / rel).exists():
+            raise Refused(f"{EDGE_ID}: path {rel!r} is not in the tree")
+    for rel in (edge.get("consumer", ""), edge.get("checker", "")):
+        if not (ROOT / rel).exists():
+            raise Refused(f"{EDGE_ID}: path {rel!r} is not in the tree")
+    if "certified_rewrites.egison" not in " ".join(edge.get("producers", [])):
+        raise Refused(f"{EDGE_ID}: producers do not name the rewrite declaration file")
+
+
+def check_frozen() -> None:
+    """A certified rewrite may not move any of the 34 frozen checksums."""
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "egison-bench"), "--check"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+    )
+    if result.returncode != 0:
+        raise Refused(
+            "frozen checksum check failed: "
+            + (result.stdout + result.stderr).strip()[-400:]
+        )
+
+
+def apply_rules(rules: list[dict], src: pathlib.Path, dst: pathlib.Path) -> int:
+    text = src.read_text(encoding="utf-8")
+    rel = src.resolve().relative_to(ROOT).as_posix()
+    applied = 0
+    for rule in rules:
+        if rule["site"] != rel:
+            continue
+        lhs, rhs = rule["lhs"], rule["rhs"]
+        if lhs not in text:
+            raise Refused(f"{rule['name']}: `{lhs}` is not present in {rel}")
+        applied += text.count(lhs)
+        text = text.replace(lhs, rhs)
+    dst.write_text(text, encoding="utf-8")
+    return applied
+
+
+def selftest(logos: str) -> int:
+    rules = parse_rules(RULES)
+    if not rules:
+        raise Refused("no rules")
+    good = iso(logos, rules[0]["lhs"], rules[0]["rhs"])
+    if not good.get("equivalent"):
+        raise Refused("selftest: the declared rule is not equivalent")
+    # A drifted right-hand side must be refused (exit 2, no witness).
+    bad = iso(logos, rules[0]["lhs"], rules[0]["rhs"] + " + 1")
+    if bad.get("equivalent") or bad.get("witness") is not None:
+        raise Refused("selftest: a drifted rewrite was accepted")
+    print("[ok] egison-certified-rewrites selftest: equivalent rule accepted, drift refused")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    logos = logos_bin()
+    if logos is None:
+        print("[gap] egison-certified-rewrites: logos not found (set UNFER_LOGOS_BIN)", file=sys.stderr)
+        return 2
+    try:
+        mode = argv[0] if argv else "check"
+        if mode == "selftest":
+            return selftest(logos)
+        if mode == "check":
+            rules = verify_rules(logos)
+            check_edge(rules)
+            print(f"[ok] egison-certified-rewrites: {len(rules)} rule(s) certified, edge `{EDGE_ID}` present")
+            return 0
+        if mode == "frozen":
+            check_frozen()
+            print("[ok] egison-certified-rewrites: all 34 frozen checksums reproduce")
+            return 0
+        if mode == "apply":
+            if len(argv) != 3:
+                print("usage: egison-certified-rewrites apply SRC OUT", file=sys.stderr)
+                return 2
+            src, dst = pathlib.Path(argv[1]), pathlib.Path(argv[2])
+            rules = verify_rules(logos)
+            check_edge(rules)
+            n = apply_rules(rules, src, dst)
+            if n == 0:
+                raise Refused(f"no certified rewrite applied to {src}")
+            print(f"[ok] egison-certified-rewrites: {n} occurrence(s) rewritten into {dst}")
+            return 0
+        print(f"egison-certified-rewrites: unknown mode {mode!r}", file=sys.stderr)
+        return 2
+    except Refused as why:
+        print(f"[FAIL] egison-certified-rewrites: {why}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
