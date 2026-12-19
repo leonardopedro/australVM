@@ -555,6 +555,17 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_pack_bytes_are_pinned_for_graft_avm_interop() {
+        // The same three-chunk unsigned pack is pinned in graft-avm's pack
+        // suite (../graft/crates/graft-avm/src/pack.rs). Both sides compute
+        // the same id only while the GAVMPK02 layout stays byte-identical.
+        let bytes = example_pack().finish(None);
+        let id = Pack::open(&bytes).unwrap().id();
+        let hex: String = id.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "84679c8bce691e1d2771a9de430bfc524b1dcdd851d4596996c69496be326a69");
+    }
+
+    #[test]
     fn arbitrary_bytes_are_never_a_pack() {
         let bytes: Vec<u8> = (0..512u32).map(|i| (i * 37 % 251) as u8).collect();
         assert!(Pack::open(&bytes).is_err());
