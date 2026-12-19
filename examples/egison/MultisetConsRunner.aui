@@ -1,0 +1,7 @@
+module Example.EgisonMultisetConsRunner is
+    function mc_exhaustive(): Int64;
+    function mc_bfs(): Int64;
+    function mc_resume(): Int64;
+    function mc_first(): Int64;
+    function mc_elements(): Int64;
+end module.

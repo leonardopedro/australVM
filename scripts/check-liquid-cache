@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# extended.md EX1/EX2 controls: opaque declaration-level LiquidWhy3 cache and
+# per-build <module>.verdict.axioms ledger.
+#
+# Requires a built `./austral` (run `make all` first). Uses a fake WHY3_CLI
+# so the run is fast and offline; every invalidation is measured by how many
+# times the fake prover was actually invoked.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+AUS="${AUSTRAL_BIN:-$ROOT/austral}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() {
+    echo "check-liquid-cache: $*" >&2
+    exit 1
+}
+
+export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release:${LD_LIBRARY_PATH:-}"
+
+[ -x "$AUS" ] || fail "$AUS is not executable; run make all"
+
+OUT="$TMP/out"
+CACHE="$TMP/cache"
+mkdir -p "$OUT" "$CACHE"
+COUNT="$TMP/prove-count"
+: >"$COUNT"
+
+make_fake_why3() {
+    local version="$1"
+    local path="$TMP/why3-v$(echo "$version" | tr -cd '0-9')"
+    cat >"$path" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+    echo "why3 1.5-$version"
+    exit 0
+fi
+case "\$*" in
+    *" prove "*) echo x >> "$COUNT"; exit 0 ;;
+esac
+exit 0
+EOF
+    chmod +x "$path"
+    printf '%s\n' "$path"
+}
+
+write_fixture() {
+    local req="$1"
+    local profile="$2"
+    cat >"$TMP/CacheProbe.aum" <<EOF
+${profile}
+module body CacheProbe is
+    pragma Liquid_Requires(Contract => "$req");
+    pragma Liquid_Ensures(Contract => "result >= n");
+    function atLeast(n: Int64): Int64 is
+        return n;
+    end;
+
+    function main(): ExitCode is
+        printLn(atLeast(3));
+        return ExitSuccess();
+    end;
+end module body.
+EOF
+}
+
+compile() {
+    local why3="$1"
+    AUSTRAL_LIQUID_DUMP="$OUT" \
+    AUSTRAL_LIQUID_VERIFY=1 \
+    AUSTRAL_LIQUID_CACHE="$CACHE" \
+    AUSTRAL_LIQUID_TRUSTED_EDGES="${TRUSTED:-$ROOT/mm0/trusted_edges.json}" \
+    WHY3_CLI="$why3" \
+        "$AUS" compile "$TMP/CacheProbe.aum" --target-type=tc \
+        >"$TMP/stdout" 2>"$TMP/stderr" \
+        || fail "compile failed: $(cat "$TMP/stderr")"
+}
+
+calls() { wc -l <"$COUNT" | tr -d ' '; }
+expect_calls() {
+    local want="$1" label="$2"
+    local got
+    got="$(calls)"
+    [ "$got" = "$want" ] || fail "$label: expected $want prover call(s), got $got"
+    echo "[ok] $label ($want prover call(s))"
+}
+
+W1="$(make_fake_why3 v1)"
+write_fixture "n >= 0" ""
+
+compile "$W1"
+expect_calls 1 "first build proves and stores"
+
+compile "$W1"
+expect_calls 1 "unchanged declaration hits the cache"
+
+write_fixture "n >= 1" ""
+compile "$W1"
+expect_calls 2 "mutated contract invalidates the key"
+
+write_fixture "n >= 1" "pragma Liquid_Profile(Emit);"
+compile "$W1"
+expect_calls 3 "Liquid_Profile change invalidates the key"
+
+write_fixture "n >= 1" "pragma Liquid_Profile(Emit);"
+cp "$ROOT/mm0/trusted_edges.json" "$TMP/trusted_edges.json"
+printf '\n' >>"$TMP/trusted_edges.json"
+TRUSTED="$TMP/trusted_edges.json" compile "$W1"
+expect_calls 4 "trusted_edges.json change invalidates the key"
+
+W2="$(make_fake_why3 v2)"
+TRUSTED="$ROOT/mm0/trusted_edges.json" compile "$W2"
+expect_calls 5 "prover/why3 version change invalidates the key"
+
+LEDGER="$OUT/CacheProbe.verdict.axioms"
+[ -f "$LEDGER" ] || fail "no verdict.axioms ledger written at $LEDGER"
+grep -q '^edge = ul5.pass_emission | pass_emission$' "$LEDGER" \
+    || fail "ledger does not list the declared trusted edge"
+grep -q '^schema = 1$' "$LEDGER" || fail "ledger has no schema = 1"
+python3 "$ROOT/scripts/check-trusted-edges" ledger "$LEDGER" >/dev/null \
+    || fail "check-trusted-edges refused the emitted ledger"
+echo "[ok] emitted ledger passes check-trusted-edges"
+
+sed 's/^edge = ul5.pass_emission | pass_emission$/edge = ul5.gone | pass_emission/' \
+    "$LEDGER" >"$TMP/bad.verdict.axioms"
+if python3 "$ROOT/scripts/check-trusted-edges" ledger "$TMP/bad.verdict.axioms" >/dev/null 2>&1; then
+    fail "check-trusted-edges accepted an undeclared ledger edge"
+fi
+echo "[ok] tampered ledger is refused"
+
+echo "[ok] check-liquid-cache: EX1/EX2 controls passed"
