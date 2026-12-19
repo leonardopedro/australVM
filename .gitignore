@@ -1,7 +1,9 @@
 # Build artifacts
 _build/
-target/
+/target/
+/colab/
 result
+
 *.o
 *.so
 *.a
