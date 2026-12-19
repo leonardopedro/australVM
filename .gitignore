@@ -60,6 +60,8 @@ engram.md
 
 # Colab bootstrap: generated notebook state, build staging and upload bundle
 colab/.cell_state.json
+colab/.session.ready
+colab/.session_queue/
 colab/gpu-build/context/
 colab/gpu-build/out/
 colab/pcnl-gpu-colab.tar.gz
