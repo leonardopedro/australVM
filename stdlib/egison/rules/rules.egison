@@ -31,6 +31,16 @@ rule multiset_pairs
   strategy: dfs
   module: MultisetPairs
 
+# PLAN_egison.md's E2 nonlinear `Multiset Eql` fixture: repeating a binder name
+# means the same value must occur twice. Over `[7, 8, 7]` the rows are `(7, 7)`
+# twice (either 7 may be the first occurrence); over `[7, 8, 9]` there are
+# none.
+rule multiset_eql_pairs
+  target: multiset
+  pattern: $x : $x : _
+  strategy: dfs
+  module: MultisetEqlPairs
+
 rule unordered_pair
   target: pair
   pattern: ($a, $b) | ($b, $a)

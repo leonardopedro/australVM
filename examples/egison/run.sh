@@ -17,9 +17,9 @@ export LD_LIBRARY_PATH="$root:$root/safestos/cranelift/target/release${LD_LIBRAR
 
 core="stdlib/egison/Core.aui,stdlib/egison/Core.aum"
 producer="stdlib/egison/Producer.aui,stdlib/egison/Producer.aum"
-rules=(AdjacentPair ListPairs MultisetPairs UnorderedPair SetPairs SetEvenPairs SetLogicPairs TwinPrime SexyPrime)
+rules=(AdjacentPair ListPairs MultisetPairs MultisetEqlPairs UnorderedPair SetPairs SetEvenPairs SetLogicPairs TwinPrime SexyPrime)
 
-echo "# typecheck the nine rules together (no JIT, type-level only)"
+echo "# typecheck the ten rules together (no JIT, type-level only)"
 sources=("$core" "$producer")
 for rule in "${rules[@]}"; do
     sources+=("stdlib/egison/rules/$rule.aui,stdlib/egison/rules/$rule.aum")
@@ -32,5 +32,5 @@ echo "# typecheck the minimal JIT entry point"
     examples/egison/AdjacentPairJit.aui,examples/egison/AdjacentPairJit.aum \
     --target-type=tc
 
-echo "# differential conformance (ten rule processes, then the editor-golden replay)"
+echo "# differential conformance (eleven rule processes, then the editor-golden replay)"
 scripts/egison-conformance

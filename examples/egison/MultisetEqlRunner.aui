@@ -1,0 +1,6 @@
+module Example.EgisonMultisetEqlRunner is
+    function me_exhaustive(): Int64;
+    function me_bfs_exhaustive(): Int64;
+    function me_plan(): Int64;
+    function me_plan_nomatch(): Int64;
+end module.

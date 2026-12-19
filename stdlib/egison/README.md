@@ -212,12 +212,14 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
 ## v1 vocabulary and limits
 
 Supported: list `cons`/`join`-shaped splits (`_ ++ p : rest`), adjacent
-equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences, ordered
-pairs `(x, y)`, the two-orientation unordered pair with a consumer-defined
-child matcher (`FilterMode`), the set matcher and the predicate patterns
-`(? even)`, `(? odd)`, `(? prime)` on set and stream binders, including the
-follow-up operators `!`, `&&` and `||` over those atoms (fixture rule
-`set_logic_pairs`).
+equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences (including
+the nonlinear `Multiset Eql` pattern `$x : $x : _`, where a repeated binder
+name requires equal values: `[7, 8, 7]` gives `(7, 7)` twice, fixture rule
+`multiset_eql_pairs`), ordered pairs `(x, y)`, the two-orientation unordered
+pair with a consumer-defined child matcher (`FilterMode`), the set matcher and
+the predicate patterns `(? even)`, `(? odd)`, `(? prime)` on set and stream
+binders, including the follow-up operators `!`, `&&` and `||` over those atoms
+(fixture rule `set_logic_pairs`).
 
 A set is unordered and multiplicity-insensitive: a repeated value is one
 element, rows are ordered by each selected value's first occurrence, and a
@@ -226,9 +228,9 @@ selection keeps the original set — the plan's set-cons rule — so
 That is what separates it from the multiset matcher, whose `cons` removes one
 occurrence and whose pairs are `i != j`.
 
-Not in v1: nonlinear patterns beyond the generated ones, user-written matcher
-values at runtime, and non-`Int64` elements. Those are the plan's later
-vocabulary. Unbounded input exists as the arithmetic series (`startStream`),
+Not in v1: nonlinear patterns beyond the multiset equality fixture,
+user-written matcher values at runtime, and non-`Int64` elements. Those are
+the plan's later vocabulary. Unbounded input exists as the arithmetic series (`startStream`),
 because a general infinite stream would need a generator function value.
 
 ## Backend status (measured 2026-12-07)
@@ -264,7 +266,8 @@ the example runners do exactly that.
 `scripts/egison-conformance` computes the expected ordered results in Python
 for every target of length 0–5 over `{0,1,2}` and compares them with the
 checksums returned by separate JIT processes (one per rule module). It also
-covers BFS order for all nine rules, resumed matching, first-result, no-match, overlapping
+covers BFS order for all ten rules, the nonlinear `Multiset Eql` fixture,
+resumed matching, first-result, no-match, overlapping
 rows, duplicate values (including `[1, 1, 2]` as the set `{1, 2}`), predicate
 patterns on the set matcher, producer hand-off, resuming a producer across two
 `take` calls, a nine-row BFS prefix taken by early cancellation while

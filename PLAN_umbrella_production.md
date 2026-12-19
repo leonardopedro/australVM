@@ -1,6 +1,6 @@
 # Umbrella / Rust Interop & Capability Runtime: Unified Production Plan
 
-**Status: in progress, 2026-12-18.** This document merges
+**Status: in progress, 2026-12-19.** This document merges
 [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) and
 [`PLAN_valen.md`](PLAN_valen.md) into one authoritative plan for AustralVM's
 Rust interop, adapter runtime, capability enforcement, and Umbrella
@@ -66,22 +66,27 @@ orchestrator, and reconciles all shared seams with
     (`no_std` flat `ET_REL` → `avce-from-object` → signed `.avm` **v3** cells,
     measured green on `aarch64` and `x86_64` CI), verified at load
     ([`plan_lfi.md`](plan_lfi.md) `lfi-verify` `LFI-4003` + `avm-exec`
-    `load_with_bti` `LFI-4002`), and linked in `cps_worker` calling host
-    `cap-std` capability verbs (`au_cap_read`, etc.) — complemented by
+    `load_with_bti` `LFI-4002`), and linked in `cps_worker --image` (opt-in
+    `--os-sandbox` landed 2026-12-19) calling the full host `cap-std`
+    capability-verb table (`au_cap_read`/`write`/`list`/`stat`/`delete`/
+    `rename`/`au_cap_net_*` + mTLS flags, landed 2026-12-18) — complemented by
     [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12 (`scripts/llm-translate` +
-    `../unfer/logos` Rust→CoreIR/CPS) for pure Rust compute.
-- **Remaining work:** Finishing **U25** (lock check measured 4/4 `[pass]` on a
-  warm registry 2026-12-19, but still `[gap]` for `safestos/pkg` on a host
-  without one; signer binding, field-shape gate, the one-field mutation matrix,
-  and `D24` payload-digest-to-artifact binding landed 2026-12-19), **U26**'s
-  optional VM/hypervisor wrapping (host `cap-std` verbs, mTLS client identity,
-  and the opt-in `cps_worker --os-sandbox` OS profile landed 2026-12-18/19),
-  completing **U27** (second-host `x86_64`/
+    `../unfer/logos` Rust→CoreIR/CPS, M1–M3 **CLOSED / FROZEN at 225 selftest
+    rows**, 2026-12-19) for pure Rust compute.
+- **Remaining work:** Finishing **U25** (`safestos/pkg` lock check measured
+  4/4 `[pass]` on a warm registry 2026-12-19, still `[gap]` on hosts without
+  one; `D24` payload-digest-to-artifact binding, signer binding, field-shape
+  gate, and mutation matrix all landed 2026-12-19), **U26** optional VM/hypervisor
+  wrapping (all host `cap-std` verbs, mTLS client identity, and `cps_worker
+  --os-sandbox` landed 2026-12-18/19), completing **U27** (second-host `x86_64`/
   `aarch64` matrix), and completing **U28–U30** (`U28` PR census/`abi`/`e2e`
-    landed, `package` and `isolated` populated (ISO01 runs the LFI acceptance
-  transcripts); `U29` `TROUBLESHOOTING.md` +`ABI_COMPAT.md` + stage transcripts landed; `U30` `scripts/umbrella-budget`
+  landed, `package` and `isolated`/`ISO01` populated; `U29` `TROUBLESHOOTING.md`
+  + `ABI_COMPAT.md` + stage transcripts landed; `U30` `scripts/umbrella-budget`
   + `umbrella-release-gate --package` + `PKG05` landed, final release sign-off
   open). **U31** and **U32** are descoped.
+  *(Note the cross-plan hard stop rules in §7.2: `PLAN_avm_pkg.md` §12 M1–M3
+  is frozen at 225 rows and `plan_lfi.md` L4 exotic ARMv8.5–v9.4 opcode
+  decoding is frozen at 211 selftest cases.)*
 - **Explicit non-claim:** **Not production-ready.** U25 `safestos/pkg` lock
   coverage on hosts without a warm registry, U26 optional VM wrapping (the
   opt-in OS sandbox gives an empty network namespace and does not cover legacy
@@ -3769,7 +3774,7 @@ host's provider/capability boundary; ordinary projects never require it.
 
 ## 7. Debugging order, recommended execution queue and stop rules
 
-### 7.1 Prioritized execution queue (from 2026-12-18 state)
+### 7.1 Prioritized execution queue (from 2026-12-19 state)
 
 1. **Completed 2026-11-27..2026-12-01 (`U10b`, `U00b`, `U06b`, `U15`, `U21`/`U22`, `U23`, `U24`):**
    - `U10b` (`avm-adapter-rt`: 559 KB cdylib, 0.23 s) — done.
@@ -3783,30 +3788,30 @@ host's provider/capability boundary; ordinary projects never require it.
    4 locks), `umbrella doctor` (ABI markers + `cps_worker`/`cps2cell` + ML-DSA-65
    `.avm` trailer verify against `share/umbrella/trust/store`), `--deny-build-overrides`,
    fd-held `DT_NEEDED` binding, `--emit-bundle-manifest` (`D24`), `--emit-cell`,
-   and `scripts/install-umbrella` are landed. `avm-pkg deploy` now checks the
+   and `scripts/install-umbrella` are landed. `avm-pkg deploy` checks the
    manifest's signature, binds a D24 claim to the manifest's signer
    (2026-12-18), and binds the payload's `cps.sha256` to the deployed cell's
    derivation hash and signature (2026-12-19). `bash scripts/check-lockfiles` →
-   4/4 `[pass]` on 2026-12-19 with a warm registry; a host without one still
-   reports `[gap]` for `safestos/pkg`.
+   4/4 `[pass]` on 2026-12-19 with a warm registry; remaining = offline
+   `safestos/pkg` lock coverage on hosts without one.
 3. **Core cross-plan milestone (`U26` + `plan_lfi.md` + `PLAN_avm_pkg.md`):**
    Landed: `frontend::Hardening` + `cache::SCHEMA = 2` (2026-12-06, `fold`-based
    termination), `lfi-verify` (`LFI-4003`), `avce-from-object` + `.avm` v3
    (`data_start`), `cps_worker --image` + `load_with_bti` + `au_cap_read`
-   (`aarch64` & `x86_64` CI), and `scripts/capstd-probe` proving host-side
+   (`aarch64` & `x86_64` CI), `scripts/capstd-probe` proving host-side
    `cap-std` + guest `no_std` cells is the clean WASM/WASI split (alongside
-   `PLAN_avm_pkg.md` §12 Rust→Austral translation). Next: expand the host
-   `cap-std` capability-verb table: `au_cap_write`/`au_cap_list`/`au_cap_stat`/
-   `au_cap_delete`/`au_cap_rename`/`au_cap_net_*` landed 2026-12-18, and the
-   opt-in `cps_worker --os-sandbox` OS profile landed 2026-12-19. Optional
-   VM/hypervisor wrapping remains.
+   `PLAN_avm_pkg.md` §12 Rust→Austral translation, M1–M3 **frozen at 225
+   rows**), the full host `cap-std` verb table (`au_cap_write`/`au_cap_list`/
+   `au_cap_stat`/`au_cap_delete`/`au_cap_rename`/`au_cap_net_*` + mTLS flags,
+   2026-12-18), and the opt-in `cps_worker --os-sandbox` OS profile
+   (2026-12-19). Remaining = optional VM/hypervisor wrapping (`docs/spectrum_plan.md`).
 4. **In-progress release pillars (`U27` → `U28` → `U29` → `U30`):**
    - `U27`: artifact validation landed; second-host (`x86_64`/`aarch64`) paired
      matrix execution open.
    - `U28`: PR `--census`, `--api-census`, `D18`, descriptor goldens, `abi` lane
      (9), `e2e` touched, and cross-target refusal landed; `package` and
-     `isolated` lanes populated (ISO01 runs `scripts/lfi-acceptance`; scheduled
-     lanes include it).
+     `isolated` lanes populated (`ISO01` runs `scripts/lfi-acceptance`; scheduled
+     `isolated` run open).
    - `U29`: `TROUBLESHOOTING.md` (with stage transcripts) + `ABI_COMPAT.md`
      landed; second-host transcripts open.
    - `U30`: `scripts/umbrella-budget`, `PKG05`, and `scripts/umbrella-release-gate
@@ -3829,6 +3834,22 @@ borrows to raw pointers, suppressing sanitizer failures, accepting arbitrary
 If two small repair attempts do not reduce the same failure, record the exact
 symptom, input, competing explanations, and next discriminating experiment. Split
 the task rather than expanding into a compiler rewrite.
+
+**Cross-plan hard stop rules (2026-12-19):**
+1. **HARD STOP — `PLAN_avm_pkg.md §12 M1–M3` `CLOSED / FROZEN` at 225 rows:** do
+   NOT add further combinatorial `Loop*`/`While*`/`If*`/`Let*` nesting fixtures
+   to `scripts/llm-translate` or `examples/rust-translate/`. Next package-engine
+   work is Sprint 10 (`PLAN_avm_pkg.md §11.7`).
+2. **HARD STOP — `plan_lfi.md L4` exotic ARMv8.5–v9.4 decoding `CLOSED / FROZEN`
+   at 211 selftest cases:** do NOT add further one-opcode-per-commit ARMv9
+   extension decoders (SME/SME2/ZT0/SVE/MTE/MOPs/etc.) to `verify.rs`. Reopen
+   only if a real emitted `.avm` cell fails `lfi-verify` or a baseline-AArch64
+   soundness defect appears.
+3. **HARD STOP — `cap-std` stays on the host (`scripts/capstd-probe`):** do NOT
+   attempt to statically link `std`+`cap-std` into flat `.avm` v3 cells; use
+   host `cap-std` (`capstd_mod.rs` / `InstanceCaps` + `au_cap_*` verbs) for
+   `no_std` LFI `.avm` v3 guests and `umbrella_worker` for `trusted-native`
+   providers.
 
 ---
 
