@@ -25,7 +25,8 @@ avm-pkg claim verify bundle.avmc \
     --epoch 7 \
     --max-age 86400
 
-# 4. Deploy only if the claim still passes at the deployment's clock.
+# 4. Deploy only if the claim still passes at the deployment's clock and was
+   signed by the manifest's signer.
 avm-pkg deploy "$MANIFEST_HEX" \
     --remote "$REMOTE" --root /srv/avm \
     --claim bundle.avmc \
@@ -43,11 +44,22 @@ avm-pkg deploy "$MANIFEST_HEX" \
 5. require the signed policy epoch to be at least `--epoch`;
 6. refuse an issue time beyond `--clock-skew` in the future;
 7. refuse an age beyond `--max-age`;
-8. check the payload's evidence classes and `unbound` coverage, plus any
-   `--require FIELD=CLASS` floors.
+8. check the shape of every measured field, then its evidence class and
+   `unbound` coverage, plus any `--require FIELD=CLASS` floors.
 
 A failure at any step exits non-zero and writes nothing; `deploy` does not
 touch `current` until the whole list passes.
+
+`deploy --claim` and `install --claim` also bind the claim to the manifest:
+the manifest's own ML-DSA-65 signature is verified (`deploy` accepts
+`--allow-signer KEY` and `--require-signatures` for that policy), and the
+claim's verifying key must equal the manifest's signing key. A claim signed by
+another key is refused (`does not match manifest signer`), and a claim cannot
+bind an unsigned manifest (`unsigned manifest`). Both refusals happen before
+the deployment root or prefix is touched. **Limit:** this binds the two
+signatures to one signer, not the payload's measured digests to the artifact
+bytes; a signer can still attach a claim for one bundle to another artifact it
+signed.
 
 ## Key trust
 
@@ -90,6 +102,12 @@ Read the `claim verify` JSON, not just its exit status:
   `runtime-tested` for all ten; that means "this run measured these bytes",
   with the assumption that a digest is identity evidence and not a proof of
   semantics.
+- Every measured field must also have its declared shape: non-empty
+  `module`/`profile`, unsigned `schema`, sorted unique `sources` (path plus
+  64-lowercase-hex SHA-256), `features`, `grants`, `provider.needed` and
+  `exports`, exact-key `cps`/`provider`/`adapters` objects, and no unknown root
+  field. A changed valid field is a different signed claim, not a refusal; the
+  gate does not know your deployment's policy intent.
 - `unbound` must be exactly the five `D24` gaps today: `approved_statements`,
   `object_capture_sha256`, `policy_epoch`, `proof_artifacts`, `theory`. If a
   field moves from `claims` to `unbound`, that is a weaker deployment than the
@@ -108,13 +126,16 @@ Read the `claim verify` JSON, not just its exit status:
 
 `scripts/check-claim-manifest` is the `D24` claim-manifest job's body. It
 signs `docs/data/claim/bundle.json` (the canonical payload shape), verifies
-it, and requires all thirteen checks to hold: the fresh verify (10 claims,
-5 unbound) plus refusals for an untrusted key, a stale claim, a future claim,
-an older epoch, an empty trust set, a flipped signature byte, an unknown
-evidence class, an evidence entry with no assumption, an unknown `unbound`
-name, evidence for an absent field, a refinement claim without seams, and a
-payload that claims its own signature. Mutated payloads are re-signed first,
-so those refusals come from the evidence gate rather than a signature mismatch.
+it, and requires **26 checks** to hold: the fresh verify (10 claims, 5 unbound)
+plus refusals for an untrusted key, a stale claim, a future claim, an older
+epoch, an empty trust set, a flipped signature byte, an unknown evidence
+class, an evidence entry with no assumption, an unknown `unbound` name,
+evidence for an absent field, a refinement claim without seams, a payload that
+claims its own signature, and one-field shape mutations (module, profile,
+schema, source digest/order, feature order, grant type, CPS bytes/digest,
+provider needed order, adapter digest, export name, unknown root field).
+Mutated payloads are re-signed first, so those refusals come from the
+evidence/shape gate rather than a signature mismatch.
 It runs in the `avm-pkg` job of
 [`build-and-test.yml`](../../.github/workflows/build-and-test.yml).
 

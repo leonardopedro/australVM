@@ -11,6 +11,9 @@
 //!   classes — runtime-tested, finite-trace-certified, symbolic-invariant-
 //!   proved or model-refinement-proved — names how strongly a field is known.
 //!   A field with no entry is corrupt, not "implicitly runtime-tested".
+//! * **Every measured field has the declared shape.** A field present with the
+//!   wrong type or a malformed digest is corrupt, not evidence; a mutation of
+//!   one field is refused by the shape gate before its class is trusted.
 //! * **A digest is identity, not semantics.** The classes rank how a claim
 //!   was established, not what it proves; `runtime-tested` still says only
 //!   that a run measured these bytes.
@@ -251,6 +254,202 @@ fn strings(value: &Value, what: &str) -> Result<Vec<String>, PayloadError> {
     Ok(out)
 }
 
+/// A 64-character lowercase hex digest, the only spelling the emitter and
+/// the gate share; uppercase or truncated digests are different bytes.
+fn digest_text(value: &Value, what: &str) -> Result<(), PayloadError> {
+    let Some(text) = value.as_str() else {
+        return Err(PayloadError::Corrupt(format!("{what} is not a string")));
+    };
+    if text.len() != 64 || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(PayloadError::Corrupt(format!(
+            "`{what}` holds `{text}`, which is not a 64-character lowercase hex digest"
+        )));
+    }
+    Ok(())
+}
+
+fn non_empty_string(value: &Value, what: &str) -> Result<(), PayloadError> {
+    match value.as_str() {
+        Some(s) if !s.is_empty() => Ok(()),
+        Some(_) => Err(PayloadError::Corrupt(format!("`{what}` must not be empty"))),
+        None => Err(PayloadError::Corrupt(format!("`{what}` must be a string"))),
+    }
+}
+
+fn unsigned(value: &Value, what: &str) -> Result<(), PayloadError> {
+    if value.as_u64().is_some() {
+        Ok(())
+    } else {
+        Err(PayloadError::Corrupt(format!(
+            "`{what}` must be an unsigned integer"
+        )))
+    }
+}
+
+fn sorted_unique_strings(value: &Value, what: &str) -> Result<(), PayloadError> {
+    let list = strings(value, what)?;
+    let mut sorted = list.clone();
+    sorted.sort();
+    sorted.dedup();
+    if sorted != list {
+        return Err(PayloadError::Corrupt(format!(
+            "`{what}` must be sorted and free of duplicates"
+        )));
+    }
+    Ok(())
+}
+
+fn exact_keys(
+    value: &Value,
+    what: &str,
+    keys: &[&str],
+) -> Result<serde_json::Map<String, Value>, PayloadError> {
+    let map = object(value, what)?.clone();
+    for key in map.keys() {
+        if !keys.contains(&key.as_str()) {
+            return Err(PayloadError::Corrupt(format!(
+                "{what} has unknown field `{key}`"
+            )));
+        }
+    }
+    for key in keys {
+        if !map.contains_key(*key) {
+            return Err(PayloadError::Corrupt(format!(
+                "{what} has no `{key}` field"
+            )));
+        }
+    }
+    Ok(map)
+}
+
+/// D24 item 3: one field at a time must carry the declared shape. The
+/// signature says who signed the bytes; this says the bytes are the kind of
+/// claim each field's evidence class is allowed to describe.
+fn validate_fields(root: &serde_json::Map<String, Value>) -> Result<(), PayloadError> {
+    let known = [
+        "format",
+        "schema",
+        "profile",
+        "module",
+        "sources",
+        "features",
+        "grants",
+        "cps",
+        "provider",
+        "adapters",
+        "exports",
+        "evidence",
+        "signing",
+        "unbound",
+    ];
+    for key in root.keys() {
+        if !known.contains(&key.as_str()) {
+            return Err(PayloadError::Corrupt(format!(
+                "payload has unknown field `{key}`"
+            )));
+        }
+    }
+    non_empty_string(
+        root.get("module")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `module`".into()))?,
+        "module",
+    )?;
+    non_empty_string(
+        root.get("profile")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `profile`".into()))?,
+        "profile",
+    )?;
+    unsigned(
+        root.get("schema")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `schema`".into()))?,
+        "schema",
+    )?;
+
+    let sources = root
+        .get("sources")
+        .ok_or_else(|| PayloadError::Corrupt("payload has no `sources`".into()))?
+        .as_array()
+        .ok_or_else(|| PayloadError::Corrupt("sources is not an array".into()))?;
+    let mut paths: Vec<String> = Vec::with_capacity(sources.len());
+    for (index, source) in sources.iter().enumerate() {
+        let what = format!("sources[{index}]");
+        let source = exact_keys(source, &what, &["path", "sha256"])?;
+        non_empty_string(&source["path"], &format!("{what}.path"))?;
+        digest_text(&source["sha256"], &format!("{what}.sha256"))?;
+        paths.push(source["path"].as_str().expect("checked string").to_string());
+    }
+    let mut sorted_paths = paths.clone();
+    sorted_paths.sort();
+    sorted_paths.dedup();
+    if sorted_paths != paths {
+        return Err(PayloadError::Corrupt(
+            "sources must be sorted by path and free of duplicates".into(),
+        ));
+    }
+
+    sorted_unique_strings(
+        root.get("features")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `features`".into()))?,
+        "features",
+    )?;
+    sorted_unique_strings(
+        root.get("grants")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `grants`".into()))?,
+        "grants",
+    )?;
+
+    let cps = exact_keys(
+        root.get("cps")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `cps`".into()))?,
+        "cps",
+        &["sha256", "bytes"],
+    )?;
+    digest_text(&cps["sha256"], "cps.sha256")?;
+    unsigned(&cps["bytes"], "cps.bytes")?;
+
+    let provider = exact_keys(
+        root.get("provider")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `provider`".into()))?,
+        "provider",
+        &["sha256", "needed", "scalar_abi"],
+    )?;
+    digest_text(&provider["sha256"], "provider.sha256")?;
+    sorted_unique_strings(&provider["needed"], "provider.needed")?;
+    unsigned(&provider["scalar_abi"], "provider.scalar_abi")?;
+
+    let adapters = exact_keys(
+        root.get("adapters")
+            .ok_or_else(|| PayloadError::Corrupt("payload has no `adapters`".into()))?,
+        "adapters",
+        &["descriptor_sha256"],
+    )?;
+    digest_text(&adapters["descriptor_sha256"], "adapters.descriptor_sha256")?;
+
+    let exports = root
+        .get("exports")
+        .ok_or_else(|| PayloadError::Corrupt("payload has no `exports`".into()))?
+        .as_array()
+        .ok_or_else(|| PayloadError::Corrupt("exports is not an array".into()))?;
+    let mut names: Vec<String> = Vec::with_capacity(exports.len());
+    for (index, export) in exports.iter().enumerate() {
+        let what = format!("exports[{index}]");
+        let export = exact_keys(export, &what, &["name", "params", "returns"])?;
+        non_empty_string(&export["name"], &format!("{what}.name"))?;
+        strings(&export["params"], &format!("{what}.params"))?;
+        non_empty_string(&export["returns"], &format!("{what}.returns"))?;
+        names.push(export["name"].as_str().expect("checked string").to_string());
+    }
+    let mut sorted_names = names.clone();
+    sorted_names.sort();
+    sorted_names.dedup();
+    if sorted_names != names {
+        return Err(PayloadError::Corrupt(
+            "exports must be sorted by name and free of duplicates".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Verify the payload's evidence and `unbound` structure, and any required
 /// class floors. Call this only on bytes the signature gate already accepted:
 /// the two checks answer different questions.
@@ -414,6 +613,10 @@ pub fn verify_payload(
             "evidence names unknown field(s): {extra:?}"
         )));
     }
+
+    // D24 item 3: each measured field carries the declared shape, and no
+    // unknown root field can appear without the gate being told.
+    validate_fields(root)?;
 
     for (field, required) in requirements.required {
         if unbound.contains(&field.to_string()) {

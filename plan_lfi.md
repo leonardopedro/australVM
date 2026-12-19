@@ -90,7 +90,10 @@ device), and reconciled with
     beyond the allowlist + `x21` dataflow copy pass.
   - **L7 / U26:** on-device Android `cps_worker` / termux-app run on hardware,
     and expanding the host `cap-std` capability-verb table beyond `au_cap_read`
-    (write/list/stat/net) for `no_std` `.avm` v3 guest cells.
+    (`au_cap_write`/`au_cap_list`/`au_cap_stat`/`au_cap_delete`/`au_cap_rename`/
+    `au_cap_net_*` and optional mTLS client identity flags
+    `--cap-net-client-cert`/`--cap-net-client-key` landed 2026-12-18;
+    optional OS/VM wrapping remains) for `no_std` `.avm` v3 guest cells.
   - **L10 / L11 / L12:** L10 stage C Android renderer, L11 on-device scaling
     measurements, and L12 C.3(3) vendor-triggered GPU device loss.
 - **Chronological milestone log (historical "Next executable stages" delivered 2026-12-05..2026-12-14):**
@@ -4151,7 +4154,8 @@ refuses — and neither plan claims the other's evidence.
      `lfi-verify` (`LFI-4003`) + `load_with_bti` (`LFI-4002`) + Cedar
      `Execute`/`Call:<symbol>`, and execute in `cps_worker --image` (or fd 3/4/5
      + `LFIM` IPC) calling host `cap-std` capability verbs (`au_cap_read`
-     landed on `aarch64` & `x86_64` CI; write/list/stat/net verbs next in U26)
+     landed on `aarch64` & `x86_64` CI; write/list/stat/delete/rename landed
+     2026-12-18, net verbs next in U26)
      by opaque root index.
    - **Pure Rust compute translation lane:** [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12
      (`scripts/llm-translate` + `../unfer/logos` `rust_front.rs` CoreIR/CPS +

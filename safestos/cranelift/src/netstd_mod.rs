@@ -568,6 +568,7 @@ impl Connection {
         };
         stream
             .write_all(data)
+            .and_then(|()| stream.flush())
             .map(|()| data.len())
             .map_err(|e| io_error("write", e))
     }
@@ -586,10 +587,23 @@ impl Connection {
     }
 
     /// Half-close the write side. The read side stays open so a protocol can
-    /// still receive its response after the request is complete.
+    /// still receive its response after the request is complete. A TLS stream
+    /// sends its `close_notify` alert first and flushes it, so the peer sees a
+    /// clean end of stream rather than a truncated connection.
     pub fn shutdown_write(&mut self) {
-        if let Stream::Plain(stream) = &mut self.stream {
-            let _ = stream.shutdown(std::net::Shutdown::Write);
+        match &mut self.stream {
+            Stream::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+            Stream::Tls(stream) => {
+                stream.conn.send_close_notify();
+                while stream.conn.wants_write() {
+                    if stream.conn.write_tls(&mut stream.sock).is_err() {
+                        break;
+                    }
+                }
+                let _ = stream.sock.shutdown(std::net::Shutdown::Write);
+            }
         }
     }
 }

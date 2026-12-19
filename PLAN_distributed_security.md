@@ -876,6 +876,31 @@ cannot become `current`. The operator flow, key trust, epoch policy and review
 checklist are in [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md);
 `scripts/check-claim-manifest` is the CI control for the same gate.
 
+**Signer binding (U25, 2026-12-18):** `avm-pkg deploy` now verifies the deployed
+manifest's own ML-DSA-65 signature (and accepts `--allow-signer`/
+`--require-signatures`) before anything moves, and `deploy --claim` /
+`install --claim` require the claim's verifying key to equal the manifest's
+signing key: a claim cannot bind an unsigned manifest or one signed by another
+key. This binds both signatures to one signer; matching the payload's own
+measured digests against the deployed bytes remains open.
+
+**Field-shape gate and mutation matrix (U25/D24 item 3, 2026-12-18):**
+`verify_payload` now validates the declared shape of every measured field
+before trusting its evidence class: non-empty `module`/`profile`, unsigned
+`schema`, sorted unique `sources` with 64-lowercase-hex SHA-256, sorted unique
+`features`/`grants`, exact-key `cps` (`sha256` digest + unsigned `bytes`),
+`provider` (`sha256` digest + sorted unique `needed` + unsigned `scalar_abi`),
+`adapters` (`descriptor_sha256` digest), sorted unique `exports`
+(`name`/`params`/`returns`), and no unknown root field. The emitter dedups
+sorted lists so its own output cannot be refused. `scripts/check-claim-manifest`
+mutates one field at a time — module, profile, schema, source digest/order,
+feature order, grant type, CPS bytes/digest, provider needed order, adapter
+digest, export name, and an unknown root field — re-signs each, and requires the
+shape gate to refuse it; it now runs **26 passed, 0 failed**. **Limit:** this
+refuses malformed fields and a changed valid field is a different signed claim
+identity; the gate does not know a deployment's policy intent, and payload
+measured digests are still not compared with the deployed artifact bytes.
+
 **Legacy signature migration (U25, 2026-12-06):** the binary manifest is
 format **v4**, with length-framed ML-DSA-65 keys (1952 bytes) and signatures
 (3309 bytes) over the identity digest; v4 keeps v3's optional chunker profile.
@@ -889,10 +914,11 @@ parse for inspection but `verify_signature` refuses them.
 
 Item 4's claim-manifest CI is `scripts/check-claim-manifest`, wired into the
 `avm-pkg` job: it signs the canonical `umbrella-bundle/2` fixture, verifies it,
-and requires twelve refusals (untrusted, stale, future, older epoch, empty
-trust set, flipped signature, unknown class, missing assumption, unknown
-`unbound` name, evidence for an absent field, refinement without seams and a
-self-signed payload); `--payload-out` keeps the reviewed bytes exact. Pack files are `GAVMPK02` with the same
+and requires refusals for the envelope/evidence controls plus the one-field
+shape mutations added on 2026-12-18 (module, profile, schema, source
+digest/order, feature order, grant type, CPS bytes/digest, provider needed
+order, adapter digest, export name, unknown root field); `--payload-out` keeps
+the reviewed bytes exact. Pack files are `GAVMPK02` with the same
 ML-DSA-65 signature; the old `GAVMPK01` layout is refused rather than read.
 `D24`'s operator runbook is [`docs/distributed/CLAIMS.md`](docs/distributed/CLAIMS.md).
 

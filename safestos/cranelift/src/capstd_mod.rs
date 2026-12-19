@@ -214,6 +214,23 @@ pub mod caps {
 
     impl std::error::Error for FsError {}
 
+    /// What a capability `stat` reports about one entry, without following a
+    /// symbolic link.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FileKind {
+        File,
+        Directory,
+        Other,
+    }
+
+    /// The metadata a capability `stat` returns: the entry's kind and byte
+    /// size (0 for a directory or other non-file).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct FileStat {
+        pub kind: FileKind,
+        pub size: u64,
+    }
+
     fn io_error(context: &str, error: std::io::Error) -> FsError {
         if error.kind() == std::io::ErrorKind::NotFound {
             FsError::NotFound(format!("{context}: not found"))
@@ -427,6 +444,40 @@ pub mod caps {
                     "{} is not a regular file",
                     self.label.join(relative).display()
                 ))),
+            }
+        }
+
+        /// Stat the entry at `relative` without following a symlink. A symlink
+        /// is refused as an escape, the same answer read/write/delete give.
+        /// The handle's own root (empty or `.`) reports a directory.
+        fn stat_entry(&self, relative: &str) -> Result<FileStat, FsError> {
+            use std::os::unix::io::AsRawFd;
+            let trimmed = relative.trim();
+            if trimmed.is_empty() || trimmed == "." {
+                return Ok(FileStat {
+                    kind: FileKind::Directory,
+                    size: 0,
+                });
+            }
+            let parts = components(relative)?;
+            let (dir, name) = self.parent(&parts, relative, false, true)?;
+            let stat = stat_at(dir.as_raw_fd(), &name, relative)?;
+            match stat.st_mode & libc::S_IFMT {
+                libc::S_IFLNK => Err(FsError::Escape(format!(
+                    "path '{relative}' is a symlink; a capability does not follow one"
+                ))),
+                libc::S_IFREG => Ok(FileStat {
+                    kind: FileKind::File,
+                    size: u64::try_from(stat.st_size).unwrap_or(0),
+                }),
+                libc::S_IFDIR => Ok(FileStat {
+                    kind: FileKind::Directory,
+                    size: 0,
+                }),
+                _ => Ok(FileStat {
+                    kind: FileKind::Other,
+                    size: 0,
+                }),
             }
         }
 
@@ -1038,6 +1089,9 @@ pub mod caps {
             Err(unsupported_host())
         }
         fn delete_file(&self, _: &str) -> Result<(), FsError> {
+            Err(unsupported_host())
+        }
+        fn stat_entry(&self, _: &str) -> Result<FileStat, FsError> {
             Err(unsupported_host())
         }
         fn rename_file(&self, _: &str, _: &str) -> Result<(), FsError> {
@@ -1701,6 +1755,27 @@ pub mod caps {
         ) -> Result<Vec<String>, FsError> {
             self.with_fs_handle(handle, caller, FsRights::LIST, |root, _| {
                 root.list_dir(relative)
+            })
+        }
+
+        /// Stat one entry under a directory capability. The entry's kind and
+        /// size are reported without following a symbolic link; a symlink is
+        /// refused as an escape. Metadata needs `read` for a file or `list` for
+        /// a directory, so a handle that carries neither cannot probe the tree.
+        pub fn stat(
+            &self,
+            handle: u64,
+            caller: &str,
+            relative: &str,
+        ) -> Result<FileStat, FsError> {
+            self.with_fs_handle(handle, caller, FsRights::NONE, |root, rights| {
+                if !rights.contains(FsRights::READ) && !rights.contains(FsRights::LIST) {
+                    return Err(FsError::Denied(format!(
+                        "handle grants [{}], so it cannot stat '{relative}'",
+                        rights
+                    )));
+                }
+                root.stat_entry(relative)
             })
         }
 
@@ -2620,7 +2695,7 @@ pub unsafe extern "C" fn rs_cap_rename(
 // these can run in parallel; the directory is unique per test.
 #[cfg(test)]
 mod fs_tests {
-    use super::caps::{FsError, FsRights, InstanceCaps};
+    use super::caps::{FileKind, FsError, FsRights, InstanceCaps};
     use std::path::{Path, PathBuf};
 
     fn scratch(tag: &str) -> PathBuf {
@@ -2732,6 +2807,61 @@ mod fs_tests {
             Err(FsError::Denied(_))
         ));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_reports_size_and_kind_without_following_a_symlink() {
+        let base = scratch("stat");
+        let (caps, state_dir) = state(&base);
+        seed(&caps, "data/file.txt", b"12345");
+        std::os::unix::fs::symlink(
+            state_dir.join("data/file.txt"),
+            state_dir.join("data/link.txt"),
+        )
+        .unwrap();
+
+        let handle = caps
+            .open_dir("", FsRights::READ.union(FsRights::LIST))
+            .unwrap();
+        assert_eq!(
+            caps.stat(handle, "fs_mod", "data/file.txt").unwrap(),
+            super::caps::FileStat {
+                kind: FileKind::File,
+                size: 5,
+            }
+        );
+        assert_eq!(
+            caps.stat(handle, "fs_mod", "data").unwrap(),
+            super::caps::FileStat {
+                kind: FileKind::Directory,
+                size: 0,
+            }
+        );
+        assert_eq!(
+            caps.stat(handle, "fs_mod", ".").unwrap().kind,
+            FileKind::Directory
+        );
+        assert_eq!(
+            caps.stat(handle, "fs_mod", "").unwrap().kind,
+            FileKind::Directory
+        );
+        assert!(matches!(
+            caps.stat(handle, "fs_mod", "data/link.txt"),
+            Err(FsError::Escape(_))
+        ));
+        assert!(matches!(
+            caps.stat(handle, "fs_mod", "missing.txt"),
+            Err(FsError::NotFound(_))
+        ));
+
+        // A handle with neither `read` nor `list` cannot probe the tree.
+        let none = caps.open_dir("", FsRights::NONE).unwrap();
+        assert!(matches!(
+            caps.stat(none, "fs_mod", "data/file.txt"),
+            Err(FsError::Denied(_))
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 

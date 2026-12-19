@@ -13,17 +13,34 @@ fn payload() -> serde_json::Value {
             }),
         );
     }
-    let mut root = json!({
+    json!({
         "format": PAYLOAD_FORMAT,
+        "schema": 1,
+        "profile": "trusted-native",
+        "module": "evidence-fixture",
+        "sources": [{
+            "path": "EvidenceFixture.aum",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        }],
+        "features": [],
+        "grants": ["rs_demo"],
+        "cps": {
+            "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+            "bytes": 128,
+        },
+        "provider": {
+            "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+            "needed": ["libc.so.6"],
+            "scalar_abi": 1,
+        },
+        "adapters": {
+            "descriptor_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        },
+        "exports": [{"name": "demo", "params": [], "returns": "Int64"}],
         "signing": {"format": "avm-manifest", "signed": false},
         "evidence": evidence,
         "unbound": UNBOUND_FIELDS,
-    });
-    // The gate requires each claim to name a field the payload really has.
-    for field in CLAIM_FIELDS {
-        root[field] = json!("present");
-    }
-    root
+    })
 }
 
 fn bytes(value: &serde_json::Value) -> Vec<u8> {
@@ -45,6 +62,79 @@ fn a_well_formed_payload_names_all_ten_claims_and_five_gaps() {
         .iter()
         .all(|c| c.class == EvidenceClass::RuntimeTested));
     assert!(summary.claims.iter().all(|c| c.seams.is_none()));
+}
+
+#[test]
+fn a_malformed_measured_field_is_refused_before_its_class_is_trusted() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut serde_json::Value)>, &str)> = vec![
+        (
+            "module",
+            Box::new(|value| value["module"] = json!("")),
+            "`module` must not be empty",
+        ),
+        (
+            "profile",
+            Box::new(|value| value["profile"] = json!(7)),
+            "`profile` must be a string",
+        ),
+        (
+            "schema",
+            Box::new(|value| value["schema"] = json!("1")),
+            "`schema` must be an unsigned integer",
+        ),
+        (
+            "sources",
+            Box::new(|value| {
+                value["sources"][0]["sha256"] = json!("ABCD")
+            }),
+            "sources[0].sha256",
+        ),
+        (
+            "features",
+            Box::new(|value| value["features"] = json!(["b", "a"])),
+            "`features` must be sorted",
+        ),
+        (
+            "grants",
+            Box::new(|value| value["grants"] = json!([1])),
+            "grants holds a non-string",
+        ),
+        (
+            "cps",
+            Box::new(|value| value["cps"]["bytes"] = json!(-1)),
+            "`cps.bytes` must be an unsigned integer",
+        ),
+        (
+            "provider",
+            Box::new(|value| value["provider"]["needed"] = json!(["z.so", "a.so"])),
+            "`provider.needed` must be sorted",
+        ),
+        (
+            "adapters",
+            Box::new(|value| value["adapters"]["descriptor_sha256"] = json!("D")),
+            "adapters.descriptor_sha256",
+        ),
+        (
+            "exports",
+            Box::new(|value| value["exports"][0]["name"] = json!("")),
+            "`exports[0].name` must not be empty",
+        ),
+        (
+            "unknown-field",
+            Box::new(|value| value["runtime_version"] = json!("1")),
+            "unknown field `runtime_version`",
+        ),
+    ];
+    for (field, mutate, needle) in cases {
+        let mut value = payload();
+        mutate(&mut value);
+        let err = check(&value).expect_err("a malformed field must be refused");
+        assert!(
+            matches!(err, PayloadError::Corrupt(_)),
+            "{field}: expected Corrupt, got {err}"
+        );
+        assert!(err.to_string().contains(needle), "{field}: {err}");
+    }
 }
 
 #[test]

@@ -6067,3 +6067,217 @@ scripts/umbrella-release-gate` exit 0; `python3 scripts/umbrella-release-gate
 --selftest` → **141/141**; `python3 scripts/umbrella-release-gate --package`
 → `[pass]` (Demo result `-1781872834555808882`). **Limit:** the owner-mismatch
 branches are still measured in `doctor` unit tests only.
+
+## U26 — host `cap-std` write, list and stat verbs for guest cells (2026-12-18)
+
+The guest-cell capability table had one verb (`au_cap_read`). It now has the
+three filesystem verbs the U26 row names:
+
+- `au_cap_write(handle, name_ptr, name_len, data_ptr, data_len) -> i64`: the
+  data may live in the mapped image (a string literal) or a host `--alloc`
+  buffer; the host resolves the name through the capability set, so `write` and
+  `create` stay separate rights and the quota is charged before the target is
+  touched. A refusal is `-1`, never a zero-length success.
+- `au_cap_list(handle, name_ptr, name_len, out_ptr, out_cap) -> i64`: writes
+  the newline-separated, sorted listing to a host-allocated buffer and returns
+  its byte length; a buffer too small for the whole listing is `-1` (refused,
+  not truncated).
+- `au_cap_stat(handle, name_ptr, name_len, out_ptr) -> i64`: writes `size` and
+  `kind` as two little-endian `u64` words (1 file, 2 directory, 3 other) and
+  returns 0; `.` or an empty name reports the handle's root directory, and a
+  symlink is refused as an escape.
+
+`InstanceCaps::stat` is the host half (`capstd_mod.rs`), needing `read` or
+`list` on the handle. `cps_worker` grows `--cap-write`, `--cap-list`,
+`--cap-stat` and `--cap-rights RIGHTS` (repeatable, paired in order with
+`--cap-root`; the default stays `read,list`, so a root is not writable unless
+the caller names `write`/`create`). Input names and data are range-checked
+against the mapped image or a host allocation; output buffers must be host
+allocations (the mapped image is read-only). `avm-pkg load` resolves
+`au_cap_write`/`au_cap_list`/`au_cap_stat` through `--cap-write`/`--cap-list`/
+`--cap-stat`, refuses a conflicting `--resolve`, forwards `--cap-rights`, and
+requires `--exec`.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --test
+cps_worker_image` → **13 passed** (the four new cases: a write of 7 bytes that
+reads back `payload`; the same write refused `-1` under the default
+`read,list`; a list of two files returning 18 joined bytes; a stat of a 5-byte
+file returning `4294967301` and of the root returning `8589934592`);
+`cargo test --offline --lib -- stat_reports_size_and_kind` → **1 passed**;
+`cargo test --locked --offline --manifest-path safestos/pkg/Cargo.toml -p
+avm-cli -- cap` → **2 passed**; `-- top_level` → **1 passed**.
+**Limit:** the network verbs (`au_cap_net_*`) remain open: the worker has no
+`NetPolicy` construction for a guest cell yet. `delete`/`rename` have no guest
+verb either.
+
+## U26 — host `cap-std` delete and rename verbs for guest cells (2026-12-18)
+
+The guest-cell capability table gains the last two filesystem verbs:
+
+- `au_cap_delete(handle, name_ptr, name_len) -> i64`: deletes one regular file
+  and returns 0; a refusal is -1. It needs `delete` on the handle and a
+  directory is refused, as `InstanceCaps::delete` already did.
+- `au_cap_rename(handle, from_ptr, from_len, to_ptr, to_len) -> i64`: renames
+  one entry inside the handle's root and returns 0; a refusal is -1. It needs
+  `rename`, and an existing destination is refused (no overwrite).
+
+Both names use the existing range-checked `guest_name`, so a name must be in
+the mapped image or a host `--alloc` buffer. `cps_worker` grows `--cap-delete`
+and `--cap-rename`; `avm-pkg load` resolves `au_cap_delete`/`au_cap_rename`
+through them, refuses a conflicting `--resolve`, and requires `--exec`.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --test
+cps_worker_image` → **16 passed** (the three new cases: `au_cap_delete` removes
+a file and returns `x0=0`; the same delete under the default `read,list`
+returns `x0=-1` and leaves the file; `au_cap_rename` moves `from.txt` to
+`to.txt` and returns `x0=0` with `payload` preserved); `cargo test --locked
+--offline --manifest-path safestos/pkg/Cargo.toml -p avm-cli -- cap` → **2
+passed** (both new flags added to the no-executor refusal case).
+**Limit:** the network verbs (`au_cap_net_*`) remain open: the worker has no
+`NetPolicy` construction for a guest cell yet.
+
+## U26 — host `cap-std` network verbs for guest cells (2026-12-18)
+
+The guest-cell capability table gains the network verbs the U26 row names,
+each keyed by the root index like the filesystem verbs and backed by the
+existing `InstanceCaps`/`NetPolicy` checks:
+
+- `au_cap_net_dial(handle, host_ptr, host_len, port, tls) -> 0`: the host
+  re-checks the endpoint and the resolved address range through the policy;
+  a refusal is `-1`.
+- `au_cap_net_write(handle, data_ptr, data_len) -> bytes written`: the data may
+  live in the mapped image or a host `--alloc` buffer; a refusal is `-1`.
+- `au_cap_net_read(handle, out_ptr, out_cap) -> bytes read`: 0 is EOF; the
+  output buffer must be a host allocation; a refusal is `-1`.
+- `au_cap_net_shutdown(handle) -> 0`: half-closes the write side of a dialed
+  connection; a refusal is `-1`.
+- `au_cap_net_unsupported(handle, op_ptr, op_len) -> -11`: names UDP, listen
+  and raw sockets as unsupported; any other refusal is `-1`.
+
+There is no ambient socket. `cps_worker` builds a `netstd_mod::NetPolicy` only
+from `--cap-net-endpoint HOST:PORT` (repeatable), `--cap-net-range CIDR`
+(repeatable), `--cap-net-ca FILE` and `--cap-net-timeout MS` (default 5000);
+without `--cap-net-endpoint` no policy is issued and every network verb
+refuses. `avm-pkg load` resolves the five imports through `--cap-net-dial`,
+`--cap-net-read`, `--cap-net-write`, `--cap-net-shutdown` and
+`--cap-net-unsupported`, refuses a conflicting `--resolve`, forwards the policy
+flags, and requires `--exec`.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --test
+cps_worker_image` → **20 passed** (the four new cases: a guest dials loopback,
+writes `ping`, half-closes and reads the 4-byte `pong` reply; a dial to an
+endpoint outside the grant returns `-1`; network verbs without a policy return
+`-1`; `au_cap_net_unsupported("udp")` returns `-11`); `cargo test --locked
+--offline --manifest-path safestos/pkg/Cargo.toml -p avm-cli -- cap` → **2
+passed** (the nine new flags added to the no-executor refusal case).
+**Limit:** the worker does not expose mTLS client identity flags
+(`ClientIdentity`), and optional OS/VM wrapping remains open.
+
+## U26 — optional mTLS client identity for guest network cells (2026-12-18)
+
+The network verbs now accept a client identity for peers that request mutual
+TLS. `cps_worker` reads `--cap-net-client-cert FILE` and
+`--cap-net-client-key FILE` (both or neither) into a
+`netstd_mod::ClientIdentity` and builds the policy with
+`NetPolicy::with_client_identity`; the policy refuses an identity without a
+`--cap-net-ca` trust anchor rather than presenting a certificate to an
+unverified server. The two flags need `--cap-net-endpoint`, like the other
+network policy flags. `avm-pkg load` forwards them to the executor through
+`--exec` (the files must be reachable inside the hermetic root, named by
+`--exec-bind`), refuses them without `--exec`, and the no-executor refusal
+case now covers both.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --test
+cps_worker_image` → **24 passed** (the four new cases: a real mutual-TLS
+loopback exchange where the server requires a client certificate signed by the
+same CA and the guest dials with `tls=1`, returning the 4-byte `pong`; a lone
+`--cap-net-client-cert` refused as a pair; an identity without `--cap-net-ca`
+refused for the missing trust anchor; client identity flags without
+`--cap-net-endpoint` refused); `cargo test --locked --offline --manifest-path
+safestos/pkg/Cargo.toml -p avm-cli -- cap` → **2 passed**.
+**Limit:** `--cap-net-shutdown` was still a no-op for TLS streams at this
+point; that is fixed in the next entry. Optional OS/VM wrapping remains open.
+
+## U25/D24 — deployment gate signer binding (2026-12-18)
+
+`avm-pkg deploy` now checks the deployed manifest before touching the root:
+it fetches the manifest, checks that it hashes to the requested id, verifies
+its own ML-DSA-65 signature (`check_manifest_trust`, with `--allow-signer` and
+`--require-signatures` accepted by deploy), and only then calls
+`Deployment::deploy`. `verify_bundle_claim`'s JSON report now includes
+`signer`, the hex verifying key that passed the trust check. `deploy --claim`
+and `install --claim` require that signer to equal the manifest's signing key
+(`bind_claim_to_manifest`): a claim cannot authorize an unsigned manifest
+(`unsigned manifest`) or one signed by a different key (`does not match
+manifest signer`). Both refusals happen before `current` or the prefix is
+touched. The operator runbook (`docs/distributed/CLAIMS.md`) and the CLI help
+say so.
+
+Measured (2026-12-18, host aarch64): `cargo test --locked --offline
+--manifest-path safestos/pkg/Cargo.toml -p avm-cli -- deploy_ cap` → **4
+passed** (including the updated deploy claim case: signed manifests with the
+same signer pass; unsigned and foreign-signed manifests are refused with the
+claim still active); `-- deploy_signs install_runs` → **2 passed** (the install
+claim case now signs the package manifest with the claim key and adds the
+unsigned and foreign-signed refusals); `bash scripts/check-claim-manifest
+--pkg safestos/pkg/target/debug/avm-pkg` → **13 passed, 0 failed**.
+**Limit:** this binds the claim and manifest to one signer key, not the
+payload's measured digests to the artifact bytes; a signer can still attach a
+claim for one bundle to another artifact it signed. The full per-field
+mutation matrix of D24 item 3 remains open.
+
+## U26 — TLS write flush and half-close (2026-12-18)
+
+`netstd_mod::Connection::write` now flushes the TLS stream after `write_all`, so
+a written frame leaves the record buffer before the next call. `shutdown_write`
+handles TLS by sending `close_notify`, flushing it with `write_tls`, then
+shutting down the TCP write side; a peer now sees a clean end of stream instead
+of hanging until its timeout. `ClientIdentity` mTLS test's server reads the
+request to EOF again, so `--cap-net-shutdown` over TLS is exercised rather than
+worked around.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --test
+cps_worker_image` → **24 passed** (the mTLS case reads `ping` to TLS EOF and
+replies `pong`); `cargo test --offline --lib -- netstd` → **7 passed**.
+**Limit:** optional OS/VM wrapping remains open.
+
+## U28 — the `isolated` lane (2026-12-18)
+
+The `isolated` lane had no cases (so selecting it was a usage error). `ISO01`
+is now its required case. It runs `scripts/lfi-acceptance` (the six LFI
+fixtures compiled by this tree's `austral` and run under `modhost` / the exec'd
+`cps_worker`), requires all nine `[pass] L8` detail lines and the closing
+summary, treats exit 2 with `[gap] lfi-acceptance` as an explained
+prerequisite gap, and rejects a summary-only transcript as its negative
+control. The required-case census moves to 59 across 9 lanes, and
+`nightly-gate`'s umbrella lanes step now selects `--lane isolated`.
+
+Measured (2026-12-18, host aarch64): `python3 scripts/test-umbrella --census`
+→ pinned, 59 required cases across 9 lanes; `python3 scripts/test-umbrella
+--case ISO01 --strict --json` → **1 pass** in 56.7 s (9 transcript lines,
+transcript-only control rejected); `--lane cli --strict --json` → **2 passed**.
+**Limit:** the scheduled CI step itself is unmeasured here; the lane needs a
+built `austral`, `modhost`, bridge `.so` and `cps_worker`, and reports a gap
+when one is absent.
+
+## D24 item 3 — field-shape gate and one-field mutation matrix (2026-12-18)
+
+`avm-manifest::evidence::verify_payload` now validates the declared shape of
+every measured field before trusting its evidence class: non-empty
+`module`/`profile`, unsigned `schema`, sorted unique `sources` with a
+64-lowercase-hex SHA-256, sorted unique `features`/`grants`/`provider.needed`,
+exact-key `cps`/`provider`/`adapters`, sorted unique `exports`, and no unknown
+root field. The umbrella emitter dedups sorted lists so its own output cannot
+be refused. `scripts/check-claim-manifest` adds one-field mutations for each
+measured field plus an unknown root field, re-signs each, and requires the
+shape gate to refuse it.
+
+Measured (2026-12-18, host aarch64): `cargo test --offline --locked
+--manifest-path safestos/pkg/Cargo.toml -p avm-manifest` → **46 passed**;
+`scripts/check-claim-manifest --pkg safestos/pkg/target/debug/avm-pkg` →
+**26 passed, 0 failed**; avm-cli focused `deploy_`/`install_runs_the_d24_claim_gate`
+→ **3 passed**; `cargo test --offline --locked --manifest-path
+umbrella/Cargo.toml --lib trust::tests` → **13 passed**. **Limit:** this
+refuses malformed fields; a changed valid field is a different signed claim
+identity, not a semantic refusal. The gate still does not compare the payload's
+measured digests with the deployed artifact bytes.
