@@ -1027,6 +1027,47 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
+            "branch-through-a-copy-after-an-sme2-outer-product",
+            "aarch64",
+            // mov x5, x21; smopa za0.s, p0/m, p1/m, z0.b, z1.b; br x5
+            // (an SME outer product in top byte 0xA0 writes ZA and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xA081_2000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sme2-multi-vector-load",
+            "aarch64",
+            // mov x5, x21; ld1d {z0.d-z3.d}, pn8/z, [x0]; br x5
+            // (an SME2 multi-vector load writes Z and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xA040_E000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sme2-multi-vector-store",
+            "aarch64",
+            // mov x5, x21; st1d {z0.d-z3.d}, pn8, [x0]; br x5
+            // (an SME2 multi-vector store writes memory and no GPR)
+            &[BTI_C, 0xAA15_03E5, 0xA060_E000, 0xD61F_00A0],
+            vec![],
+            vec![],
+            Expect::Refuse("copied from x21"),
+        ),
+        single(
+            "branch-through-a-copy-after-an-sme2-multi-vector-store-clears-the-spill",
+            "aarch64",
+            // mov x5, x21; str x5, [sp, #16]; st1d {z0.d-z3.d}, pn8, [x0];
+            // ldr x9, [sp, #16]; br x9
+            // (the store may alias the tracked spill slot, so the slot drops)
+            &[BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xA060_E000, 0xF940_0BE9, 0xD61F_0120],
+            vec![],
+            vec![],
+            Expect::Admit,
+        ),
+        single(
             "branch-through-a-copy-after-a-za-array-vector-move",
             "aarch64",
             // mov x5, x21; mov z2.s, p0/m, za3h.s[w12, 3]; br x5

@@ -205,6 +205,19 @@ def expected_set_even_pairs():
     return aggregate(rows)
 
 
+def expected_set_logic_pairs():
+    """The set enumeration with `? prime || ? even` and `? odd && ! ? prime`."""
+    rows = []
+    for seq in sequences():
+        values = dedup(seq)
+        left = [value for value in values if is_prime(value) or value % 2 == 0]
+        right = [
+            value for value in values if value % 2 == 1 and not is_prime(value)
+        ]
+        rows.append(fold_checksum([(a, b) for a in left for b in right]))
+    return aggregate(rows)
+
+
 def expected_set_duplicate():
     """`[1, 1, 2]` is the set `{1, 2}`: all four ordered pairs, `(1, 1)` included."""
     values = dedup([1, 1, 2])
@@ -482,6 +495,14 @@ CASES = [
         [
             ("se_exhaustive", expected_set_even_pairs()),
             ("se_bfs_exhaustive", expected_set_even_pairs()),
+        ],
+    ),
+    (
+        "SetLogicPairs",
+        "SetLogicRunner",
+        [
+            ("sl_exhaustive", expected_set_logic_pairs()),
+            ("sl_bfs_exhaustive", expected_set_logic_pairs()),
         ],
     ),
     (

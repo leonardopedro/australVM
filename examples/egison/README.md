@@ -847,6 +847,107 @@ targets unchanged. On CPU 0, `taskset -c 0 python3 scripts/egison-call-split
 unchanged; `python3 scripts/egison-bench --check` reproduces all 34 frozen
 checksums and `scripts/egison-conformance` still agrees with its oracle.
 
+The generated set rules now export `foldStreamPrefix`, which runs the stream
+loop inside the rule module and accumulates `SumOf`/`ChecksumOf` without one
+cursor step and two field reads per row. `BenchSet.streamPrefix` calls it.
+In one alternating server run on CPU 0 (200 calls each),
+`bs_stream_prefix_50` median fell from 12.396 to 10.469 µs (minimum 9.219 to
+9.062 µs) and `bs_stream_first_batch` median from 25.626 to 24.376 µs (minimum
+23.386 to 21.719 µs). The pinned `scripts/egison-call-split --iterations 100
+--cold 0` run reads `bs_stream_prefix_50` own work 0.30 µs from 0.40 µs, with
+all 34 frozen checksums unchanged and `scripts/egison-conformance` still green.
+
+The generated `foldStreamPrefix` now omits its unused `reach` updates and the
+descending loop's no-op `sum := sum`/`i := i` assignments. In a scratch
+512-repeat `streamPrefix(50)` probe on CPU 0 with alternating servers, the
+median fell from 165.835 to 158.205 µs (minimum 158.127 to 156.981 µs). The
+pinned `scripts/egison-call-split --iterations 100 --cold 0` run reads
+`bs_stream_prefix_50` own work 0.20 µs from 0.30 µs, and `scripts/egison-gen
+--check`, all 34 frozen checksums and `scripts/egison-conformance` still pass.
+
+`normalFold`'s terminal count chain now tests the common even counts first
+(4, 6, 2, 0, 1). In a scratch `fo_bench_order_batch` probe on CPU 0 with
+alternating servers, the median fell from 433.026 to 429.067 µs (minimum
+427.609 to 421.983 µs). The pinned `scripts/egison-call-split --iterations
+100 --cold 0` run reads `fo_bench_order_batch` 0.82 µs (minimum 0.82) from
+0.83 µs (minimum 0.83); that whole-binary reading is within noise. All 34
+frozen checksums and `scripts/egison-conformance` still pass.
+
+The generated `ListPairs` rule now exports a `Row` record and
+`advanceRowInto(cursor, row)`, which writes the next row's values into
+caller-owned storage and saves the `rowLeft`/`rowRight` calls per row.
+`BenchList.firstWithSum` uses it. In one alternating server run on CPU 0
+(15 calls each, full 5,118,400-row scans), `bl_first_end` median fell from
+28.85 to 22.74 ms (minimum 28.67 to 22.62 ms) and `bl_none` from 28.80 to
+22.79 ms (minimum 28.65 to 22.64 ms), with values `102337` and `-1`
+unchanged. All 34 frozen checksums and `scripts/egison-conformance` pass.
+
+The generated `foldStreamPrefix` now branches on the fold mode once and runs a
+SumOf or ChecksumOf copy of each ascending loop, so no row tests the mode
+union. In a scratch 512-repeat `streamPrefix(50)` probe on CPU 0 with
+alternating servers, the median fell from 0.1593 to 0.1504 ms (minimum 0.1550
+to 0.1465 ms). The pinned `scripts/egison-call-split --iterations 100 --cold
+0` run reads `bs_stream_prefix_50` own work 0.25 µs from 0.30 µs. All 34 frozen
+checksums and `scripts/egison-conformance` still pass.
+
+`normalFold` now keeps the found violation position as an `Index` instead of
+converting it through `Int64` and back, and clamps the next scan start with an
+`Index` comparison. In one alternating server run on CPU 0 (25 calls each) of
+`fo_bench_order_batch`, the median fell from 0.4356 to 0.3993 ms (minimum
+0.4278 to 0.3923 ms); the pinned `scripts/egison-call-split --iterations 100
+--cold 0` run reads 0.76 µs (minimum 0.76) from 0.82 µs (minimum 0.82). All 34
+frozen checksums and `scripts/egison-conformance` still pass.
+
+The generated `set_pairs` DFS fold now reads its representative list through
+a direct pointer instead of `get(c.reps, ...)` calls per row. In one
+alternating server run on CPU 0 (21 calls each), `bs_pairs_100` median fell
+from 0.0614 to 0.0528 ms (minimum 0.0577 to 0.0486 ms), `bs_pairs_200` from
+0.2098 to 0.1766 ms (minimum 0.2030 to 0.1729 ms) and `bs_repeat_400` from
+0.2561 to 0.2255 ms (minimum 0.2492 to 0.2206 ms), with values `74159473`,
+`301674548` and `301674548` unchanged. All 34 frozen checksums and
+`scripts/egison-conformance` still pass.
+
+The generated `set_pairs` and `multiset_pairs` DFS folds now branch on the
+fold mode once and run a SumOf or ChecksumOf copy of the nested loops, so no
+row tests the mode union. In one alternating server run on CPU 0 (21 calls
+each), `bs_pairs_100` median fell from 0.0529 to 0.0456 ms (minimum 0.0489 to
+0.0417 ms), `bs_pairs_200` from 0.1805 to 0.1479 ms (minimum 0.1730 to 0.1441
+ms), `bs_repeat_400` from 0.2264 to 0.1947 ms (minimum 0.2193 to 0.1905 ms),
+`bm_perm2_200` from 0.1759 to 0.1595 ms (minimum 0.1719 to 0.1550 ms),
+`bm_perm2_400` from 0.6763 to 0.6014 ms (minimum 0.6659 to 0.5936 ms) and
+`bm_perm2_duplicate` from 0.0111 to 0.0103 ms (minimum 0.0068 to 0.0064 ms),
+with all values unchanged; `bm_perm2_duplicate_batch` read 0.2638 to 0.2680
+ms (1.6% higher, near the noise). All 34 frozen checksums and
+`scripts/egison-conformance` still pass.
+
+The generated `list_pairs` DFS fold now branches on the fold mode once and
+runs a SumOf or ChecksumOf copy of its nested loops. In one alternating
+server run on CPU 0 (11 calls each), `bl_comb2_1600` median fell from 5.2828
+to 4.3193 ms (minimum 5.2654 to 4.3094 ms) and `bl_comb2_3200` from 21.0562
+to 17.2031 ms (minimum 21.0170 to 17.1654 ms), with values `950140535` and
+`757650442` unchanged. All 34 frozen checksums and
+`scripts/egison-conformance` still pass.
+
+The three generated DFS fold loops now check one threshold instead of
+`(not small) or (total > limit)` per row: the threshold is `5000000000000001`
+for small cells and the `Int64` minimum for the fallback, where `total >=
+threshold` is always true (exact for every `Int64`). In a 25-call alternating
+server run on CPU 0, medians fell on all tested entries: `bl_comb2_3200`
+17.2677 to 17.1993 ms, `bs_pairs_200` 0.0800 to 0.0794 ms, `bs_repeat_400`
+0.2856 to 0.2847 ms, `bm_perm2_400` 0.2859 to 0.2847 ms, `bm_perm2_duplicate`
+0.0104 to 0.0102 ms, and `bm_perm2_duplicate_batch` 0.2668 to 0.2628 ms, with
+all values unchanged. All 34 frozen checksums and
+`scripts/egison-conformance` still pass.
+
+The generated `multiset_pairs` DFS fold now splits its inner loop around the
+diagonal (`j < i` and `j > i`) instead of testing `j /= i` per row. In a
+19-call alternating server run on CPU 0, `bm_perm2_200` median fell from
+0.1586 to 0.1469 ms (minimum 0.1545 to 0.1428 ms), `bm_perm2_400` from 0.5987
+to 0.5511 ms (minimum 0.5920 to 0.5452 ms), and `bm_perm2_duplicate` from
+0.0109 to 0.0103 ms; `bm_perm2_duplicate_batch` stayed flat (0.2638 to
+0.2641 ms, near noise). All values were unchanged, all 34 frozen checksums
+reproduce, and `scripts/egison-conformance` still passes.
+
 ### Per-case bound
 
 The reference job names the cases that miss the bound, so a red or warning run

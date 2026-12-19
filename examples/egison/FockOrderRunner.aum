@@ -494,7 +494,7 @@ module body Example.EgisonFockOrderRunner is
         --- per node are not needed on this path. Cells hold the plain code
         --- (`2 * mode + 32 * op`), so no position part is decoded.
         var found: Bool := false;
-        var pos: Int64 := 0;
+        var foundAt: Index := 0 : Index;
         var m1: Int64 := 0;
         var m2: Int64 := 0;
         let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", base);
@@ -508,7 +508,7 @@ module body Example.EgisonFockOrderRunner is
                     let rightCode: Int64 := readable[i + 1];
                     if (leftCode < 32) and (rightCode >= 32) then
                         found := true;
-                        pos := @embed(Int64, "$1", i);
+                        foundAt := i;
                         m1 := leftCode;
                         m2 := rightCode - 32;
                         i := last;
@@ -529,41 +529,9 @@ module body Example.EgisonFockOrderRunner is
             --- A two-cell term's events (coefficient, two codes, separator) fit
             --- one batch, and a one- or zero-cell term fits one too, so each does
             --- one division instead of two.
-            if count = 0 then
-                out := (out * 17161) + 231;
-                out := out - ((out / 1000000007) * 1000000007);
-                return out;
-            else if count = 1 then
-                var v0: Int64 := readable[0];
-                if v0 >= 32 then
-                    v0 := v0 - 31;
-                    else
-                        skip;
-                end if;
-                let w: Int64 := ((v0 + 131) * 131) + 100;
-                out := (out * 2248091) + w;
-                out := out - ((out / 1000000007) * 1000000007);
-                return out;
-            else if count = 2 then
-                var v0: Int64 := readable[0];
-                var v1: Int64 := readable[1];
-                if v0 >= 32 then
-                    v0 := v0 - 31;
-                    else
-                        skip;
-                end if;
-                if v1 >= 32 then
-                    v1 := v1 - 31;
-                    else
-                        skip;
-                end if;
-                let w: Int64 := ((((v0 + 131) * 131) + v1) * 131) + 100;
-                out := (out * 294499921) + w;
-                out := out - ((out / 1000000007) * 1000000007);
-                return out;
             --- Even terminal counts are the common case; 4 and 6 fit two
             --- batches without the loop setup and remainder branch.
-            else if count = 4 then
+            if count = 4 then
                 var v0: Int64 := readable[0];
                 var v1: Int64 := readable[1];
                 var v2: Int64 := readable[2];
@@ -637,6 +605,38 @@ module body Example.EgisonFockOrderRunner is
                 out := out - ((out / 1000000007) * 1000000007);
                 let w6: Int64 := (((((v3 * 131) + v4) * 131) + v5) * 131) + 100;
                 out := (out * 294499921) + w6;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            else if count = 2 then
+                var v0: Int64 := readable[0];
+                var v1: Int64 := readable[1];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
+                end if;
+                if v1 >= 32 then
+                    v1 := v1 - 31;
+                    else
+                        skip;
+                end if;
+                let w: Int64 := ((((v0 + 131) * 131) + v1) * 131) + 100;
+                out := (out * 294499921) + w;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            else if count = 0 then
+                out := (out * 17161) + 231;
+                out := out - ((out / 1000000007) * 1000000007);
+                return out;
+            else if count = 1 then
+                var v0: Int64 := readable[0];
+                if v0 >= 32 then
+                    v0 := v0 - 31;
+                    else
+                        skip;
+                end if;
+                let w: Int64 := ((v0 + 131) * 131) + 100;
+                out := (out * 2248091) + w;
                 out := out - ((out / 1000000007) * 1000000007);
                 return out;
             else
@@ -760,15 +760,13 @@ module body Example.EgisonFockOrderRunner is
         --- A child changes the string only at `pos` and after it, so its first
         --- violation cannot be before `pos - 1`; the prefix already read is
         --- known to be violation-free.
-        let rawStart: Int64 := pos - 1;
-        var nextStartPos: Int64 := rawStart;
-        if rawStart < 0 then
-            nextStartPos := 0 : Int64;
+        let ri: Index := foundAt;
+        var nextFrom: Index := 0 : Index;
+        if ri > (0 : Index) then
+            nextFrom := ri - 1;
         else
             skip;
         end if;
-        let nextFrom: Index := asIndex(nextStartPos);
-        let ri: Index := asIndex(pos);
         var next: Int64 := acc;
         var kept: Int64 := 0 : Int64;
         var moved: Int64 := 0 : Int64;

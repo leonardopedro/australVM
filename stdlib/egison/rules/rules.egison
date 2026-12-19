@@ -9,7 +9,9 @@
 # A binder may be decorated with a predicate, `$x @ (? even)`, and with a
 # value pattern, `$q @ #(p + 2)`. Predicates are a typed union in
 # `Egison.Core` (`even`, `odd`, `prime`) because a called `Fn` value is not
-# resolvable on the JIT. v1 supports predicates on set and stream binders.
+# resolvable on the JIT. A predicate expression may combine the atoms with
+# `!`, `&&`, `||` and parentheses, e.g. `@ (? odd && ! ? prime)`. Predicates
+# are supported on set and stream binders.
 
 rule adjacent_pair
   target: list
@@ -49,6 +51,15 @@ rule set_even_pairs
   pattern: $x @ (? even) : $y @ (? even) : _
   strategy: dfs
   module: SetEvenPairs
+
+# PLAN_egison.md's follow-up predicate operators: `!`, `&&` and `||` over the
+# `?` atoms. The first binder takes primes and evens; the second takes odd
+# composites (`? odd && ! ? prime`), so a row needs both filters.
+rule set_logic_pairs
+  target: set
+  pattern: $x @ (? prime || ? even) : $y @ (? odd && ! ? prime) : _
+  strategy: dfs
+  module: SetLogicPairs
 
 # The twin-prime rule over the odd series 3, 5, 7, ...: adjacent cells are
 # `(p, p + 2)`, and both must be prime. The stride must equal the value
