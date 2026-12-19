@@ -1,0 +1,5 @@
+module Example.EgisonUserPairFreeRunner is
+    function upf_exhaustive(): Int64;
+    function upf_bfs_exhaustive(): Int64;
+    function upf_tie(): Int64;
+end module.

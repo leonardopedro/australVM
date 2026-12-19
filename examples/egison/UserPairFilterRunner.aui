@@ -1,0 +1,5 @@
+module Example.EgisonUserPairFilterRunner is
+    function upff_exhaustive(): Int64;
+    function upff_bfs_exhaustive(): Int64;
+    function upff_plan(): Int64;
+end module.

@@ -1,0 +1,36 @@
+--
+-- Consumer-defined matcher for PLAN_egison.md's Extensibility contract.
+-- The generated rule `Egison.Rules.UserPairAdjacent` resolves this module
+-- statically by name: target type `MatcherTarget`, constructor
+-- `pair(eql, eql)`, and the two decompositions `index = 0` and `index = 1`.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module Example.UserPairMatcher is
+    """
+    A target for the consumer unordered-pair matcher. It holds the two values
+    `(first, second)`; the decompositions are `(first, second)` and
+    `(second, first)`.
+    """
+    type MatcherTarget: Free;
+
+    function makeTarget(first: Int64, second: Int64): MatcherTarget;
+
+    """
+    The number of decompositions the target has: two for a pair.
+    """
+    function decompositionCount(target: MatcherTarget): Index;
+
+    """
+    The left child of decomposition `index`; `index` must be below
+    `decompositionCount`.
+    """
+    function decompositionLeft(target: MatcherTarget, index: Index): Int64;
+
+    """
+    The right child of decomposition `index`; `index` must be below
+    `decompositionCount`.
+    """
+    function decompositionRight(target: MatcherTarget, index: Index): Int64;
+
+    function finishTarget(target: MatcherTarget): Unit;
+end module.

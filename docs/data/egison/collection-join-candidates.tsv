@@ -1,0 +1,21 @@
+# PLAN_egison.md's E2 collection row: Egison also defines multiset join and
+# set join. These are the upstream examples, recorded as candidate fixtures
+# for extensions beyond v1's list join. They are not v1 rules: a rule that
+# names one is refused by scripts/egison-gen, and this file is what that
+# refusal points at.
+#
+# Provenance: egison/egison at 92798dd0503693291a4ab34fd08898a25165ffa9,
+#   definitions lib/core/collection.egi, fixtures test/lib/core/collection.egi.
+# Format: family, case, target (comma-separated), pattern, expected (ordered
+#   `left:right` rows separated by `;`, cells comma-separated; an empty cell is
+#   the empty collection). A row with no expected entry is an empty result.
+# Checked by scripts/egison-conformance: every expected row obeys the join law
+#   for its family, and every whole-target case lists its 2^n splits.
+family	case	target	pattern	expected
+multiset_join	whole	1,2,3	$xs ++ $ys	[]:[1,2,3];[1]:[2,3];[2]:[1,3];[3]:[1,2];[1,2]:[3];[1,3]:[2];[2,3]:[1];[1,2,3]:[]
+multiset_join	value-1	1,2,3	#[1] ++ $ns	[1]:[2,3]
+multiset_join	value-1-3	1,2,3	#[1,3] ++ $ys	[1,3]:[2]
+multiset_join	value-1-5-3	1,2,3	#[1,5,3] ++ $ys	
+set_join	whole	1,2,3	$xs ++ $ys	[]:[1,2,3];[1]:[1,2,3];[2]:[1,2,3];[3]:[1,2,3];[1,2]:[1,2,3];[1,3]:[1,2,3];[2,3]:[1,2,3];[1,2,3]:[1,2,3]
+set_join	value-1-3	1,2,3	#[1,3] ++ $ys	[1,3]:[1,2,3]
+set_join	value-1-5-3	1,2,3	#[1,5,3] ++ $ys	

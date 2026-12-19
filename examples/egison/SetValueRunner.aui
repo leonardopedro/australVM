@@ -1,0 +1,5 @@
+module Example.EgisonSetValueRunner is
+    function sv_exhaustive(): Int64;
+
+    function sv_bfs_exhaustive(): Int64;
+end module.

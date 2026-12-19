@@ -1,0 +1,58 @@
+import Egison.Core (
+    FoldMode,
+    BreadthFirst,
+    ChecksumOf
+);
+import Egison.Rules.UserPairFree (
+    foldRows,
+    foldRowsWith
+);
+import Example.UserPairMatcher (
+    MatcherTarget,
+    makeTarget
+);
+
+module body Example.EgisonUserPairFreeRunner is
+    function upf_exhaustive(): Int64 is
+        var aggregate: Int64 := 0;
+        var first: Int64 := 0;
+        while first < 3 do
+            var second: Int64 := 0;
+            while second < 3 do
+                let target: MatcherTarget := makeTarget(first, second);
+                let row: Int64 := foldRows(target, ChecksumOf());
+                aggregate := aggregate * 131;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                aggregate := aggregate + row;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                second := second + 1;
+            end while;
+            first := first + 1;
+        end while;
+        return aggregate;
+    end;
+
+    function upf_bfs_exhaustive(): Int64 is
+        var aggregate: Int64 := 0;
+        var first: Int64 := 0;
+        while first < 3 do
+            var second: Int64 := 0;
+            while second < 3 do
+                let target: MatcherTarget := makeTarget(first, second);
+                let row: Int64 := foldRowsWith(target, BreadthFirst(), ChecksumOf());
+                aggregate := aggregate * 131;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                aggregate := aggregate + row;
+                aggregate := aggregate - ((aggregate / 1000000007) * 1000000007);
+                second := second + 1;
+            end while;
+            first := first + 1;
+        end while;
+        return aggregate;
+    end;
+
+    function upf_tie(): Int64 is
+        let target: MatcherTarget := makeTarget(1, 1);
+        return foldRows(target, ChecksumOf());
+    end;
+end module body.

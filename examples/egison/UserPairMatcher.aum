@@ -1,0 +1,39 @@
+--
+-- Consumer-defined matcher for PLAN_egison.md's Extensibility contract.
+--
+-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+module body Example.UserPairMatcher is
+    record MatcherTarget: Free is
+        first: Int64;
+        second: Int64;
+    end;
+
+    function makeTarget(first: Int64, second: Int64): MatcherTarget is
+        return MatcherTarget(first => first, second => second);
+    end;
+
+    function decompositionCount(target: MatcherTarget): Index is
+        return 2 : Index;
+    end;
+
+    function decompositionLeft(target: MatcherTarget, index: Index): Int64 is
+        if index = 0 then
+            return target.first;
+        else
+            return target.second;
+        end if;
+    end;
+
+    function decompositionRight(target: MatcherTarget, index: Index): Int64 is
+        if index = 0 then
+            return target.second;
+        else
+            return target.first;
+        end if;
+    end;
+
+    function finishTarget(target: MatcherTarget): Unit is
+        let { first: Int64, second: Int64 } := target;
+        return nil;
+    end;
+end module body.

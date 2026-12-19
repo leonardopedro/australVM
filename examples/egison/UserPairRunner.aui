@@ -1,0 +1,4 @@
+module Example.EgisonUserPairRunner is
+    function upa_exhaustive(): Int64;
+    function upa_bfs_exhaustive(): Int64;
+end module.

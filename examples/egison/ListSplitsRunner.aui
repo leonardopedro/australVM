@@ -1,0 +1,7 @@
+module Example.EgisonListSplitsRunner is
+    function ls_exhaustive(): Int64;
+    function ls_bfs(): Int64;
+    function ls_resume(): Int64;
+    function ls_first(): Int64;
+    function ls_count(): Int64;
+end module.
