@@ -344,6 +344,10 @@ fn object(pairs: Vec<(&str, serde_json::Value)>) -> serde_json::Value {
 fn sorted_strings<'a, I: Iterator<Item = &'a str>>(items: I) -> serde_json::Value {
     let mut sorted: Vec<&str> = items.collect();
     sorted.sort_unstable();
+    // The evidence gate pins sorted *and* unique lists, so the emitter must
+    // not let a repeated grant or needed-library name produce a payload its
+    // own gate refuses.
+    sorted.dedup();
     serde_json::Value::Array(sorted.into_iter().map(|s| serde_json::json!(s)).collect())
 }
 

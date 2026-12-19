@@ -118,6 +118,9 @@ REQUIRED_CASES = {
     "capability": ("HAR02",),
     # U30's PKG05: in-process reload and cancellation churn.
     "package": ("PKG05",),
+    # U26/U28: the LFI acceptance transcripts (exec'd cps_worker, denied symbol,
+    # fuel overrun, clamped out-of-arena read, checked record store).
+    "isolated": ("ISO01",),
     # U24: the fixed-seed corpora. They are required in the lane so a corpus
     # cannot quietly shrink or lose a seed without a red case.
     "robustness": (
@@ -153,6 +156,7 @@ REQUIRED_CASE_CENSUS = {
     "abi": 9,
     "capability": 1,
     "package": 1,
+    "isolated": 1,
     "robustness": 8,
     "nightly": 5,
     "mutation": 10,
@@ -1230,6 +1234,93 @@ def case_e2e01(ctx):
     }
 
 
+# U26/U28: `scripts/lfi-acceptance` prints these detail lines only after the
+# checks they name succeeded; a transcript that states the summary alone is
+# rejected by the same oracle.
+LFI_ACCEPTANCE_MARKERS = (
+    "[pass] L8(a) a real workload executes:",
+    "[pass] L8(b) a forbidden symbol is refused at L1: LFI-2001",
+    "[pass] L8(c) a fuel overrun is killed: status 134",
+    "[pass] L8(d) an out-of-arena read is clamped by __sandbox_load",
+    "[pass] L8(e) the entry runs in the exec'd cps_worker",
+    "[pass] L8(e) the overrun is the worker's: LFI-7003",
+    "[pass] L8(e) the exec'd worker is found beside the binary",
+    "[pass] L8(e) with the sibling moved away the run is refused",
+    "[pass] L8(f) a checked record store passes the address audit and lands",
+)
+LFI_ACCEPTANCE_SUMMARY = re.compile(
+    r"^lfi-acceptance: L8 \(a\)–\(f\) hold \(\d+ transcripts; sealed arena not measured here\)$",
+    re.M,
+)
+
+
+def _lfi_acceptance_verdict(out, returncode):
+    if returncode != 0:
+        return "lfi-acceptance exited %s" % returncode
+    if "[fail]" in out:
+        return "lfi-acceptance printed a failure line"
+    missing = [marker for marker in LFI_ACCEPTANCE_MARKERS if marker not in out]
+    if missing:
+        return "missing transcript line: %s" % missing[0]
+    if not LFI_ACCEPTANCE_SUMMARY.search(out):
+        return "missing the closing summary line"
+    return None
+
+
+def case_iso01(ctx):
+    """ISO01: the LFI acceptance transcripts hold on this host.
+
+    `scripts/lfi-acceptance` compiles six fixtures through the tree's own
+    `austral` and runs them under `modhost` / the exec'd `cps_worker`. Its exit
+    2 names the missing built pieces ([gap]); a green exit must carry every
+    detail line, and a summary-only transcript is rejected by the same oracle.
+    """
+    script = os.path.join(ROOT, "scripts", "lfi-acceptance")
+    if not os.path.isfile(script):
+        raise harness.CaseFailure("missing %s" % script)
+    rec = harness.run_capture(
+        ["bash", script], timeout=ctx.timeout, env=ctx.env, cwd=ctx.repo_root
+    )
+    if rec["timed_out"]:
+        raise harness.CaseFailure("lfi-acceptance timed out")
+    out = rec["stdout"] + rec["stderr"]
+    if rec["returncode"] == 2 and "[gap] lfi-acceptance:" in out:
+        raise harness.Gap(
+            "ISO01 needs a built austral, modhost, bridge .so and cps_worker: %s"
+            % _trunc(out)
+        )
+    verdict = _lfi_acceptance_verdict(out, rec["returncode"])
+    if verdict is not None:
+        raise harness.CaseFailure(
+            "lfi-acceptance is not evidence: %s: %s" % (verdict, _trunc(out))
+        )
+
+    # Negative control: a script that prints the closing summary and exits 0
+    # did none of the work; the same oracle must reject it.
+    mutant = os.path.join(ctx.scratch, "lfi-acceptance-transcript-only.sh")
+    with open(mutant, "w", encoding="utf-8") as handle:
+        handle.write(
+            "#!/usr/bin/env bash\nset -euo pipefail\nprintf '%s\\n' "
+            "'lfi-acceptance: L8 (a)–(f) hold (9 transcripts; sealed arena not measured here)'\n"
+            "exit 0\n"
+        )
+    mrec = harness.run_capture(
+        ["bash", mutant], timeout=ctx.timeout, env=ctx.env, cwd=ctx.repo_root
+    )
+    mout = mrec["stdout"] + mrec["stderr"]
+    mverdict = _lfi_acceptance_verdict(mout, mrec["returncode"])
+    if mverdict is None:
+        raise harness.CaseFailure(
+            "the oracle accepts a transcript that prints only the summary line, "
+            "so its detail-line check cannot fail"
+        )
+    return {
+        "workflow_exit": rec["returncode"],
+        "pass_lines": out.count("[pass] L8"),
+        "transcript_only_rejected": mverdict,
+    }
+
+
 def case_pkg05(ctx):
     """PKG05: repeated generation reloads and cancellations stay bounded.
 
@@ -1681,6 +1772,21 @@ CASES = [
             "descriptors/scratch"
         ),
         "fn": case_pkg05,
+    },
+    {
+        "id": "ISO01",
+        "lane": "isolated",
+        "required": True,
+        "fixture": False,
+        # Compiles six LFI fixtures and runs them through modhost and the
+        # exec'd cps_worker.
+        "timeout": 1200.0,
+        "what": (
+            "the LFI acceptance transcripts hold (denied symbol, fuel, clamped "
+            "read, record store, exec'd worker isolation), and a summary-only "
+            "transcript is rejected"
+        ),
+        "fn": case_iso01,
     },
     {
         "id": "BLD08",

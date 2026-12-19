@@ -525,7 +525,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 90
 
-  # ── Umbrella fast lanes (cli, build, abi, capability, package) ──────
+  # ── Umbrella fast lanes (cli, build, abi, capability, package, isolated) ──
   # The step moved here unchanged; it was step 16 of `build-and-test-linux`.
   # `--lane build` reuses the release bridge this job builds (those suites pass
   # `--release`), and every suite runs `--locked --offline`, so the three
@@ -579,7 +579,7 @@ jobs:
       # registry. A failing case is published as an annotation as well — the
       # harness prints the case id and its detail, which is exactly what the
       # earlier capability-lane attempt (run 47292689780) could not name.
-      - name: umbrella fast lanes (cli, build, abi, capability, package)
+      - name: umbrella fast lanes (cli, build, abi, capability, package, isolated)
         run: |
           set +e
           out=$(nix develop -c bash -c '
@@ -590,7 +590,7 @@ jobs:
             # `--features test-stubs,capstd`; cap-primitives pulls
             # ambient-authority, so the bridge lock must be populated first.
             cargo fetch --locked --manifest-path safestos/cranelift/Cargo.toml
-            python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane capability --lane package --strict
+            python3 scripts/test-umbrella --lane cli --lane build --lane abi --lane capability --lane package --lane isolated --strict
           ' 2>&1)
           status=$?
           printf '%s\n' "$out"

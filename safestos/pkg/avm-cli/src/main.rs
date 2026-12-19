@@ -318,17 +318,22 @@ COMMANDS (implemented over the real subsystems):
                                origin. Prints each bound address, then
                                serves until interrupted.
   deploy <manifest-hex> --remote LOCATOR --root DIR [--ca-file PEM]
+        [--allow-signer KEY]... [--require-signatures]
         [--bundle FILE --sign SEED --epoch N --claim-out FILE]
         [--claim FILE --trust KEY...] [--max-age S] [--clock-skew S]
         [--require FIELD=CLASS]... [--payload-out FILE] [--now T]
                                materialize the manifest's immutable packs
                                under DIR and atomically switch DIR/current.
-                               With --bundle/--sign it signs the emitted
-                               bundle manifest into an ML-DSA-65 claim; with
-                               --claim/--trust it refuses a bad signature,
-                               stale/future claim, unknown evidence class or
-                               a field the payload neither claims nor names
-                               unbound — before anything is switched.
+                               The manifest's own signature is verified before
+                               the switch (--allow-signer demands one of the
+                               listed ML-DSA-65 keys); with --bundle/--sign it
+                               signs the emitted bundle manifest into an
+                               ML-DSA-65 claim; with --claim/--trust it refuses
+                               a bad signature, stale/future claim, unknown
+                               evidence class or a field the payload neither
+                               claims nor names unbound, and a claim whose
+                               signer is not the manifest's signer — before
+                               anything is switched.
   claim sign --bundle FILE --sign SEED --epoch N --claim-out FILE
         [--issued-unix T]      sign a bundle payload into an ML-DSA-65 claim
   claim verify (--claim FILE | FILE) --trust KEY...
@@ -698,9 +703,13 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
     // or written into the prefix — a refused upgrade must leave the installed
     // version exactly as it was.
     let trust = trust_from(args)?;
-    let claim_report = match flag(args, "--claim") {
-        Some(path) => Some(verify_bundle_claim(args, path)?),
-        None => None,
+    let (claim_report, claim_signer) = match flag(args, "--claim") {
+        Some(path) => {
+            let report = verify_bundle_claim(args, path)?;
+            let signer = report["signer"].as_str().map(str::to_string);
+            (Some(report), signer)
+        }
+        None => (None, None),
     };
     // §3.2: a package archive names the slots its `$ORIGIN` hops reach in its
     // own `dep_dirs`. With a repository (and the plan that built the closure)
@@ -738,6 +747,7 @@ fn run_install(ctx: &Ctx, args: &[String], upgrade: bool) -> Result<String, Stri
         },
     };
     check_manifest_trust(&manifest, &trust)?;
+    bind_claim_to_manifest(&manifest, claim_signer.as_deref())?;
     let name = flag(args, "--name")
         .map(str::to_string)
         .unwrap_or_else(|| manifest.name.clone());
@@ -2151,7 +2161,24 @@ const VALUE_FLAGS: &[&str] = &[
     "--exec-arg",
     "--exec-bind",
     "--cap-root",
+    "--cap-rights",
     "--cap-read",
+    "--cap-write",
+    "--cap-list",
+    "--cap-stat",
+    "--cap-delete",
+    "--cap-rename",
+    "--cap-net-dial",
+    "--cap-net-read",
+    "--cap-net-write",
+    "--cap-net-shutdown",
+    "--cap-net-unsupported",
+    "--cap-net-endpoint",
+    "--cap-net-range",
+    "--cap-net-timeout",
+    "--cap-net-ca",
+    "--cap-net-client-cert",
+    "--cap-net-client-key",
     "--cap-name",
     "--remote",
     "--token",
@@ -2977,16 +3004,31 @@ fn cps_to_avce(input: &Path, helper: &Path, runner: Option<&Runner>) -> Result<V
 
 /// `load <cell.avm> --policy <cedar.txt> [--base HEX] [--key HEX32]
 /// [--provider CELL]… [--plan PLAN --for NAME --cells DIR] [--resolve SYM=HEX]…
-/// [--exec PROG] [--cap-root DIR]… [--cap-read HEX] [--cap-name TEXT]…` — the
-/// load-time half of the capability row.
+/// [--exec PROG] [--cap-root DIR]… [--cap-rights RIGHTS]… [--cap-read HEX]
+/// [--cap-write HEX] [--cap-list HEX] [--cap-stat HEX] [--cap-delete HEX]
+/// [--cap-rename HEX] [--cap-net-dial HEX] [--cap-net-read HEX]
+/// [--cap-net-write HEX] [--cap-net-shutdown HEX]
+/// [--cap-net-unsupported HEX] [--cap-net-endpoint HOST:PORT]…
+/// [--cap-net-range CIDR]… [--cap-net-timeout MS] [--cap-net-ca FILE]
+/// [--cap-net-client-cert FILE] [--cap-net-client-key FILE]
+/// [--cap-name TEXT]…` —
+/// the load-time half of the capability row.
 ///
-/// `--cap-read` is the import resolver for a cell object's capability verb: it
-/// records `au_cap_read` at `HEX` in the runtime symbol table and forwards
-/// `--cap-read HEX` to the executor, so one option binds the cell's undefined
-/// `au_cap_read` to the host thunk that redeems a capability handle.
-/// `--cap-root` binds the directory into the hermetic root and forwards it as
-/// the executor's root (the entry receives its index); `--cap-name` forwards a
-/// host-allocated name argument. The three are meaningful only with `--exec`.
+/// `--cap-read`/`--cap-write`/`--cap-list`/`--cap-stat`/`--cap-delete`/
+/// `--cap-rename`/`--cap-net-dial`/`--cap-net-read`/`--cap-net-write`/
+/// `--cap-net-shutdown`/`--cap-net-unsupported` are the import
+/// resolvers for a cell object's capability verbs: each records
+/// `au_cap_<verb>` at `HEX` in the runtime symbol table and forwards the same
+/// option to the executor, so one option binds the cell's undefined import to
+/// the host thunk that redeems a capability handle. `--cap-net-endpoint`,
+/// `--cap-net-range`, `--cap-net-timeout`, `--cap-net-ca` and the mTLS
+/// client identity `--cap-net-client-cert`/`--cap-net-client-key` describe the
+/// executor's network policy and are forwarded to it; a CA or identity file
+/// must be reachable inside the hermetic root (`--exec-bind`). `--cap-root` binds the
+/// directory into the hermetic root and forwards it as the executor's root
+/// (the entry receives its index); `--cap-rights` forwards the rights for the
+/// matching `--cap-root` (default `read,list`); `--cap-name` forwards a
+/// host-allocated name argument. All of them are meaningful only with `--exec`.
 /// Giving `--cap-read` together with `--resolve au_cap_read=…` is refused: two
 /// different addresses for one import is an ambiguity, not a preference.
 ///
@@ -3077,16 +3119,32 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // The runtime symbol table (`--resolve uk_version=0x7f…`), repeated. It
     // is what a JIT loader hands the linker: addresses, not names.
     let mut externs: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
-    let cap_read_raw = top_level(args, "--cap-read").into_iter().next();
-    let cap_read_addr = match cap_read_raw {
-        Some(raw) => Some(
-            u64::from_str_radix(raw.trim_start_matches("0x"), 16)
-                .map_err(|e| format!("bad --cap-read address {raw:?}: {e}"))?,
-        ),
-        None => None,
-    };
-    if let Some(addr) = cap_read_addr {
-        externs.insert("au_cap_read".to_string(), addr);
+    // Each capability verb is one import the executor installs a thunk for.
+    // `--cap-<verb> HEX` both resolves the import in the link and forwards the
+    // same address to the executor; `--resolve au_cap_<verb>=…` is the other
+    // spelling, and giving both is refused below.
+    const CAP_VERBS: [(&str, &str); 11] = [
+        ("--cap-read", "au_cap_read"),
+        ("--cap-write", "au_cap_write"),
+        ("--cap-list", "au_cap_list"),
+        ("--cap-stat", "au_cap_stat"),
+        ("--cap-delete", "au_cap_delete"),
+        ("--cap-rename", "au_cap_rename"),
+        ("--cap-net-dial", "au_cap_net_dial"),
+        ("--cap-net-read", "au_cap_net_read"),
+        ("--cap-net-write", "au_cap_net_write"),
+        ("--cap-net-shutdown", "au_cap_net_shutdown"),
+        ("--cap-net-unsupported", "au_cap_net_unsupported"),
+    ];
+    let mut cap_addrs: std::collections::BTreeMap<&'static str, u64> =
+        std::collections::BTreeMap::new();
+    for (flag, symbol) in CAP_VERBS {
+        if let Some(raw) = top_level(args, flag).into_iter().next() {
+            let addr = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+                .map_err(|e| format!("bad {flag} address {raw:?}: {e}"))?;
+            cap_addrs.insert(flag, addr);
+            externs.insert(symbol.to_string(), addr);
+        }
     }
     let mut i = 0;
     while i < args.len() {
@@ -3102,12 +3160,13 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             if sym.is_empty() {
                 return Err(format!("--resolve {spec:?} names no symbol"));
             }
-            if sym == "au_cap_read" && cap_read_addr.is_some() {
-                return Err(
-                    "--cap-read and --resolve au_cap_read=… both name the capability \
-                            read import; give one address"
-                        .to_string(),
-                );
+            if let Some((flag, _)) = CAP_VERBS.iter().find(|(_, s)| *s == sym) {
+                if cap_addrs.contains_key(flag) {
+                    return Err(format!(
+                        "{flag} and --resolve {sym}=… both name the capability \
+                         import; give one address"
+                    ));
+                }
             }
             externs.insert(sym.to_string(), addr);
             i += 2;
@@ -3294,13 +3353,23 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let drv = hex(&loaded.drv_hash);
     let exec = flag(args, "--exec");
     if exec.is_none()
-        && (cap_read_addr.is_some()
+        && (!cap_addrs.is_empty()
             || !top_level(args, "--cap-root").is_empty()
-            || !top_level(args, "--cap-name").is_empty())
+            || !top_level(args, "--cap-rights").is_empty()
+            || !top_level(args, "--cap-name").is_empty()
+            || !top_level(args, "--cap-net-endpoint").is_empty()
+            || !top_level(args, "--cap-net-range").is_empty()
+            || flag(args, "--cap-net-timeout").is_some()
+            || flag(args, "--cap-net-ca").is_some()
+            || flag(args, "--cap-net-client-cert").is_some()
+            || flag(args, "--cap-net-client-key").is_some())
     {
         return Err(
-            "--cap-root/--cap-read/--cap-name need --exec: they describe host calls \
-                    the executor installs"
+            "--cap-root/--cap-rights/--cap-read/--cap-write/--cap-list/--cap-stat/--cap-delete/\
+             --cap-rename/--cap-net-dial/--cap-net-read/--cap-net-write/--cap-net-shutdown/\
+             --cap-net-unsupported/--cap-net-endpoint/--cap-net-range/--cap-net-timeout/\
+             --cap-net-ca/--cap-net-client-cert/--cap-net-client-key/--cap-name \
+             need --exec: they describe host calls the executor installs"
                 .to_string(),
         );
     }
@@ -3365,9 +3434,34 @@ fn cmd_load(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             exec_args.push(root.into());
             exec_binds.push(std::path::PathBuf::from(root));
         }
-        if let Some(addr) = cap_read_addr {
-            exec_args.push("--cap-read".into());
-            exec_args.push(format!("{addr:#x}").into());
+        for rights in top_level(args, "--cap-rights") {
+            exec_args.push("--cap-rights".into());
+            exec_args.push(rights.into());
+        }
+        for (flag, _) in CAP_VERBS {
+            if let Some(addr) = cap_addrs.get(flag) {
+                exec_args.push((*flag).into());
+                exec_args.push(format!("{addr:#x}").into());
+            }
+        }
+        for endpoint in top_level(args, "--cap-net-endpoint") {
+            exec_args.push("--cap-net-endpoint".into());
+            exec_args.push(endpoint.into());
+        }
+        for range in top_level(args, "--cap-net-range") {
+            exec_args.push("--cap-net-range".into());
+            exec_args.push(range.into());
+        }
+        for extra in [
+            "--cap-net-timeout",
+            "--cap-net-ca",
+            "--cap-net-client-cert",
+            "--cap-net-client-key",
+        ] {
+            if let Some(value) = flag(args, extra) {
+                exec_args.push(extra.into());
+                exec_args.push(value.into());
+            }
         }
         for name in top_level(args, "--cap-name") {
             exec_args.push("--cap-name".into());
@@ -5039,6 +5133,7 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
     }
     Ok(serde_json::json!({
         "verified": path,
+        "signer": avm_cas::engine::hex(envelope.verifying_key),
         "claim_sha256": avm_cas::engine::hex(blake3::hash(&bytes).as_bytes()),
         "payload_sha256": avm_cas::engine::hex(blake3::hash(envelope.payload).as_bytes()),
         "payload_bytes": envelope.payload.len(),
@@ -5058,6 +5153,29 @@ fn verify_bundle_claim(args: &[String], path: &str) -> Result<serde_json::Value,
             })).collect::<Vec<_>>(),
         })),
     }))
+}
+
+/// A D24 claim must be signed by the same key that signed the artifact it
+/// gates. The manifest signature (when present) is already checked by the
+/// caller; here an unsigned manifest is refused when a claim is supplied,
+/// because there is no signer for the claim to bind to.
+fn bind_claim_to_manifest(manifest: &Manifest, claim_signer: Option<&str>) -> Result<(), String> {
+    let Some(signer) = claim_signer else {
+        return Ok(());
+    };
+    match &manifest.pubkey {
+        Some(pk) if hex(pk) == signer => Ok(()),
+        Some(pk) => Err(format!(
+            "claim signer {signer} does not match manifest signer {}: \
+             the claim was not signed for this artifact",
+            hex(pk)
+        )),
+        None => Err(format!(
+            "claim signer {signer} names an unsigned manifest {}: \
+             the claim cannot bind an unsigned artifact",
+            hex(&manifest.identity_digest())
+        )),
+    }
 }
 
 /// `claim sign|verify` — the same gate `deploy` runs, without a deployment.
@@ -5102,6 +5220,7 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     let id = unhex(id_hex).map_err(|e| e.to_string())?;
 
     let mut claim_report: Option<serde_json::Value> = None;
+    let mut claim_signer: Option<String> = None;
 
     // 1. Sign an emitted payload, if asked. The signer's clock and epoch are
     //    inside the signed message, so the verifier's freshness decision is
@@ -5115,10 +5234,28 @@ fn cmd_deploy(_ctx: &Ctx, args: &[String]) -> Result<String, String> {
     // 2. Verify a claim, if asked. Nothing about the deployment moves until
     //    the signature, freshness and the payload's evidence all pass.
     if let Some(path) = flag(args, "--claim") {
-        claim_report = Some(verify_bundle_claim(args, path)?);
+        let report = verify_bundle_claim(args, path)?;
+        claim_signer = report["signer"].as_str().map(str::to_string);
+        claim_report = Some(report);
     }
 
     let repo = pack_repo_from(args)?;
+    // The manifest's own signature is checked before the gate, and a claim
+    // must be signed by the manifest's signer: a claim for one artifact cannot
+    // authorize another (or an unsigned one). Nothing in the root moves until
+    // both pass.
+    let manifest_bytes = block_on(repo.get_manifest(&id)).map_err(|e| e.to_string())?;
+    let manifest = Manifest::from_bytes(&manifest_bytes)
+        .map_err(|e| format!("manifest {}: {e}", hex(&id)))?;
+    if manifest.identity_digest() != id {
+        return Err(format!(
+            "manifest {} does not hash to its identity",
+            hex(&id)
+        ));
+    }
+    let trust = trust_from(args)?;
+    check_manifest_trust(&manifest, &trust)?;
+    bind_claim_to_manifest(&manifest, claim_signer.as_deref())?;
     let deployment = Deployment::open(deployment_root(args)?);
     let report = block_on(deployment.deploy(&repo, &id)).map_err(|e| e.to_string())?;
     let mut out = serde_json::json!({
@@ -7479,7 +7616,24 @@ cp '{plan}' "$PLAN"
 
         for flag in [
             vec!["--cap-read", "0x10400000"],
+            vec!["--cap-write", "0x10400010"],
+            vec!["--cap-list", "0x10400020"],
+            vec!["--cap-stat", "0x10400030"],
+            vec!["--cap-delete", "0x10400040"],
+            vec!["--cap-rename", "0x10400050"],
+            vec!["--cap-net-dial", "0x10400060"],
+            vec!["--cap-net-read", "0x10400070"],
+            vec!["--cap-net-write", "0x10400080"],
+            vec!["--cap-net-shutdown", "0x10400090"],
+            vec!["--cap-net-unsupported", "0x104000a0"],
+            vec!["--cap-net-endpoint", "127.0.0.1:443"],
+            vec!["--cap-net-range", "127.0.0.1/32"],
+            vec!["--cap-net-timeout", "1000"],
+            vec!["--cap-net-ca", "/tmp/ca.pem"],
+            vec!["--cap-net-client-cert", "/tmp/client.pem"],
+            vec!["--cap-net-client-key", "/tmp/client.key"],
             vec!["--cap-root", "/tmp"],
+            vec!["--cap-rights", "read,write,create"],
             vec!["--cap-name", "probe.txt"],
         ] {
             let mut args = vec![
@@ -8639,8 +8793,30 @@ cp '{plan}' "$PLAN"
                 )
             })
             .collect();
-        let mut root = serde_json::json!({
+        let root = serde_json::json!({
             "format": "umbrella-bundle/2",
+            "schema": 1,
+            "profile": "trusted-native",
+            "module": "claim-fixture",
+            "sources": [{
+                "path": "ClaimFixture.aum",
+                "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            }],
+            "features": [],
+            "grants": ["rs_demo"],
+            "cps": {
+                "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+                "bytes": 128,
+            },
+            "provider": {
+                "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+                "needed": ["libc.so.6"],
+                "scalar_abi": 1,
+            },
+            "adapters": {
+                "descriptor_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+            },
+            "exports": [{"name": "demo", "params": [], "returns": "Int64"}],
             "signing": {"format": "avm-manifest", "signed": false},
             "evidence": evidence,
             "unbound": [
@@ -8651,9 +8827,6 @@ cp '{plan}' "$PLAN"
                 "theory",
             ],
         });
-        for field in fields {
-            root[field] = serde_json::json!("present");
-        }
         serde_json::to_vec(&root).unwrap()
     }
 
@@ -8662,15 +8835,31 @@ cp '{plan}' "$PLAN"
     #[test]
     fn deploy_signs_and_refuses_a_stale_or_untrusted_claim() {
         let src = TempStore::new();
+        let seed = [0x42u8; 32];
+        let other_seed = [0x43u8; 32];
+        let key = avm_manifest::claim::signing_key_from_seed(&seed).unwrap();
+        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
+        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
+            &avm_manifest::claim::signing_key_from_seed(&other_seed).unwrap(),
+        ));
+        let seed_hex = avm_cas::engine::hex(&seed);
+        let other_seed_hex = avm_cas::engine::hex(&other_seed);
         let mut ids = Vec::new();
-        for (name, body) in [
-            ("one.bin", b"first".as_slice()),
-            ("two.bin", b"second".as_slice()),
+        for (name, body, sign) in [
+            ("one.bin", b"first".as_slice(), Some(seed_hex.as_str())),
+            ("two.bin", b"second".as_slice(), Some(seed_hex.as_str())),
+            ("unsigned.bin", b"third".as_slice(), None),
+            ("foreign.bin", b"fourth".as_slice(), Some(other_seed_hex.as_str())),
         ] {
             let f = src._dir.path().join(name);
             write(&f, body);
+            let mut put = vec![f.display().to_string()];
+            if let Some(seed) = sign {
+                put.push("--sign".into());
+                put.push(seed.into());
+            }
             ids.push(
-                cmd_put(&src.ctx, &[f.display().to_string()])
+                cmd_put(&src.ctx, &put)
                     .unwrap()
                     .split_whitespace()
                     .next()
@@ -8686,20 +8875,13 @@ cp '{plan}' "$PLAN"
         let root = tempfile::tempdir().unwrap();
         let root_arg = root.path().display().to_string();
 
-        let seed = [0x42u8; 32];
-        let key = avm_manifest::claim::signing_key_from_seed(&seed).unwrap();
-        let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
-        let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
-            &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
-        ));
-
         let bundle = src._dir.path().join("bundle.json");
         std::fs::write(&bundle, claim_payload()).unwrap();
         let claim = src._dir.path().join("claim.avmc");
 
-        let deploy = |extra: &[String]| {
+        let deploy_id = |id: &str, extra: &[String]| {
             let mut args = vec![
-                ids[1].clone(),
+                id.to_string(),
                 "--remote".into(),
                 spec.clone(),
                 "--root".into(),
@@ -8708,6 +8890,7 @@ cp '{plan}' "$PLAN"
             args.extend_from_slice(extra);
             cmd_deploy(&src.ctx, &args)
         };
+        let deploy = |extra: &[String]| deploy_id(&ids[1], extra);
 
         // Sign the emitted payload into an envelope while deploying.
         let signed = deploy(&[
@@ -8800,12 +8983,42 @@ cp '{plan}' "$PLAN"
             "--claim".into(),
             forged.display().to_string(),
             "--trust".into(),
-            trusted,
+            trusted.clone(),
             "--now".into(),
             "1050".into(),
         ])
         .unwrap_err();
         assert!(bad_sig.contains("signature"), "{bad_sig}");
+
+        // Binding: the claim's signer must be the manifest's signer. An
+        // unsigned manifest is refused when a claim is supplied, and a
+        // manifest signed by another key cannot borrow this claim.
+        let unsigned = deploy_id(
+            &ids[2],
+            &[
+                "--claim".into(),
+                claim.display().to_string(),
+                "--trust".into(),
+                trusted.clone(),
+                "--now".into(),
+                "1050".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(unsigned.contains("unsigned manifest"), "{unsigned}");
+        let foreign = deploy_id(
+            &ids[3],
+            &[
+                "--claim".into(),
+                claim.display().to_string(),
+                "--trust".into(),
+                trusted.clone(),
+                "--now".into(),
+                "1050".into(),
+            ],
+        )
+        .unwrap_err();
+        assert!(foreign.contains("does not match manifest signer"), "{foreign}");
 
         // The successful deployment is still the active one.
         let status: serde_json::Value = serde_json::from_str(
@@ -9247,6 +9460,41 @@ cp '{plan}' "$PLAN"
         store_file(ctx, &archive, name, version)
     }
 
+    /// The packaged-cell fixture signed with `seed`, so a D24 claim can bind
+    /// to its manifest signer.
+    fn package_cell_signed(
+        ctx: &Ctx,
+        dir: &str,
+        name: &str,
+        leaf: &str,
+        version: &str,
+        seed: [u8; 32],
+    ) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let tree = tempfile::tempdir().unwrap();
+        let bin = tree.path().join("bin").join(leaf);
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\n# {version}\n")).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let meta = avm_exec::builder::PkgMeta::measure(
+            tree.path(),
+            avm_exec::builder::PkgMeta {
+                schema: 1,
+                upstream_pkg: name.into(),
+                upstream_ver: version.into(),
+                prefix_mode: String::new(),
+                store_dirname: dir.into(),
+                dep_dirs: vec![],
+                hooks: vec![],
+                copyright_relpath: None,
+                files: vec![],
+            },
+        )
+        .unwrap();
+        let (archive, _, _) = avm_exec::builder::canonical_package(tree.path(), &meta).unwrap();
+        store_file_signed(ctx, &archive, name, version, seed)
+    }
+
     /// `put --sign` into the store, for the signer-policy tests.
     fn store_file_signed(
         ctx: &Ctx,
@@ -9312,13 +9560,22 @@ cp '{plan}' "$PLAN"
 
     /// The D24 gate runs before a package is unpacked: a claim signed by a key
     /// outside `--trust` leaves the prefix untouched, and a trusted claim at
-    /// the required epoch installs.
+    /// the required epoch installs. A claim only binds a manifest signed by
+    /// the same key.
     #[test]
     #[cfg(unix)]
     fn install_runs_the_d24_claim_gate_before_writing() {
         let ts = TempStore::new();
-        let id = package_cell(&ts.ctx, "dir-claimed", "claimed", "claimed", "1");
-        let key = avm_manifest::claim::signing_key_from_seed(&[0x42u8; 32]).unwrap();
+        let seed = [0x42u8; 32];
+        let id = package_cell_signed(
+            &ts.ctx,
+            "dir-claimed",
+            "claimed",
+            "claimed",
+            "1",
+            seed,
+        );
+        let key = avm_manifest::claim::signing_key_from_seed(&seed).unwrap();
         let trusted = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(&key));
         let other = avm_cas::engine::hex(&avm_manifest::verifying_key_bytes(
             &avm_manifest::claim::signing_key_from_seed(&[0x43u8; 32]).unwrap(),
@@ -9353,9 +9610,9 @@ cp '{plan}' "$PLAN"
                 &[
                     id,
                     "--claim".into(),
-                    claim_arg,
+                    claim_arg.clone(),
                     "--trust".into(),
-                    trusted,
+                    trusted.clone(),
                     "--epoch".into(),
                     "7".into(),
                 ],
@@ -9365,6 +9622,44 @@ cp '{plan}' "$PLAN"
         .unwrap();
         assert_eq!(report["claim"]["epoch"], 7);
         assert!(ts.ctx.prefix.join("pkg/dir-claimed").is_dir());
+
+        // The same claim cannot bind an unsigned artifact or one signed by a
+        // different key; neither refusal writes anything.
+        let unsigned = package_cell(&ts.ctx, "dir-unsigned", "unsigned", "unsigned", "1");
+        let error = cmd_install(
+            &ts.ctx,
+            &[
+                unsigned,
+                "--claim".into(),
+                claim_arg.clone(),
+                "--trust".into(),
+                trusted.clone(),
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("unsigned manifest"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-unsigned").exists());
+        let foreign = package_cell_signed(
+            &ts.ctx,
+            "dir-foreign",
+            "foreign",
+            "foreign",
+            "1",
+            [0x43u8; 32],
+        );
+        let error = cmd_install(
+            &ts.ctx,
+            &[
+                foreign,
+                "--claim".into(),
+                claim_arg,
+                "--trust".into(),
+                trusted,
+            ],
+        )
+        .unwrap_err();
+        assert!(error.contains("does not match manifest signer"), "{error}");
+        assert!(!ts.ctx.prefix.join("pkg/dir-foreign").exists());
     }
 
     /// `upgrade` projects the new slot and link first, then drops the slot the

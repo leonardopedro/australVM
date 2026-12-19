@@ -23,10 +23,13 @@
 #   * a `unbound` name outside the D24 vocabulary;
 #   * evidence for a field the payload does not carry;
 #   * a model-refinement claim without its seams;
-#   * a payload that claims its own signature.
+#   * a payload that claims its own signature;
+#   * one malformed measured field at a time (module, profile, schema, source,
+#     feature, grant, CPS bytes/digest, provider needed/digest, adapter digest,
+#     export name) and an unknown root field.
 #
 # The mutations that change the payload are re-signed, so each refusal comes
-# from the evidence/unbound gate and not from a signature mismatch.
+# from the evidence/shape/unbound gate and not from a signature mismatch.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -115,6 +118,35 @@ elif mode == "refinement-no-seams":
     doc["evidence"]["cps"].pop("seams", None)
 elif mode == "self-signed":
     doc["signing"]["signed"] = True
+elif mode == "module-empty":
+    doc["module"] = ""
+elif mode == "profile-type":
+    doc["profile"] = 7
+elif mode == "schema-type":
+    doc["schema"] = "1"
+elif mode == "source-digest":
+    doc["sources"][0]["sha256"] = "A" * 64
+elif mode == "sources-unsorted":
+    doc["sources"].insert(0, {
+        "path": "Z.aum",
+        "sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    })
+elif mode == "feature-unsorted":
+    doc["features"] = ["fast", "a"]
+elif mode == "grant-type":
+    doc["grants"] = [1]
+elif mode == "cps-bytes":
+    doc["cps"]["bytes"] = -1
+elif mode == "cps-digest":
+    doc["cps"]["sha256"] = "short"
+elif mode == "provider-needed-unsorted":
+    doc["provider"]["needed"] = ["z.so", "a.so"]
+elif mode == "adapter-digest":
+    doc["adapters"]["descriptor_sha256"] = "B" * 64
+elif mode == "export-name-empty":
+    doc["exports"][0]["name"] = ""
+elif mode == "unknown-field":
+    doc["runtime_version"] = "1"
 else:
     raise SystemExit(f"unknown mutation {mode}")
 json.dump(doc, open(out, "w"), separators=(",", ":"), sort_keys=True)
@@ -177,7 +209,20 @@ for spec in \
     "bad-unbound:not a D24 unbound field" \
     "absent-field:has no \`cps\` field" \
     "refinement-no-seams:does not name its seams" \
-    "self-signed:claims a signature"
+    "self-signed:claims a signature" \
+    "module-empty:\`module\` must not be empty" \
+    "profile-type:\`profile\` must be a string" \
+    "schema-type:\`schema\` must be an unsigned integer" \
+    "source-digest:sources[0].sha256" \
+    "sources-unsorted:sources must be sorted" \
+    "feature-unsorted:\`features\` must be sorted" \
+    "grant-type:grants holds a non-string" \
+    "cps-bytes:\`cps.bytes\` must be an unsigned integer" \
+    "cps-digest:cps.sha256" \
+    "provider-needed-unsorted:\`provider.needed\` must be sorted" \
+    "adapter-digest:adapters.descriptor_sha256" \
+    "export-name-empty:\`exports[0].name\` must not be empty" \
+    "unknown-field:unknown field \`runtime_version\`"
 do
     mode="${spec%%:*}"
     needle="${spec#*:}"
