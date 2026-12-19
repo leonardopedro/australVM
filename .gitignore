@@ -1,6 +1,6 @@
 # Build artifacts
 _build/
-/target/
+target/
 /colab/
 result
 
