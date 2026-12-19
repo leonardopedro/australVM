@@ -782,6 +782,19 @@ w9:
 	  grep -q "REFUTED as stated" /tmp/w9-mem.log \
 	    || { echo "w9: load/store now agree with the model — re-argue the correspondence" >&2; exit 1; }'
 
+# ── E7.2: Egison rules as signed `.avm` cells ───────────────────────────────
+# `scripts/egison-cell all` packages all 17 generated rule modules as signed
+# `.avm` v3 cells, admits each through `lfi-verify`, refuses a tampered cell by
+# signature, and runs it through `avm-pkg load --exec cps_worker --image`.
+# Each cell result is compared with the CPS/JIT reference for the same entry;
+# the ListPairs entry also reuses one cursor across two scans through `rewind`.
+# Needs a built `austral`, `cps2cell`, `cps_worker`, `avm-pkg` and `lfi-verify`;
+# a missing tool is the script's exit 2 `[gap]`, never a pass.
+EGISON_CELL_RULES ?= all
+.PHONY: egison-cell
+egison-cell:
+	scripts/egison-cell $(EGISON_CELL_RULES)
+
 # ── Dispatch the tier-0 build farm job ──────────────────────────────────────
 # `build-tier0-aarch64` runs only on `workflow_dispatch` (a cold tier-0 build
 # compiles fifteen packages inside Termux's builder image), and a dispatch is an

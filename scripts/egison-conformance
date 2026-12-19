@@ -148,6 +148,23 @@ def expected_list_pairs_small_bfs():
     )
 
 
+def expected_list_pairs_rewind():
+    """The BFS scan of cells 0..5, repeated after one `rewind` of the cursor.
+
+    PLAN_egison.md E7.2 / plan_lfi.md L6: `rewind` resets the cursor in place,
+    so the second scan is the same scan. The runner returns `-1` when the two
+    disagree, which no checksum can equal.
+    """
+    seq = list(range(6))
+    return fold_checksum(
+        [
+            (seq[i], seq[i + span])
+            for span in range(1, len(seq))
+            for i in range(len(seq) - span)
+        ]
+    )
+
+
 def expected_list_pairs_bfs_prefix():
     """The first nine rows of the span-major order on 0..7, then early close."""
     seq = list(range(8))
@@ -511,6 +528,82 @@ def expected_duplicate():
     return fold_checksum(pairs)
 
 
+def multiset_remainder(seq, i):
+    """The ordered remainder of the multiset cons at occurrence `i`."""
+    return [value for j, value in enumerate(seq) if j != i]
+
+
+def remainder_checksum(remainder):
+    """`multiset_cons`'s row: `acc*131 + (value + 1)` over the remainder."""
+    acc = 0
+    for value in remainder:
+        acc = (acc * 131 + (value + 1)) % MODULUS
+    return acc
+
+
+def multiset_cons_rows(seq):
+    """One row per occurrence: the element and its remainder's checksum."""
+    return [
+        (seq[i], remainder_checksum(multiset_remainder(seq, i)))
+        for i in range(len(seq))
+    ]
+
+
+def multiset_head_rows(seq):
+    """The wildcard fast path: the element and the remainder's length.
+
+    Derived from `multiset_remainder`, so the fast path's expectation is the
+    general path's remainder and not a second, independent definition of it.
+    """
+    return [
+        (seq[i], len(multiset_remainder(seq, i))) for i in range(len(seq))
+    ]
+
+
+def fold_values(values):
+    total = 0
+    for value in values:
+        total = (total * 131 + value) % MODULUS
+    return total
+
+
+def expected_multiset_cons():
+    return aggregate([fold_checksum(multiset_cons_rows(seq)) for seq in sequences()])
+
+
+def expected_multiset_head():
+    return aggregate([fold_checksum(multiset_head_rows(seq)) for seq in sequences()])
+
+
+def expected_multiset_elements():
+    """The element column of both cons paths, folded on its own."""
+    return aggregate([
+        fold_values([left for left, _ in multiset_cons_rows(seq)])
+        for seq in sequences()
+    ])
+
+
+def expected_multiset_lengths():
+    """The wildcard path's own column: how many cells followed each pick."""
+    return aggregate([
+        fold_values([right for _, right in multiset_head_rows(seq)])
+        for seq in sequences()
+    ])
+
+
+# The wildcard fast path and the general path are computed by different rule
+# modules (one per process, because the generated symbols clash), so the two
+# runtime values below are compared with each other here rather than inside a
+# JIT process. Both fold the element column of every row of every target.
+CROSS_CHECKS = [
+    (
+        "MultisetConsRunner.mc_elements",
+        "MultisetHeadRunner.mh_elements",
+        "the wildcard fast path's element column agrees with the general path's",
+    ),
+]
+
+
 CASES = [
     # rule module, runner module, [(JIT function, expected value)]
     (
@@ -524,6 +617,34 @@ CASES = [
             ("adj_nomatch", -1),
             ("adj_producer", fold_checksum([(1, 3), (4, 6)])),
             ("adj_producer_resume", expected_producer_resume()),
+        ],
+    ),
+    (
+        "MultisetCons",
+        "MultisetConsRunner",
+        [
+            ("mc_exhaustive", expected_multiset_cons()),
+            ("mc_bfs", expected_multiset_cons()),
+            (
+                "mc_resume",
+                fold_checksum(multiset_cons_rows([2, 1, 0])[:2]),
+            ),
+            (
+                "mc_first",
+                multiset_cons_rows([2, 1, 0])[0][0] * 31
+                + multiset_cons_rows([2, 1, 0])[0][1],
+            ),
+            ("mc_elements", expected_multiset_elements()),
+        ],
+    ),
+    (
+        "MultisetHead",
+        "MultisetHeadRunner",
+        [
+            ("mh_exhaustive", expected_multiset_head()),
+            ("mh_bfs", expected_multiset_head()),
+            ("mh_elements", expected_multiset_elements()),
+            ("mh_lengths", expected_multiset_lengths()),
         ],
     ),
     (
@@ -544,6 +665,7 @@ CASES = [
             ("lp_exhaustive", expected_list_pairs()),
             ("lp_bfs_exhaustive", expected_list_pairs_bfs()),
             ("lp_bfs_prefix", expected_list_pairs_bfs_prefix()),
+            ("lp_rewind", expected_list_pairs_rewind()),
             ("lp_stream_bfs_prefix", expected_stream_bfs_prefix()),
             ("lp_stream_dfs_prefix", expected_stream_dfs_prefix()),
             ("lp_stream_reach", expected_stream_reach()),
@@ -734,12 +856,27 @@ EXTRA_SOURCES = {
 
 
 def compile_and_call(rule, runner, functions):
+    # PLAN_egison.md E7.1 / extended.md EX4: opt-in rewritten mode. The same
+    # certified literals are applied to a scratch copy of the runner, and the
+    # frozen checksums must agree with the unrewritten mode.
+    scratch_dir = None
+    if os.environ.get("EGISON_CERTIFIED_REWRITES") == "1" and runner == "FockOrderRunner":
+        scratch_dir = tempfile.mkdtemp(prefix="egison-rewrite-")
+        rewritten = os.path.join(scratch_dir, "FockOrderRunner.aum")
+        subprocess.run(
+            ["python3", os.path.join(ROOT, "scripts", "egison-certified-rewrites"),
+             "apply", "examples/egison/FockOrderRunner.aum", rewritten],
+            check=True, cwd=ROOT,
+        )
+        runner_aum = rewritten
+    else:
+        runner_aum = "examples/egison/%s.aum" % runner
     sources = [
         "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
         "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum",
     ] + EXTRA_SOURCES.get(rule, []) + [
         "stdlib/egison/rules/%s.aui,stdlib/egison/rules/%s.aum" % (rule, rule),
-        "examples/egison/%s.aui,examples/egison/%s.aum" % (runner, runner),
+        "examples/egison/%s.aui,%s" % (runner, runner_aum),
     ]
     cmd = ["./austral", "compile"] + sources + [
         "--target-type=tc",
@@ -768,6 +905,8 @@ def compile_and_call(rule, runner, functions):
         )
     finally:
         shutil.rmtree(cert_dir, ignore_errors=True)
+        if scratch_dir is not None:
+            shutil.rmtree(scratch_dir, ignore_errors=True)
     if result.returncode != 0:
         return None, result.stderr.decode("utf-8", "replace")
     values = {}
@@ -946,6 +1085,7 @@ def main():
         print(gen.stderr.decode("utf-8", "replace").strip())
         failures += 1
     failures += check_join_candidates()
+    results = {}
     for rule, runner, functions in CASES:
         actual, error = compile_and_call(rule, runner, functions)
         if actual is None:
@@ -953,6 +1093,7 @@ def main():
             failures += 1
             continue
         for (name, expected), got in zip(functions, actual):
+            results["%s.%s" % (runner, name)] = got
             if got != expected:
                 print(
                     "FAIL %s.%s: expected %d, got %d"
@@ -961,6 +1102,18 @@ def main():
                 failures += 1
             else:
                 print("ok   %s.%s = %d" % (runner, name, got))
+    for left, right, what in CROSS_CHECKS:
+        if left not in results or right not in results:
+            print("FAIL %s: %s ran no case" % (what, left if left not in results else right))
+            failures += 1
+        elif results[left] != results[right]:
+            print(
+                "FAIL %s: %s = %d, %s = %d"
+                % (what, left, results[left], right, results[right])
+            )
+            failures += 1
+        else:
+            print("ok   %s (= %d)" % (what, results[left]))
     for name, pattern, measure in PLAN_PINS:
         demand = measure()
         pinned = plan_pin(pattern)

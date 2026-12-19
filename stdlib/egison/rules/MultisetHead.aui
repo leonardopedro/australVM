@@ -20,7 +20,7 @@ import Egison.Core (
 import Egison.Producer (Producer);
 module Egison.Rules.MultisetHead is
     """
-    A linear cursor over the multiset_head search. The multiset cons with the remainder wildcarded: the fast path reads no remainder cell, so a row is the element and how many cells follow the occurrence. The cursor owns the target and releases it in `finish`.
+    A linear cursor over the multiset_head search. The multiset cons with the remainder wildcarded: the fast path reads no remainder cell, so a row is the element and the remainder's length. The cursor owns the target and releases it in `finish`.
     """
     type Cursor: Linear;
 

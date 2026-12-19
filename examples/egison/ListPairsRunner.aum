@@ -21,6 +21,7 @@ import Egison.Rules.ListPairs (
     startWith,
     startStream,
     advance,
+    rewind,
     advanceStream,
     advanceStreamRow,
     streamRowLeft,
@@ -129,6 +130,58 @@ module body Example.EgisonListPairsRunner is
         end while;
         finish(cursor);
         return total;
+    end;
+
+    generic [R: Region]
+    function ScanRows(cursor: &![Cursor, R], rows: Index): Int64 is
+        var total: Int64 := 0;
+        var steps: Index := 0;
+        var running: Bool := true;
+        while running and (steps < rows) do
+            let verdict: Verdict := advance(&~cursor);
+            case verdict of
+                when Found(left: Int64, right: Int64) do
+                    let scaled: Int64 := left * 31;
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + scaled;
+                    total := total + right;
+                    total := total - ((total / 1000000007) * 1000000007);
+                when Done do
+                    running := false;
+                when Limit(code: Int64) do
+                    running := false;
+            end case;
+            steps := steps + 1;
+        end while;
+        return total;
+    end;
+
+    --
+    -- PLAN_egison.md E7.2 / plan_lfi.md L6: `rewind` resets one cursor in
+    -- place, so repeated scans of one target reuse one cursor instead of
+    -- allocating a new one each round. This is the path that keeps a
+    -- long-running LFI cell bounded, because the bump arena never reclaims a
+    -- freed `Target` (LFI-6001). The second scan must reproduce the first.
+    --
+    function lp_rewind(): Int64 is
+        var target: Target := allocate(6);
+        var cell: Index := 0;
+        var cellValue: Int64 := 0;
+        while cell < 6 do
+            put(target, cell, cellValue);
+            cell := cell + 1;
+            cellValue := cellValue + 1;
+        end while;
+        var cursor: Cursor := startWith(target, 6, BreadthFirst());
+        let first: Int64 := ScanRows(&!cursor, 64);
+        rewind(&!cursor, 6, BreadthFirst());
+        let second: Int64 := ScanRows(&!cursor, 64);
+        finish(cursor);
+        if first = second then
+            return second;
+        end if;
+        return 0 - 1;
     end;
 
     function lp_producer(): Int64 is
