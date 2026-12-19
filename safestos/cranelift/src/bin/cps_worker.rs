@@ -317,10 +317,15 @@ fn os_sandbox_profile(
             }
         }
     }
+    // A worker with an explicitly granted network policy keeps the host
+    // network namespace; `NetPolicy` still gates every dial. Without a grant
+    // the empty network namespace stays in place.
+    let share_network = !repeated(args, "cap-net-endpoint").is_empty();
     Ok(austral_cranelift_bridge::sandbox::SandboxProfile {
         writable_dirs: writable,
         readable_dirs: readable,
         memory_max_bytes: None,
+        share_network,
     })
 }
 

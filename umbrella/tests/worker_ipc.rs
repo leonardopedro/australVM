@@ -151,6 +151,33 @@ fn the_worker_answers_requests_and_shuts_down_cleanly_when_stdin_closes() {
 }
 
 #[test]
+fn the_os_sandbox_option_runs_the_worker_under_the_sandbox() {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("[gap] --os-sandbox needs unprivileged user namespaces on this host");
+        return;
+    }
+    let mut child = spawn_with(INSTANCE, &[std::ffi::OsStr::new("--os-sandbox")]);
+    let stdout = child.stdout.take().expect("stdout");
+    let mut stderr = child.stderr.take().expect("stderr");
+    let rx = frame_stream(stdout, INSTANCE);
+
+    send(&mut child, Kind::Request, INSTANCE, b"status");
+    assert_eq!(next(&rx, "sandboxed status").payload, b"ok");
+    send(&mut child, Kind::Request, INSTANCE, b"echo:inside");
+    assert_eq!(next(&rx, "sandboxed echo").payload, b"inside");
+
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "clean EOF must exit 0, got {status:?}");
+    let mut diagnostics = String::new();
+    stderr.read_to_string(&mut diagnostics).expect("read stderr");
+    assert!(
+        diagnostics.contains("sandbox=os"),
+        "stderr was {diagnostics:?}"
+    );
+}
+
+#[test]
 fn a_frame_for_another_instance_makes_the_worker_exit_without_answering() {
     let mut child = spawn(INSTANCE + 1);
     let stdout = child.stdout.take().expect("stdout");

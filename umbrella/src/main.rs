@@ -257,6 +257,15 @@ fn run_supervised(
         }
         adapter_sha256.push(trust::sha256_file(path)?);
     }
+    // U26 defense-in-depth for the legacy native worker: the operator can ask
+    // the worker to re-exec under `sandbox.rs` (same opt-in env convention as
+    // L7's `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`). The flag stays with the worker
+    // process so the driver itself keeps its own address space.
+    if std::env::var_os("AUSTRALVM_UMBRELLA_WORKER_OS_SANDBOX")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"))
+    {
+        args.push(std::ffi::OsString::from("--os-sandbox"));
+    }
     // U23: the identity the driver admitted is part of the request. The worker
     // compares it with the generation it loaded (entry, CPS digest, provider
     // digest, adapter digests) and refuses a mismatch before entering native
