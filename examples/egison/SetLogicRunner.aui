@@ -1,0 +1,5 @@
+module Example.EgisonSetLogicRunner is
+    function sl_exhaustive(): Int64;
+
+    function sl_bfs_exhaustive(): Int64;
+end module.
