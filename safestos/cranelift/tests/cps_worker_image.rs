@@ -244,6 +244,48 @@ fn the_os_sandbox_option_runs_the_image_confined() {
     );
 }
 
+/// `avm-pkg load --exec` hands the rendered image as `/dev/fd/<memfd>`; the
+/// confined worker must read that descriptor without a filesystem rule.
+#[test]
+fn the_os_sandbox_option_reads_the_image_from_a_memfd() {
+    if returning_42().is_empty() {
+        eprintln!("SKIP (explained gap, not a pass): no synthesized function for this arch");
+        return;
+    }
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        return;
+    }
+    let doc = image_document(false);
+    let fd = unsafe { libc::memfd_create(c"avm-image".as_ptr(), 0) };
+    assert!(fd >= 0, "memfd_create failed: {}", std::io::Error::last_os_error());
+    let bytes = doc.as_bytes();
+    let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+    assert_eq!(written, bytes.len() as isize, "short memfd write");
+    assert_eq!(unsafe { libc::lseek(fd, 0, libc::SEEK_SET) }, 0);
+
+    let out = worker()
+        .arg("--image")
+        .arg(format!("/dev/fd/{fd}"))
+        .arg("--os-sandbox")
+        .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_OS_SANDBOX_ACTIVE")
+        .output()
+        .expect("run cps_worker");
+    unsafe { libc::close(fd) };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the OS-sandboxed memfd image run failed ({}): {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("entry=main x0=42") && stdout.contains("sandbox=os"),
+        "the confined memfd image did not run: {stdout:?}"
+    );
+}
+
 /// A granted capability root under `--os-sandbox` stays readable: the Landlock
 /// rule follows the same `--cap-root`/`--cap-rights` pair the worker parses, so
 /// the host read still returns the file's length inside the confinement.

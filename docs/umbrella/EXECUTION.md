@@ -6340,8 +6340,9 @@ unprivileged user namespaces refuses (`LFI-7003`) rather than running
 unconfined.
 
 Measured (2026-12-19, host aarch64): `cargo test --offline --test
-cps_worker_image` → **26 passed** (the new cases: the confined image run
-returns `entry=main x0=42` and `sandbox=os`; a granted `--cap-root` capability
+cps_worker_image` → **27 passed** (the new cases: the confined image run
+returns `entry=main x0=42` and `sandbox=os`; the same image passed as
+`/dev/fd/<memfd>` also runs; a granted `--cap-root` capability
 read still returns `x0=11` inside the sandbox); `cargo test --offline --test
 isolation` → **7 passed** (the new case runs the L7 handoff through
 `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`); `--lib -- sandbox::tests` → **3 passed**.
