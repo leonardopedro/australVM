@@ -76,6 +76,10 @@ def read(name):
         )
     if not isinstance(doc.get("work_root"), str):
         sys.exit(f"{name}: the run does not name its host work root")
+    if not isinstance(doc.get("prefix"), str):
+        sys.exit(f"{name}: the run does not name its resolved prefix")
+    if not isinstance(doc.get("profile"), str):
+        sys.exit(f"{name}: the run does not name its profile")
     for entry in report:
         want = f"{GUEST_ROOT}/stages/{entry.get('derivation')}"
         if entry.get("guest_work_root") != want:
@@ -126,6 +130,17 @@ def check(first_log, second_log, pins=True):
             sys.exit(
                 f"the report names work root {doc['work_root']}, expected .../{suffix}"
             )
+    # §11.5: one profile resolves one prefix. Two runs of the same profile that
+    # name different prefixes are measuring two layouts, not the pair this
+    # checker exists to compare.
+    if (
+        first_doc["profile"] == second_doc["profile"]
+        and first_doc["prefix"] != second_doc["prefix"]
+    ):
+        sys.exit(
+            f"the two runs share profile {first_doc['profile']!r} but name "
+            f"different prefixes ({first_doc['prefix']} vs {second_doc['prefix']})"
+        )
 
     built = [entry["derivation"] for entry in first if entry.get("cached") is not False]
     if built:
@@ -216,6 +231,8 @@ def baseline():
         return {
             "work_root": root,
             "guest_work_root": GUEST_ROOT,
+            "prefix": "/tmp/avm-chain/prefix",
+            "profile": "posix-generic",
             "stages": [stage(name, root, cached) for name in EXPECTED],
         }
 
@@ -302,6 +319,40 @@ def selftest():
             "hello: host work root '/tmp/avm-chain/work-a/out' is not its stage directory",
             lambda d: d["stages"][3].update(work_root="/tmp/avm-chain/work-a/out"),
         )
+        drift(
+            "run-level prefix for one profile",
+            "the two runs share profile 'posix-generic' but name different prefixes",
+            lambda d: d.update(prefix="/tmp/avm-chain/other"),
+        )
+        drift(
+            "run-level prefix dropped",
+            "the run does not name its resolved prefix",
+            lambda d: d.pop("prefix"),
+        )
+        drift(
+            "run-level profile dropped",
+            "the run does not name its profile",
+            lambda d: d.pop("profile"),
+        )
+        # Two different profiles may resolve different prefixes; the refusal is
+        # scoped to runs that share a profile.
+        other = json.loads(json.dumps(second))
+        other["profile"] = "android-aarch64"
+        other["prefix"] = "/data/data/app.suzuri/files/s"
+        path_a, path_b = logs(first, other)
+        run = subprocess.run(
+            [sys.executable, __file__, str(path_a), str(path_b)],
+            capture_output=True,
+            text=True,
+        )
+        if run.returncode != 0:
+            failures.append(
+                (
+                    "different profiles",
+                    "refused a pair whose profiles resolve different prefixes: "
+                    + (run.stdout + run.stderr).strip(),
+                )
+            )
         # The non-reference-host mode must drop only the pin comparison: a
         # cross-root disagreement is the job's real claim and stays refused.
         stale = json.loads(json.dumps(first))

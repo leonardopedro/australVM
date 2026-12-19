@@ -183,14 +183,16 @@ so `scripts/llm-translate frontends FILE...` runs both over the same file:
 ```sh
 ./scripts/llm-translate frontends examples/rust-translate/AddPair.aum
 # [pass] …: both frontends accept it
-./scripts/llm-translate frontends examples/rust-translate/IfBranch.aum
+./scripts/llm-translate frontends examples/rust-translate/LoopSum.aum
 # [FAIL] …: the compiler accepts it, the net translator refuses it: …
 ```
 
 Exit 0 means no file was accepted by exactly one, 1 means a file was, 2 means a
 frontend is absent. A file both refuse prints a `[gap]` line and does not change
 the exit status: the frontends agree, but nothing was compared. Selftest rows 9 and 10 pin both
-halves, and `IfBranch.aum` is the control: it must stay a disagreement.
+halves, and `LoopSum.aum` is the control: it must stay a disagreement. The live
+`../unfer` translator now reads a statement `if` (measured 2026-12-19, when
+`IfBranch.aum` started passing), so the control is the loop.
 
 ## The Rust side, read from MIR (G12.7)
 
@@ -560,7 +562,7 @@ two executables and needs `rustc` and `austral`.
 ## Commands
 
 ```sh
-# the whole selftest: two hundred and twenty-five rows over the fixtures, no model involved
+# the whole selftest: two hundred and twenty-seven rows over the fixtures, no model involved
 ./scripts/llm-translate selftest
 
 # one run against a real generator: the command reads the prompt on stdin and
@@ -586,6 +588,16 @@ Exit 0 means verified, 1 means refused (with the gate that refused it in the
 record), 2 means the run could not be made — no generator, no `dnx-verify`, no
 `austral`, no `rustc` for the Rust read, or a body outside the fragment. The
 `[gap]` lines are not passes.
+
+## Node-level counterexamples (M4)
+
+When `dnx-verify` reports `different`, it also prints the first differing nodes
+in the canonical walk: position, slot path and both labels. With `--json` the
+same list is under `counterexample`. `run` puts that text in the next prompt,
+so a repair attempt sees which node changed, not only that the digests differ.
+The body gate uses `austral-check --reference-expr/--austral-expr` for the same
+diff over the two bodies. Selftest rows 226-227 pin both paths; an oracle that
+predates M4 reports those rows as `[gap]`, never as a pass.
 
 `--record` writes the bounds with the verdict: `attempts`, `max_retries`,
 `inputs`, `step_bound`, and `behavioural_gate`. Without `--inputs` that last

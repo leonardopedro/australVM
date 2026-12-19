@@ -427,6 +427,13 @@ $cps_out"
             digest_cand=$(printf '%s\n' "$cand_line" | awk '{print $2}')
             if [ "$digest_cand" != "$digest_ref" ]; then
                 gate_b=different
+                local body_diff=""
+                if [ -x "$ORACLE" ]; then
+                    body_diff=$("$ORACLE" austral-check \
+                        --reference-expr "$ref_body" \
+                        --austral-expr "$cand_body" 2>&1)
+                    [ $? -eq 1 ] || body_diff=""
+                fi
                 feedback="open-body gate: the bodies' canonical nets differ.
   reference: $(printf '%s' "$digest_ref")
   candidate: $(printf '%s' "$digest_cand")
@@ -434,6 +441,11 @@ $cps_out"
   candidate body: $cand_body
 A different net is a different program: match the reference body's normal
 form, not only its value."
+                if [ -n "$body_diff" ]; then
+                    feedback="$feedback
+node-level counterexample (dnx-verify austral-check):
+$body_diff"
+                fi
                 printf 'llm-translate: attempt %s: open-body gate: different\n' "$attempt" >&2
                 prompt=$(prompt_text "$feedback")
                 continue
@@ -2093,6 +2105,50 @@ cmd_selftest() {
         else
             st_no "repair loop: expected exit 0 after 2 attempts (rc=$rc)"
         fi
+
+        # 226-227. M4's node-level counterexample needs a `dnx-verify` that
+        # carries it. The CI pin (5438304) predates M4, so on that host these
+        # two rows are gaps, never passes; a current oracle runs them.
+        if ! "$oracle" austral-check --reference-expr '1' --austral-expr '1' \
+            >/dev/null 2>&1; then
+            st_gap "rows 226-227 not made: this dnx-verify has no node-level counterexample"
+        else
+        # 226. M4: the repair loop over the node-level counterexample. A
+        #      candidate refused by the closed-value gate must send the
+        #      oracle's node diff back in the next prompt (left=7 right=8 are
+        #      the two reduced literals); the generator records each prompt
+        #      and always returns `mutant`.
+        local prompt_seen="$tmp/m4-prompt.txt"
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/m4-diff.aum" \
+            --generator "tee $prompt_seen | $stub mutant" \
+            --max-retries 1 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] && grep -q 'The previous candidate was refused' "$prompt_seen" \
+            && grep -q 'diff      node 0 at root: left=7 right=8' "$prompt_seen"; then
+            st_ok "M4 repair: the node-level counterexample reaches the next prompt"
+        else
+            st_no "M4 repair: expected the node diff in the next prompt (rc=$rc)"
+            sed 's/^/         /' "$prompt_seen" 2>/dev/null | tail -n 8
+        fi
+
+        # 227. M4: the body gate's node diff. A cheat body passes the value
+        #      gate, so the next prompt carries the open-body comparison plus
+        #      the node-level diff from austral-check over the two bodies.
+        local body_prompt="$tmp/m4-body-prompt.txt"
+        out=$("$SELF" run --rust "$rust" --reference "$ref" \
+            --candidate "$tmp/m4-body.aum" \
+            --generator "tee $body_prompt | $stub cheat" \
+            --max-retries 1 2>&1)
+        rc=$?
+        if [ "$rc" -eq 1 ] && grep -q 'node-level counterexample (dnx-verify austral-check)' "$body_prompt" \
+            && grep -q 'diff      node ' "$body_prompt"; then
+            st_ok "M4 body repair: the body gate sends a node-level diff back"
+        else
+            st_no "M4 body repair: expected a node-level diff in the next prompt (rc=$rc)"
+            sed 's/^/         /' "$body_prompt" 2>/dev/null | tail -n 8
+        fi
+        fi
     fi
 
     # 7. No oracle: a gap, not a failure and not a pass.
@@ -2147,18 +2203,22 @@ cmd_selftest() {
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
 
-        # 10. G12.2's control: an `if` body is accepted by the compiler and
-        #     refused by the net translator (its statement bodies are
-        #     let/return/clone/destroy). Without this row a `frontends` check
-        #     that accepted everything would still read green.
-        out=$("$SELF" frontends "$ref" "$ifcontrol" 2>&1)
+        # 10. G12.2's control: a construct is accepted by the compiler and
+        #     refused by the net translator. Without this row a `frontends`
+        #     check that accepted everything would still read green. The
+        #     construct is a counted loop: the live `../unfer` translator now
+        #     reads a statement `if` (measured 2026-12-19, when this rebuild
+        #     started accepting IfBranch.aum), so the loop is the disagreement
+        #     that remains. IfBranch is passed as well so the run also
+        #     exercises the construct the older pin still refuses.
+        out=$("$SELF" frontends "$ref" "$ifcontrol" "$loop_ref" 2>&1)
         rc=$?
         if [ "$rc" -eq 1 ] \
             && printf '%s' "$out" | grep -q '\[pass\].*AddPair.aum' \
-            && printf '%s' "$out" | grep -q '\[FAIL\].*IfBranch.aum: the compiler accepts it, the net translator refuses it'; then
-            st_ok "two frontends: an if body is a disagreement, not a pass"
+            && printf '%s' "$out" | grep -q '\[FAIL\].*LoopSum.aum: the compiler accepts it, the net translator refuses it'; then
+            st_ok "two frontends: a loop body is a disagreement, not a pass"
         else
-            st_no "two frontends: expected exit 1 naming IfBranch.aum (rc=$rc)"
+            st_no "two frontends: expected exit 1 naming LoopSum.aum (rc=$rc)"
             printf '%s\n' "$out" | sed 's/^/         /'
         fi
     fi
