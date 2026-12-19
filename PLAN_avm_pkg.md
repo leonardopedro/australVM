@@ -1,6 +1,6 @@
 # PLAN_avm_pkg — `avm-pkg`, the content-addressed package engine
 
-**Status (2026-12-18): Sprints 1–5 shipped and Sprints 6–9 + §11–§12 shipped (`§9.2`–`§9.14`, `§11`, `§12`).** Landed across Sprints 6–9 and follow-on work:
+**Status (2026-12-19): Sprints 1–5 shipped and Sprints 6–9 + §11–§12 shipped (`§9.2`–`§9.14`, `§11`, `§12`).** Landed across Sprints 6–9 and follow-on work:
 - **Sprint 6 (`§9.2`):** L3 `eval --remote` derivation-index lookup, crash-safe
   `gc`/flock, `HotStore` singleflight/atomic budget/clock index/mandatory
   `--allow-signer` allowlist checks, streaming I/O + zstd, and `plan.lock`.
@@ -20,17 +20,31 @@
   was withdrawn 2026-12-06, §9.11), `stdenv.build` executor, and the
   hermetic four-stage bootstrap chain (`tcc` → `musl` → `busybox` → `hello`,
   `.github/workflows/pkg-chain.yml`, `scripts/pkg-chain-report-check`).
-- **§12 (2026-12-14): Rust ↔ AustralVM translation, LLM-assisted and
-  Δ-Net-checked.** `scripts/llm-translate` and `examples/rust-translate/`
-  shipped the loop and its gates for one fragment (`§12.1b`, two-hundred-and-twenty-five-row
-  selftest) plus a MIR reader for the Rust side; the Rust→net lowering does not
-  exist and nothing in this tree calls a model. §12 records what shipped, what is unbuilt and the measurement that
-  changed the design — the net layer's closed comparison is a value check, and
-  the open-body gate is the one that compares programs. It adapts the generic
-  "Aeneas + Church-encoded bits + fold/fuel" sketch to the tools here: the
-  symbolic UNF and TED readback of `../unfer/logos`, `dnx-verify`'s three exit
-  codes, `lib/Totality.ml`'s fold-only rule set, and the bridge's real trap
-  contract.
+- **§12 (2026-12-14, M1–M3 `CLOSED / FROZEN` 2026-12-19 at 225 selftest rows): Rust ↔ AustralVM translation, LLM-assisted and Δ-Net-checked.**
+  `scripts/llm-translate` and `examples/rust-translate/` shipped the loop and
+  its gates (`§12.1b`, 225 selftest rows) plus a MIR reader and recursive
+  counted-loop lowering in `../unfer/logos`. Nothing in this tree calls a model.
+  **Do NOT add further combinatorial `Loop*`/`While*`/`If*`/`Let*` nesting
+  fixtures to `scripts/llm-translate` or `examples/rust-translate/`** (M1–M3
+  are closed; see the hard stop rule below).
+- **Active Next Queue & Hard Stop Rules (2026-12-19):**
+  - **HARD STOP — `§12 M1–M3` `CLOSED / FROZEN` (225 selftest rows):** Do NOT
+    add any more `LoopWhile*` / `LoopFor*` / nested-`if`/`let` fixtures to
+    `scripts/llm-translate` or `examples/rust-translate/`. `rust_front.rs`
+    already lowers counted loops recursively and `lib/Totality.ml` withdrew
+    `while` on 2026-12-06 (`fold` only); adding triple-/quadruple-nested
+    permutations tests zero new code paths. Reopen `§12` only for **M4**
+    (node-level counterexample diff in `../dnx/crates/dnx-verify` + live
+    `--generator` run) or when a real-world Rust function fails translation.
+  - **Active next work (in order):**
+    1. **Sprint 10 (`§11.7` Tasks 10.1–10.4):** install prefix resolution
+       (`--prefix`/`AVM_PREFIX`/`plan.json`), `<prefix>/store` default,
+       `avm-pkg install` (`0700` projection + `@PREFIX@` rewrite + `$ORIGIN`
+       `DT_RUNPATH`), `Manifest` `FORMAT_V5` (`prefix_profile`/`prefix_mode`),
+       Android/Suzuri profile ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)),
+       and `scripts/pkg-bootstrap-chain` prefix reporting.
+    2. Optional later: `§12 M4` (only when explicitly prioritized) or
+       `../graft` `GAVMPK02` sync for live Seam A.
 - **Cross-plan status & checkout sync caveats:**
   1. `avm-exec` carries **`.avm` cell v3** (`data_start` rodata boundary +
      ML-DSA-65 trailer; v2 without data still executes, v1 refused at verify),
@@ -42,8 +56,11 @@
      2026-12-08): **`cap-std` lives on the host side** (`capstd_mod.rs` /
      `InstanceCaps`), while untrusted LFI Rust guest objects compile without
      libc/`std` staticlib (`no_std` flat `ET_REL` → `avce-from-object` → `.avm`
-     v3 cells) and invoke host `cap-std` capability verbs (`au_cap_read`, etc.)
-     through `cps_worker --image`, alongside `§12` for pure-Rust→Austral
+     v3 cells) and invoke the full landed host `cap-std` capability-verb table
+     (`au_cap_read`, `au_cap_write`, `au_cap_list`, `au_cap_stat`, `au_cap_delete`,
+     `au_cap_rename`, `au_cap_net_*` + optional mTLS client identity flags,
+     2026-12-18) through `cps_worker --image` (opt-in `--os-sandbox` landed
+     2026-12-19), alongside `§12` (M1–M3 frozen) for pure-Rust→Austral
      translation ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) §2.7,
      [`plan_lfi.md`](plan_lfi.md) §2c).
   2. The current local `../graft` checkout is at `1472b24` (predating any
@@ -3143,12 +3160,16 @@ landed in `§9.3`–`§9.14` above.)*
      across the hot store (`linker.rs`: `x86_64` relocations + `Arm64Call` /
      `Arm64AdrPrelPgHi21` / `Arm64AddAbsLo12Nc` / `Arm64Prel32`), and hands the
      relocated image via `memfd` (`AVM_CELL_BTI=1`) into `cps_worker --image`
-     (measured end-to-end with `au_cap_read` on `aarch64` & `x86_64` CI) or
-     `Runner::hermetic` (`pivot_root`), with host `cap-std` capabilities
+     (with opt-in `--os-sandbox` and the full landed host `cap-std` verb
+     table: `au_cap_read`, `au_cap_write`, `au_cap_list`, `au_cap_stat`,
+     `au_cap_delete`, `au_cap_rename`, `au_cap_net_*` + mTLS flags, 2026-12-18/19)
+     or `Runner::hermetic` (`pivot_root`), with host `cap-std` capabilities
      mediated as opaque root indices (analogous to WASI descriptors).
    - Pure Rust compute can alternatively lower directly into Austral via **§12**
-     (`scripts/llm-translate` + `../unfer/logos` Rust→CoreIR/CPS + `dnx-verify`),
-     inheriting `lib/Totality.ml` `fold` termination and LFI natively.
+     (`scripts/llm-translate` + `../unfer/logos` Rust→CoreIR/CPS + `dnx-verify`,
+     M1–M3 **CLOSED / FROZEN at 225 selftest rows**, 2026-12-19 — no further
+     combinatorial loop micro-fixtures), inheriting `lib/Totality.ml` `fold`
+     termination and LFI natively.
 2. **LFI L4 BTI & opcode verification cell-loader seam (landed):** `safestos/pkg/avm-exec/src/loader.rs`
    implements LFI L4 Branch Target Identification (`load_with_bti` / `LoadError::Bti`,
    `LFI-4002`) and invokes `verify::verify_cell` (`LFI-4003`, scanning
@@ -3170,8 +3191,10 @@ landed in `§9.3`–`§9.14` above.)*
    and signs `.avm` cells directly via `--emit-cell` (2026-12-16), verifies
    them against path-anchored `share/umbrella/trust/store`, produces canonical
    unsigned `D24` claim payloads (`--emit-bundle-manifest`, checked by
-   `avm-pkg claim verify`, with `avm-pkg deploy` owning the step-3 deployment
-   gate), and [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses
+   `avm-pkg claim verify`, while `avm-pkg deploy` checks the manifest signature,
+   binds the `D24` claim to the manifest signer, and binds the payload
+   `cps.sha256` to the deployed cell's derivation hash and signature as of
+   2026-12-19), and [`plan_lfi.md`](plan_lfi.md) (§2c, Open Decision 6) reuses
    `avm-manifest` keys if optional third-party trust-tier attestation is added
    beyond host-enforced `[limits] ipc`.
 4. **Layered isolation roles (distinct processes; `U26` simplified):**
@@ -3405,8 +3428,18 @@ same-architecture Linux kernel instead of a device.
 
 ## §12 Rust ↔ AustralVM translation, LLM-assisted and net-checked
 
-**Status (2026-12-15): the loop and its gates are shipped for one
-fragment; the Rust→CoreIR and Rust→CPS lowerings exist in `../unfer/logos`.**
+**Status (2026-12-19): M1–M3 are `CLOSED / FROZEN` at 225 selftest rows; the
+Rust→CoreIR and recursive counted-loop Rust→CPS lowerings exist in `../unfer/logos`.**
+> **HARD STOP RULE (2026-12-19):** Do NOT add any further combinatorial
+> `LoopWhile*` / `LoopFor*` / nested-`if`/`let` fixtures to
+> `scripts/llm-translate` or `examples/rust-translate/`. `rust_front.rs` already
+> lowers counted loops recursively and `lib/Totality.ml` withdrew `while` on
+> 2026-12-06 (`fold` only); adding further nesting permutations tests zero new
+> code paths. Reopen `§12` only for **M4** (node-level counterexample diff in
+> `../dnx/crates/dnx-verify` + live `--generator` model run) or when a concrete
+> real-world Rust function fails translation. Active `avm-pkg` work moves to
+> **Sprint 10 (`§11.7`)**.
+
 `scripts/llm-translate` and
 `examples/rust-translate/` implement §12.3's loop and pass a two-hundred-and-twenty-five-row
 selftest, and the runs settled one design question that the generic sketch got
@@ -3957,14 +3990,14 @@ that gate itself for such a reference. Step 5 — the behavioural gate — is no
  Without `--inputs` the record still says `not covered`, never a pass
  (selftest rows 47–50).
 
-### §12.4 Milestones (M1 and M2 shipped in part; the sizes are the intended work)
+### §12.4 Milestones (`M1–M3 CLOSED / FROZEN` 2026-12-19 at 225 rows; `M4` unbuilt)
 
 | milestone | content | status |
 |---|---|---|
-| M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **shipped 2026-12-14 as the gate loop** (§12.1b): the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
-| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **built 2026-12-15 for the bounded subset**: the reader exists (`scripts/llm-translate mir`, G12.7) — it takes the function out of `rustc -Zunpretty=mir`, names its arithmetic op and its `if` shape (comparison plus bool switch, no back edge), requires every parameter to be `i64` or `bool`, and refuses everything else, `loop` and `match` included. The Rust→CoreIR half is on the `../unfer/logos` side (`logos/src/rust_front.rs`): `lower_rust_function` lowers the same fragment — `i64`/`bool` parameters and a `bool` return as well as `i64`, `let`, `+ - *`, the six comparisons, a forward `if`, a returned `(i64, i64)` pair as `Con(TUPLE_TAG, [a, b])` — to `Lam`/`Let`/`Prim`/`Ite`, inserts linearity, refuses loops, `match`, calls and any other type by name; it also lowers one `&mut i64` parameter as the returned `(i64, i64)` pair (`*x` reads the current value, `*x = EXPR;` rebinds it, a write inside an `if` arm is refused), and its unit tests compare the term structurally and by UNF/TED hash with the Austral parser's.   A differential check over that lowering is `scripts/llm-translate coreir` (G12.10): `logos iso-rust` lowers both the Rust source and the Austral reference and compares their CoreIR normal forms, including the tuple return and `&mut i64` pair (rows 38–40), and `run` runs the same comparison as its stage 0c so a reference pair that disagrees is refused before generation. The Rust→CPS half is `logos rust-cps` and `scripts/llm-translate rust-cps` (G12.10, rows 41–46): the Rust lowering's body text is compared with the compiler's own CPS body for the compiler-valid Austral reference (straight-line, expression `if`, statement `if` with returning arms, `let`, tuple return, `&mut i64` pair; `let`-local names renamed on both sides), with a changed operator refused. The `run` loop still compares a human-written reference module and has not been run with a model |
-| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **built 2026-12-15 for the counted loop fragment**: `rust_front`'s CPS lowering (`rust-cps`) lowers a counted Rust `for i in A..=B` (and `A..B` with a positive integer literal end, folded to `B - 1`) and a bounded `while` (`let mut` counter declared before, guard `counter <= B`, body ending `counter = counter + 1;`) to the compiler's CPS shape for Austral's `for` (`LoopSum.aum`), compared after `let`-local renaming; a variable exclusive end is refused rather than read as inclusive, and a variable inclusive bound (`0..=m`) compares with the Austral `Index`-bound `for`; `behaviour` runs the same pairs on an input set and takes `Int64` and `Index` parameters (a negative `Index` argument is refused by name); `run` takes a loop reference through the CPS lowering gate with the Rust side read by `rust-cps` and the MIR gate recorded as not covered, its prompt names the reference's own signature and loop header, and `run --inputs` passes the behavioural gate for loops; `coreir` still refuses a loop by name; an `if` (no `else`, or `if`/`else`) inside a counted loop body lowers to the compiler's `if` statement (`else { skip }` for no `else`), and `else if` in a loop body is refused by name. Rows 51–68, 76–81. |
-| M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt** — depends on M1–M3 |
+| M1 | loop-free `Int64`/`Bool` Rust function → candidate Austral, structural gate only; the shipped §4.16 `add`/`apply` pairs are the fixtures | **CLOSED / FROZEN (`shipped 2026-12-14`)**: the fixtures, the three gates and the repair loop exist; the Rust file is prompt text, not a lowered net |
+| M2 | the Rust frontend: a *bounded* subset (`let`, arithmetic, `if`, tuple return, `&mut` as a returned pair) lowered to CoreIR and to CPS, with a differential test against the compiler on the same source | **CLOSED / FROZEN (`built 2026-12-15`)**: `scripts/llm-translate mir` (`G12.7`), `logos/src/rust_front.rs` (`lower_rust_function`), `scripts/llm-translate coreir` (`G12.10`, rows 38–40), and `scripts/llm-translate rust-cps` (rows 41–46) cover the bounded subset (`i64`, `bool`, `(i64, i64)`, `&mut i64`) |
+| M3 | loops: `for`/bounded `while` on the Rust side lowered to the same finite-range fold, checked by the behavioural gate; the structural gate still refuses loops and says so | **CLOSED / FROZEN (2026-12-19, 225 selftest rows) — HARD STOP:** `rust_front` recursively lowers counted `for i in A..=B` / `A..B` / bounded `while` + nested `if`/`else`/`let`/loops to Austral `for` CPS (`LoopSum.aum`..`LoopWhileNestedWhileNestedWhileLet.aum`, rows 51–225). **Do NOT add further nested `while`/`for`/`if`/`let` permutations** (recursive composition is covered and `lib/Totality.ml` withdrew `while` on 2026-12-06); next work is **Sprint 10 (`§11.7`)** or M4 |
+| M4 | counterexample diff in `dnx-verify` (node-level, for `Verdict::Different`) plus the repair loop over it | **unbuilt (only reopen target if prioritized)** — depends on M1–M3 |
 
 ### §12.5 Boundaries (enforced, not promised)
 

@@ -18,7 +18,10 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
 
     adjacent_pair   list      `_ ++ $p : #(p + K) : _`      rows (p, p+K)
   list_pairs      list      `_ ++ $x : _ ++ $y : _`       rows (x, y), i < j
-  multiset_pairs  multiset  `$x : $y : _`                 rows (x, y), i != j
+  multiset_pairs  multiset  `$x : $y : _`                 rows (x, y), i != j;
+                                                          `$x : $x : _` is its
+                                                          nonlinear `Eql`
+                                                          pattern (left = right)
   unordered_pair  pair      `($a, $b) | ($b, $a)`          both orientations
   set_pairs       set       `$x : $y : _`                  every ordered pair over
                                                           the *distinct* values
@@ -808,6 +811,71 @@ MULTISET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                             total := total + ((left * 31) + right);
                             if total >= threshold then
                                 total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
+        end if;
+"""
+
+# The nonlinear multiset pattern (`$x : $x : _`) keeps only `left = right`
+# rows, still counting occurrences: `[7, 8, 7]` yields `(7, 7)` twice because
+# either 7 can be the first one. The order is the same `i`-major walk with the
+# unequal pairs skipped.
+MULTISET_EQL_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
+            while advanceRow(&!c) do
+""" + fold_row("                ", "c.left", "c.right") + """            end while;
+        else
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.target));
+            var count: Index := c.count;
+            var threshold: Int64 := 5000000000000001 : Int64;
+            var check: Index := 0;
+            while check < count do
+                let value: Int64 := readable[check];
+                if (value < 0) or (value > 1000000000) then
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
+                else
+                    skip;
+                end if;
+                check := check + 1;
+            end while;
+            case mode of
+                when SumOf do
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            if (j != i) and (left = right) then
+                                total := total + (left + right);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
+                when ChecksumOf do
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            if (j != i) and (left = right) then
+                                total := total * 131;
+                                total := total + ((left * 31) + right);
+                                if total >= threshold then
+                                    total := total - ((total / 1000000007) * 1000000007);
+                                else
+                                    skip;
+                                end if;
                             else
                                 skip;
                             end if;
@@ -2022,11 +2090,29 @@ def classify(rule):
             "`_ ++ $x : _ ++ $y : _`." % (rule["name"], pattern)
         )
     if target == "multiset":
-        if re.fullmatch(r"\$[a-z][a-z0-9_]* : \$[a-z][a-z0-9_]* : _", pattern):
+        parts = pattern.split(" : ")
+        if len(parts) == 3 and parts[2] == "_":
+            left = parse_binder(parts[0], rule["name"], pattern)
+            right = parse_binder(parts[1], rule["name"], pattern)
+            if (
+                left["predicates"]
+                or right["predicates"]
+                or left["values"]
+                or right["values"]
+            ):
+                die(
+                    "rule `%s`: a multiset binder has no predicate or value "
+                    "pattern in v1; the multiset is enumerated exhaustively "
+                    "or by a repeated binder name." % rule["name"]
+                )
+            if left["name"] == right["name"]:
+                return "multiset_pairs", {"eql": True}
             return "multiset_pairs", {}
         die(
             "rule `%s`: multiset pattern `%s` is not in the v1 vocabulary. "
-            "Supported: `$x : $y : _`." % (rule["name"], pattern)
+            "Supported: `$x : $y : _` and the nonlinear `$x : $x : _` "
+            "(both occurrences must hold equal values)."
+            % (rule["name"], pattern)
         )
     if target == "pair":
         match = re.fullmatch(
@@ -2222,6 +2308,10 @@ def render(rule):
         "It owns the target and releases it in `finish`; every step advances "
         "`position` past the matched head, so overlapping matches are reported."
         if template == "adjacent_pair"
+        else "A nonlinear multiset pattern repeats one binder name, so the two "
+        "occurrences must hold equal values (`Eql`). The cursor owns the target "
+        "and releases it in `finish`."
+        if template == "multiset_pairs" and params.get("eql")
         else "It owns the target and releases it in `finish`."
     )
     bfs_branch = ""
@@ -2239,11 +2329,11 @@ def render(rule):
             "        end if;\n"
         )
     elif template == "multiset_pairs":
-        body = MULTISET_BODY
+        body = MULTISET_EQL_BODY if params.get("eql") else MULTISET_BODY
         bound = "cursor->count = 0"
         bfs_branch = (
             "        if isBreadthFirst(cursor->strategy) then\n"
-            + MULTISET_BFS
+            + (MULTISET_EQL_BFS if params.get("eql") else MULTISET_BFS)
             + "        else\n"
             "            skip;\n"
             "        end if;\n"
@@ -2294,6 +2384,8 @@ def render(rule):
         fold_loop=(
             LIST_PAIRS_FOLD_LOOP
             if template == "list_pairs"
+            else MULTISET_EQL_FOLD_LOOP
+            if template == "multiset_pairs" and params.get("eql")
             else MULTISET_PAIRS_FOLD_LOOP
             if template == "multiset_pairs"
             else DEFAULT_FOLD_LOOP
@@ -2519,6 +2611,76 @@ def render_stream_adjacent(rule, module, header, params):
     )
     return header + interface, header + body
 
+
+MULTISET_EQL_BODY = """                var outer: Index := cursor->outer;
+                var innerIndex: Index := cursor->inner;
+                var found: Bool := false;
+                while (not found) and (outer < cursor->count) do
+                    if (outer != innerIndex) and (get(cursor->target, outer) = get(cursor->target, innerIndex)) then
+                        let value: Int64 := get(cursor->target, outer);
+                        cursor->left := value;
+                        cursor->right := value;
+                        found := true;
+                    else
+                        skip;
+                    end if;
+                    innerIndex := innerIndex + 1;
+                    if innerIndex = cursor->count then
+                        innerIndex := 0 : Index;
+                        outer := outer + 1;
+                    else
+                        skip;
+                    end if;
+                end while;
+                cursor->position := cursor->count;
+                cursor->outer := outer;
+                cursor->inner := innerIndex;
+                if found then
+                    return true;
+                else
+                    return false;
+                end if;"""
+
+
+MULTISET_EQL_BFS = '''            var i: Index := cursor->position;
+            var offset: Index := cursor->inner;
+            if offset = 0 then
+                offset := 1 : Index;
+            else
+                skip;
+            end if;
+            while (i < cursor->count) and (offset < cursor->count) do
+                var j: Index := i + offset;
+                if j >= cursor->count then
+                    j := j - cursor->count;
+                else
+                    skip;
+                end if;
+                let left: Int64 := get(cursor->target, i);
+                let right: Int64 := get(cursor->target, j);
+                var next: Index := i + 1;
+                var nextOffset: Index := offset;
+                if next >= cursor->count then
+                    next := 0 : Index;
+                    nextOffset := offset + 1;
+                else
+                    skip;
+                end if;
+                cursor->position := next;
+                cursor->inner := nextOffset;
+                i := next;
+                offset := nextOffset;
+                if left = right then
+                    cursor->left := left;
+                    cursor->right := right;
+                    return true;
+                else
+                    skip;
+                end if;
+            end while;
+            cursor->position := cursor->count;
+            return false;
+'''
 
 MULTISET_BODY = """                var k: Index := cursor->position;
                 var outer: Index := cursor->outer;

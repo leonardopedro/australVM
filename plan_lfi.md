@@ -85,18 +85,26 @@ device), and reconciled with
     `MAX_DEPTH=32`, `MAX_NODES=4096`), the module-side linear binding
     (`examples/lfi-ring/Ring.aui`/`.aum` + `RingDemo.aum`), and the tier's
     negative control (`scripts/w3-drift-controls lfi-tier-refusal`).
-- **Still open as of 2026-12-18:**
-  - **L4:** indirect branches (`br`/`blr`) and remaining undecoded AArch64 forms
-    beyond the allowlist + `x21` dataflow copy pass.
-  - **L7 / U26:** on-device Android `cps_worker` / termux-app run on hardware,
-    and expanding the host `cap-std` capability-verb table beyond `au_cap_read`
-    (`au_cap_write`/`au_cap_list`/`au_cap_stat`/`au_cap_delete`/`au_cap_rename`/
-    `au_cap_net_*` and optional mTLS client identity flags
-    `--cap-net-client-cert`/`--cap-net-client-key` landed 2026-12-18;
-    the opt-in `cps_worker --os-sandbox` OS profile landed 2026-12-19;
-    optional VM/hypervisor wrapping remains) for `no_std` `.avm` v3 guest cells.
-  - **L10 / L11 / L12:** L10 stage C Android renderer, L11 on-device scaling
-    measurements, and L12 C.3(3) vendor-triggered GPU device loss.
+- **Still open as of 2026-12-19 (with hard stop rules):**
+  - **L4 (`CLOSED / FROZEN` for exotic ARMv8.5–v9.4 extensions at 211 selftest
+    cases, 2026-12-19):** Baseline AArch64 emitted by Cranelift 0.138 and
+    `no_std` Rust `.avm` v3 cells is fully covered (`compared=208,
+    mismatched=0`, all 4 real cells clean). **HARD STOP RULE:** Do NOT add
+    further one-opcode-per-commit decoders for exotic ARMv8.5–v9.4 extensions
+    (SME/SME2/ZT0/SVE/MTE/MOPs/CSSC/CPA/LSUI/etc.) to `verify.rs`. Reopen L4
+    decoding ONLY if a real emitted `.avm` cell fails `lfi-verify` or a
+    concrete baseline-AArch64 soundness bug is found.
+  - **L7 / U26:** Full host `cap-std` verb table (`au_cap_read`,
+    `au_cap_write`, `au_cap_list`, `au_cap_stat`, `au_cap_delete`,
+    `au_cap_rename`, `au_cap_net_*` + optional mTLS client identity flags
+    `--cap-net-client-cert`/`--cap-net-client-key`) and the opt-in
+    `cps_worker --os-sandbox` OS profile **landed 2026-12-18/19**; remaining =
+    optional VM/hypervisor wrapping on host, and on-device Android `cps_worker`
+    / termux-app run on hardware (hardware-blocked).
+  - **L10 / L11 / L12:** L10 stage C Android renderer (host repo), L11 on-device
+    scaling measurements (hardware-blocked), L12 C.3(3) vendor-triggered GPU
+    device loss (hardware-blocked). Do NOT synthesize CPU-only L4 opcode
+    commits while device stages are paused.
 - **Chronological milestone log (historical "Next executable stages" delivered 2026-12-05..2026-12-14):**
   - **L4 (elevated priority, executed 2026-12-05):** `lfi-verify` /
     `scripts/lfi-object-check` load-time verification (the WASM-validation
@@ -554,9 +562,18 @@ The paragraphs above are a log. What is left splits by what it needs:
 | device | L12: vendor-triggered `DEVICE_LOST`, preemption, VRAM peak | gap; paused |
 | owner | Open decision 3 (fuel units) and 5 (delete the fork fallback) | decisions, not code units |
 
-The next host-only units are L4 decode increments chosen from the §L4 Blocked
-list, each with its own fixture, independent crosscheck rule and gate-pin
-commit; none of them closes the general case, which stays stated as a gap.
+**HARD STOP RULE (2026-12-19):** L4 opcode decoding is **CLOSED / FROZEN at
+211 selftest cases**; do NOT pick additional ARMv8.5–v9.4 extension decode
+increments from `§L4 Blocked`. Baseline AArch64 emitted by Cranelift 0.138 and
+`no_std` Rust `.avm` v3 cells already passes cleanly (`compared=208,
+mismatched=0`, all 4 real cells clean), and the general memory gap stays
+explicitly stated rather than grinded away one extension opcode at a time.
+Reopen L4 decoding ONLY if a real emitted `.avm` cell fails `lfi-verify` or a
+concrete baseline-AArch64 soundness defect is found. Direct unblocked host
+capacity to real remaining work: [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) Sprint
+10 (`§11.7` install prefix + `FORMAT_V5` + Android/Suzuri profile) and
+[`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) `U27`–`U30`
+(two-host parity & release sign-off).
 
 **Repositories in scope:** `australVM` (this tree), `../unfer` (probability
 kernel + grants), `../termux-app` (Android host shell).
@@ -2679,6 +2696,11 @@ Done (elevated, 2026-12-05):
   the four aarch64 real cells still clean. The L4 shape check pins both masks
   and the four new fixture names.
 Blocked:
+- **HARD STOP RULE (2026-12-19):** Exotic ARMv8.5–v9.4 opcode-by-opcode
+  decoding (SME/SME2/ZT0/SVE/MTE/MOPs/etc.) is **CLOSED / FROZEN at 211
+  selftest cases**. Do NOT add further extension decoders to `verify.rs` unless
+  a real emitted `.avm` cell fails `lfi-verify` or a concrete baseline-AArch64
+  soundness bug is found; the general memory bound below stays stated as a gap.
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
   defines are refused by name, the value's provenance is followed through `mov`
@@ -4153,15 +4175,16 @@ refuses — and neither plan claims the other's evidence.
      `FORMAT_V4` ML-DSA-65 + `data_start` rodata boundary + Cedar capability table
      + declared imports/exports), are verified on `0..data_start` by
      `lfi-verify` (`LFI-4003`) + `load_with_bti` (`LFI-4002`) + Cedar
-     `Execute`/`Call:<symbol>`, and execute in `cps_worker --image` (or fd 3/4/5
-     + `LFIM` IPC) calling host `cap-std` capability verbs (`au_cap_read`
-     landed on `aarch64` & `x86_64` CI; write/list/stat/delete/rename landed
-     2026-12-18, net verbs next in U26)
-     by opaque root index.
+     `Execute`/`Call:<symbol>`, and execute in `cps_worker --image` (with
+     opt-in `--os-sandbox` and the full landed host `cap-std` capability-verb
+     table: `au_cap_read`, `au_cap_write`, `au_cap_list`, `au_cap_stat`,
+     `au_cap_delete`, `au_cap_rename`, `au_cap_net_*` + optional mTLS flags,
+     2026-12-18/19; or fd 3/4/5 + `LFIM` IPC) by opaque root index.
    - **Pure Rust compute translation lane:** [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12
      (`scripts/llm-translate` + `../unfer/logos` `rust_front.rs` CoreIR/CPS +
-     `dnx-verify`) lowers pure Rust fragments directly to Austral CPS,
-     inheriting `lib/Totality.ml` **`fold` termination** and LFI L1–L7 natively.
+     `dnx-verify`, M1–M3 **CLOSED / FROZEN at 225 selftest rows**, 2026-12-19 —
+     no further combinatorial loop fixtures) lowers pure Rust fragments directly
+     to Austral CPS, inheriting `lib/Totality.ml` **`fold` termination** and LFI L1–L7 natively.
    - Because these lanes cover portable/untrusted Rust without cross-language
      MIR/ABI synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
      descopes `U32` (`rustc_driver` direct-import oracle), `U31` (async), and

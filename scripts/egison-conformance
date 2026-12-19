@@ -326,6 +326,28 @@ def expected_multiset_pairs():
     return aggregate(rows)
 
 
+def expected_multiset_eql(bfs=False):
+    """Nonlinear `Multiset Eql`: ordered occurrence pairs with equal values."""
+    rows = []
+    for seq in sequences():
+        if bfs:
+            pairs = [
+                (seq[i], seq[(i + offset) % len(seq)])
+                for offset in range(1, len(seq))
+                for i in range(len(seq))
+                if seq[i] == seq[(i + offset) % len(seq)]
+            ]
+        else:
+            pairs = [
+                (seq[i], seq[j])
+                for i in range(len(seq))
+                for j in range(len(seq))
+                if i != j and seq[i] == seq[j]
+            ]
+        rows.append(fold_checksum(pairs))
+    return aggregate(rows)
+
+
 def expected_unordered():
     values = []
     for first in range(3):
@@ -460,6 +482,17 @@ CASES = [
             ("mp_bfs_exhaustive", expected_multiset_pairs_bfs()),
             ("mp_duplicate", expected_duplicate()),
             ("mp_producer", expected_duplicate_bfs()),
+        ],
+    ),
+    (
+        "MultisetEqlPairs",
+        "MultisetEqlRunner",
+        [
+            ("me_exhaustive", expected_multiset_eql()),
+            ("me_bfs_exhaustive", expected_multiset_eql(True)),
+            # PLAN_egison.md's E2 fixture: `[3+4, 8, 7]` yields `(7, 7)` twice.
+            ("me_plan", fold_checksum([(7, 7), (7, 7)])),
+            ("me_plan_nomatch", 0),
         ],
     ),
     (
