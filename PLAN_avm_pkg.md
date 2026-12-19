@@ -3245,17 +3245,25 @@ landed in `§9.3`–`§9.14` above.)*
    `fold` (`Liquid_Fold` / `Totality.ml` rules 1–2, counting `while` withdrawn
    2026-12-06 in §9.11).
 6. **Suzuri Android packaging & isolated Termux conversion ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
-   Suzuri (`app.suzuri`, official F-Droid-eligible, zero bundled bootstrap blob)
-   consumes §11's Android profile with per-package isolated store paths
-   (`files/s/<26-char-b32>-<name>/` + atomic `files/profile/` via `deploy.rs`,
-   relative `$ORIGIN/../../<dep-dir>/lib` `DT_RUNPATH`), static-HTTPS `PackRepo`
-   range reads over Cloudflare R2, `FORMAT_V5` `prefix_profile`/`prefix_mode`,
-   and `D24` channel claims, extending §9.14's `tcc → musl → busybox` chain
-   with `stage0-posix` (357-byte `hex0`) → `gcc → clang/lld → AOSP Bionic` stubs.
-   Admission stays strictly separated by runtime boundary: native Bionic
-   userland packages pass `avm-exec` `elf_audit`, whereas untrusted `.avm` cells
-   continue through `load_with_bti` (`LFI-4002`), `lfi-verify` (`LFI-4003`),
-   and `cps_worker` (`plan_lfi.md`).
+   Suzuri (`app.suzuri`, official F-Droid-eligible, zero-blob `fdroid` APK
+   `G8`) consumes §11's Android profile with per-package isolated store paths
+   (`files/s/<26-char-b32>-<name>/` + atomic `profile/` via `deploy.rs`, relative
+   `$ORIGIN/../../<dep-dir>/lib` `DT_RUNPATH`). With `avm-pkg` Sprint 10 (§11.7
+   Gate 11.9) and `../graft` `GAVMPK02` sync landed alongside static-HTTPS R2
+   `PackRepo` hydration (`https-static://linux.airma.de/suzuri/channel`,
+   `FORMAT_V5`, `D24` `suzuri-channel/1` `G5`) and the RaTeX/GPUI `mathed`
+   stack (`G11`–`G19`), the open critical-path blocker (`G1`/`G2`/`G7`/`G9`) is
+   Sprint 2 (`termux2avm` + `$ORIGIN` linker wrapper building native
+   `app.suzuri` Tier 0–1 + `foot`) ahead of Sprint 6's `stage0-posix` (357-byte
+   `hex0`) → `gcc → clang/lld → AOSP Bionic` chain. `safestos/pkg` remains
+   strictly GUI-free, RaTeX-free, and Typst-free, and admission stays separated
+   by runtime boundary (`avm-exec` `elf_audit` for native Bionic packages vs
+   `load_with_bti` `LFI-4002` + `lfi-verify` `LFI-4003` + `cps_worker` for
+   untrusted `.avm` v3 cells).
+7. **Ultrafinitist Liquid compiler (`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`), `PLAN_egison.md`, `extended.md` (`EX1`–`EX5`), & `` `../rattle/` `` reference seam:**
+   - **Shared `../unfer/logos` CoreIR/DeltaNet engine:** [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md) `UL7b` (Phase 1 `ocaml2coreir`, six anchors, and `UL7b.3` `scripts/check-synthesis-verify` landed; `UL7b.2b` direct Why3 `Mltree → CoreIR/DeltaNet` open) shares `../unfer/logos` CoreIR/DeltaNet and `avm-pkg build --plan --for` / `load --exec` with `§4.16` and `§12` (`M1–M3` **CLOSED / FROZEN**, `M4` built at 227 rows), with no duplicate OCaml DeltaNet generator.
+   - **Egison `.avm` v3 cell packaging & totality boundary ([`PLAN_egison.md`](PLAN_egison.md)):** `E0–E6` are shipped (`0.27x` vs Sweet Egison GHC `-O2`, 2026-12-19 v1 follow-ups landed) and `E7` is planned. `stdlib/egison/` and generated `Egison.Rules.*` modules distribute as signed `.avm` **v3** cells (`cps2cell` + `avm-manifest` `FORMAT_V4`/`FORMAT_V5` ML-DSA-65). Finite v1 rule templates align with `lib/Totality.ml` / `--pkg-totality=true` (`fold`-only), whereas unbounded lazy stream rules (`stream_adjacent`) remain explicitly demand-bounded pull cursors with frontier/allocation limits rather than finite `fold`s.
+   - **Proof-cache integrity & subprocess-only provers ([`extended.md`](extended.md)):** `EX1` opaque declaration caching must never share untrusted caches across builds and must hash active axioms/profiles/library order (addressing the stale-cache/axiom-order hole in `` `../rattle/rattle/docs/THREAT_MODEL.md` ``); `safestos/pkg` remains strictly free of Cranelift, Why3, and `antt-core` linkage (all verifiers invoked out-of-process). `` `../rattle/` `` stays a read-only reference, and all Bend-language plans remain paused.
 
 ## §11 Install prefix: one fixed, configurable location (and the Android profile)
 

@@ -109,6 +109,251 @@ let why3_config_arg () : string =
   | Some p -> " -C " ^ Filename.quote p
   | None -> ""
 
+(* ── EX1: opaque declaration-level proof cache ──────────────────────────── *)
+
+(** Read a file's bytes, or [None] when it cannot be read. *)
+let read_bytes (path : string) : string option =
+  try
+    let ic = open_in_bin path in
+    let n = in_channel_length ic in
+    let s = really_input_string ic n in
+    close_in ic;
+    Some s
+  with Sys_error _ -> None
+
+(** Hex digest used for every cache-key field. `Digest` (MD5) is only a
+    content address: a collision would be a cache hit, so every field's bytes
+    are also carried into the key text before the final digest. *)
+let hex_digest (s : string) : string = Digest.to_hex (Digest.string s)
+
+(** A stable one-line spelling of a pragma, so the active
+    `Liquid_Profile(<lane>)` / `Ultrafinitist` profile is part of the key. *)
+let pragma_line (p : Common.pragma) : string =
+  match p with
+  | Common.LiquidPragma (k, v) -> "liquid:" ^ k ^ "=" ^ v
+  | Common.ForeignImportPragma s -> "foreign_import:" ^ s
+  | Common.ForeignExportPragma s -> "foreign_export:" ^ s
+  | Common.UnsafeModulePragma -> "unsafe_module"
+  | Common.RustOwnershipPragma (ins, out) ->
+     "rust_ownership:" ^ String.concat "," ins ^ "->" ^ out
+  | Common.HandleOwnershipPragma (a, b, c, n, d, e) ->
+     Printf.sprintf "handle_ownership:%s:%s:%s:%d:%s:%s" a b c n
+       (match d with None -> "-" | Some s -> s)
+       (match e with None -> "-" | Some s -> s)
+
+let oneline (s : string) : string =
+  String.map (fun c -> if c = '\n' || c = '\r' then ' ' else c) s
+
+(** Version text of a tool, run through the same subprocess helper the
+    prover driver uses. A missing tool is recorded as its exit status, never
+    as an empty string that could match another missing tool. *)
+let tool_version (prog : string) : string =
+  let cmd = Filename.quote prog ^ " --version 2>&1" in
+  let (Util.CommandOutput { code; stdout; stderr; _ }) = Util.run_command cmd in
+  let text = String.trim (if stdout <> "" then stdout else stderr) in
+  Printf.sprintf "%s exit=%d %s" prog code (oneline text)
+
+(** The trusted-edge inventory is an input to the cache key: a proof that
+    leaned on an edge which has since changed must not be reused. *)
+let trusted_edges_path () : string =
+  match Sys.getenv_opt "AUSTRAL_LIQUID_TRUSTED_EDGES" with
+  | Some p when p <> "" -> p
+  | _ -> "mm0/trusted_edges.json"
+
+let trusted_edges_entries () : (string * string) list =
+  match read_bytes (trusted_edges_path ()) with
+  | None -> []
+  | Some bytes -> (
+      try
+        match Yojson.Safe.from_string bytes with
+        | `Assoc fields -> (
+            match List.assoc_opt "edges" fields with
+            | Some (`List xs) ->
+               List.filter_map
+                 (fun j ->
+                   match j with
+                   | `Assoc f -> (
+                       match
+                         List.assoc_opt "id" f, List.assoc_opt "kind" f
+                       with
+                       | Some (`String id), Some (`String kind) ->
+                          Some (id, kind)
+                       | _ -> None)
+                   | _ -> None)
+                 xs
+            | _ -> [])
+        | _ -> []
+      with Yojson.Json_error _ -> [])
+
+let trusted_edges_digest () : string =
+  match read_bytes (trusted_edges_path ()) with
+  | Some b -> hex_digest b
+  | None -> "absent"
+
+let cache_dir () : string option =
+  match Sys.getenv_opt "AUSTRAL_LIQUID_CACHE" with
+  | Some d when d <> "" -> Some d
+  | _ -> None
+
+(** The cache key: content of the emitted obligations, active module pragmas
+    (including `Liquid_Profile`), trusted edges, and the prover/Why3 versions.
+    Every input that can change truth of a verdict is in the key, so a stale
+    entry cannot answer for a different build. *)
+let declaration_cache_key ~(mlw : string) : string =
+  let pragmas =
+    List.map pragma_line (Compiler_plugin.get_module_pragmas ())
+    |> List.sort compare
+  in
+  let fields =
+    [ "schema=liquid.decl-cache/1";
+      "mlw=" ^ hex_digest mlw;
+      "pragmas=" ^ hex_digest (String.concat "\n" pragmas);
+      "trusted_edges=" ^ trusted_edges_digest ();
+      "why3=" ^ tool_version (why3_cli ());
+      "prover=" ^ tool_version "alt-ergo" ]
+  in
+  hex_digest (String.concat "\n" fields)
+
+let escape_goal (g : string) : string =
+  let b = Buffer.create (String.length g) in
+  String.iter
+    (fun c ->
+      match c with
+      | '\n' -> Buffer.add_string b "\\n"
+      | '\r' -> Buffer.add_string b "\\r"
+      | '\\' -> Buffer.add_string b "\\\\"
+      | c -> Buffer.add_char b c)
+    g;
+  Buffer.contents b
+
+let unescape_goal (g : string) : string =
+  let b = Buffer.create (String.length g) in
+  let rec go i =
+    if i < String.length g then
+      if g.[i] = '\\' && i + 1 < String.length g then begin
+        (match g.[i + 1] with
+         | 'n' -> Buffer.add_char b '\n'
+         | 'r' -> Buffer.add_char b '\r'
+         | c -> Buffer.add_char b c);
+        go (i + 2)
+      end else begin
+        Buffer.add_char b g.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
+  Buffer.contents b
+
+let cache_render (o : outcome) : string option =
+  match o with
+  | Proved n -> Some (Printf.sprintf "kind=proved\ncount=%d\n" n)
+  | Refused goals ->
+     Some
+       ("kind=refused\n"
+        ^ String.concat ""
+            (List.map (fun g -> "goal=" ^ escape_goal g ^ "\n") goals))
+  | Unknown _ | NoEngine _ -> None
+
+let cache_parse (s : string) : outcome option =
+  match String.split_on_char '\n' s with
+  | "kind=proved" :: count :: _ -> (
+      let digits =
+        if String.length count >= 6 && String.sub count 0 6 = "count=" then
+          Some (String.sub count 6 (String.length count - 6))
+        else None
+      in
+      match Option.bind digits int_of_string_opt with
+      | Some n when n >= 0 -> Some (Proved n)
+      | _ -> None)
+  | "kind=refused" :: rest ->
+     let goals =
+       List.filter_map
+         (fun line ->
+           if String.length line >= 5 && String.sub line 0 5 = "goal=" then
+             Some (unescape_goal (String.sub line 5 (String.length line - 5)))
+           else None)
+         rest
+     in
+     if goals = [] then Some (Refused [ "<unnamed goal>" ])
+     else Some (Refused goals)
+  | _ -> None
+
+(** Look up, or run and store, one proof under [key]. A malformed entry is
+    ignored and recomputed; only a well-formed entry can answer. *)
+let cached_prove ~(key : string) ~(run : unit -> outcome) : outcome =
+  match cache_dir () with
+  | None -> run ()
+  | Some dir ->
+     let path = Filename.concat dir (key ^ ".cache") in
+     (match read_bytes path with
+      | Some text -> (
+          match cache_parse text with
+          | Some o -> o
+          | None -> run ())
+      | None ->
+         let o = run () in
+         (match cache_render o with
+          | None -> ()
+          | Some text ->
+             let tmp = path ^ ".tmp" in
+             (try
+                let oc = open_out_bin tmp in
+                output_string oc text;
+                close_out oc;
+                Sys.rename tmp path
+              with Sys_error _ -> ()));
+         o)
+
+(** EX2: write `<module>.verdict.axioms` beside the `.mlw`. The file names
+    every trusted edge and every admitted contract axiom this build relied on,
+    plus the solver mechanism, as a deterministic `key = value` ledger that
+    `scripts/check-trusted-edges` cross-checks against
+    `mm0/trusted_edges.json`. *)
+let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
+    (o : outcome) : unit =
+  let stem =
+    if Filename.check_suffix mlw_path ".mlw" then Filename.chop_suffix mlw_path ".mlw"
+    else mlw_path
+  in
+  let path = stem ^ ".verdict.axioms" in
+  let outcome_text =
+    match o with
+    | Proved _ -> "proved"
+    | Refused _ -> "refused"
+    | Unknown _ -> "unknown"
+    | NoEngine _ -> "no-engine"
+  in
+  let pragmas =
+    List.map pragma_line (Compiler_plugin.get_module_pragmas ())
+    |> List.sort compare
+  in
+  let edges = trusted_edges_entries () in
+  let b = Buffer.create 512 in
+  let line fmt = Printf.ksprintf (Buffer.add_string b) fmt in
+  line "# australVM verdict axioms ledger (extended.md EX2)\n";
+  line "schema = 1\n";
+  line "module = %s\n" c.LiquidConstraints.module_name;
+  line "outcome = %s\n" outcome_text;
+  line "solver = why3\n";
+  line "prover = alt-ergo\n";
+  line "why3_cli = %s\n" (oneline (why3_cli ()));
+  line "why3_version = %s\n" (oneline (tool_version (why3_cli ())));
+  line "prover_version = %s\n" (oneline (tool_version "alt-ergo"));
+  line "trusted_edges_digest = %s\n" (trusted_edges_digest ());
+  line "trusted_edges_count = %d\n" (List.length edges);
+  line "profile = %s\n" (String.concat "; " pragmas);
+  List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
+  List.iter
+    (fun (e : LiquidConstraints.contract_entry) ->
+      line "axiom = liquid.contract.%s.%s | origin=proved\n" e.cname
+        (LiquidTypes.string_of_contract_kind e.ckind))
+    c.LiquidConstraints.contracts;
+  (try
+     let oc = open_out_bin path in
+     output_string oc (Buffer.contents b);
+     close_out oc
+   with Sys_error _ -> ())
+
 (** Run `why3 prove` over an emitted `.mlw`.
 
     Why3's exit status is not a boolean proof result: 0 means the goals were
@@ -329,9 +574,17 @@ let verify (m : typed_module) : Compiler_plugin.verdict option =
        | None -> Filename.get_temp_dir_name ()
      in
      let path = Filename.concat dir (c.LiquidConstraints.module_name ^ ".mlw") in
+     let mlw_text = LiquidConstraints.to_mlw c in
      let oc = open_out path in
-     output_string oc (LiquidConstraints.to_mlw c);
+     output_string oc mlw_text;
      close_out oc;
-     let outcome = prove path in
+     let outcome =
+       match cache_dir () with
+       | None -> prove path
+       | Some _ ->
+          cached_prove ~key:(declaration_cache_key ~mlw:mlw_text)
+            ~run:(fun () -> prove path)
+     in
      write_sidecar ~mlw:path outcome;
+     write_verdict_axioms ~mlw_path:path c outcome;
      Some (verdict ~where_:path outcome)

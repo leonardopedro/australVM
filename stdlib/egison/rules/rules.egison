@@ -52,6 +52,24 @@ rule multiset_eql_pairs
   strategy: dfs
   module: MultisetEqlPairs
 
+# PLAN_egison.md's E0/E2 multiset-cons ask: the element and its ordered
+# remainder for each occurrence. A v1 row is two Int64 values and the
+# remainder is a list, so the row reports the remainder by its order-sensitive
+# checksum (`acc * 131 + (value + 1)` over the remaining cells, target order,
+# mod 1000000007). `$x : _` is the same cons with the remainder wildcarded:
+# the fast path reads no remainder cell and reports how many cells follow.
+rule multiset_cons
+  target: multiset
+  pattern: $x : $xs
+  strategy: dfs
+  module: MultisetCons
+
+rule multiset_head
+  target: multiset
+  pattern: $x : _
+  strategy: dfs
+  module: MultisetHead
+
 rule unordered_pair
   target: pair
   pattern: ($a, $b) | ($b, $a)

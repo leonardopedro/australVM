@@ -9,8 +9,10 @@ orchestrator, and reconciles all shared seams with
 [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md),
 [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md),
 [`plan_lfi.md`](plan_lfi.md),
-[`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md), and
-[`docs/spectrum_plan.md`](docs/spectrum_plan.md).
+[`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md),
+[`docs/spectrum_plan.md`](docs/spectrum_plan.md),
+[`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md), and
+[`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md).
 
 - **Foundation shipped (`PLAN_valen.md` P0–P3):** P1 group borrowing
   (`lib/AbstractionPass.ml`, `test-programs/suites/018-group-borrow`), P2
@@ -149,8 +151,10 @@ advertised.
 | [`PLAN_distributed_security.md`](PLAN_distributed_security.md) | **Shared seams reconciled**; consensus/QuePaxa/crypto remain there | **D08 ↔ U09/U18** (verified: `InstanceContext` + `bind_instance_with_identity`), **D09 ↔ U08/U19–U22** (verified: `trust.rs` + `distributed_io`), **D17 ↔ U13/U14** (verified: `Distributed.{aui,aum}`, `umbrella/tests/distributed_{request,tls}.rs`), **D18 ↔ U07/U28** (verified: `--liquid-required`, `verification.rs` enforced on PRs), **D24 ↔ U10/U25** (ML-DSA-65 claim envelope, `avm-pkg claim verify`, `umbrella --emit-cell`, `share/umbrella/trust/store`, `avm-pkg deploy` claim/manifest signer binding and payload-digest-to-artifact cell binding landed 2026-12-19) |
 | [`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) | **Shared seam**; WGSL/MLIR kernel compilation remains there | **G14/G15** (`umbrella/modules/GpuService.aum`, `stdlib/gpu/Jobs.aui`/`.aum`, `rs_gpu_*` client, coordinated with `plan_lfi.md` L12 batch confinement) |
 | [`plan_lfi.md`](plan_lfi.md) | **Primary untrusted/portable Rust & Austral sandbox (`L1`–`L12`); cross-plan contract in §2.7** | **L1–L9, L10 stages A–B, L12 shipped** (Why3 `Cps_gate`, fuel, `--lfi-sandbox`, Cranelift 0.138 BTI, `lfi-verify` `LFI-4003` + `aarch64-crosscheck`, `x21` pinned arena + `LFI-5001` audit, `PROT_NONE`-guarded bump arena, `cps_worker --image`, `LFIM` port/ring IPC, `lfi-acceptance` (a)–(f), `ui.rs`, `batch.rs`). WASI split (`scripts/capstd-probe`): host holds `cap-std` (`capstd_mod.rs`/`InstanceCaps`); untrusted Rust guests are `no_std` flat `ET_REL` `.avm` v3 cells via `avce-from-object` calling host `cap-std` verbs (`au_cap_read`, etc.). Shared seams: `U18`/`U26` (`frontend::Hardening` + `cache::SCHEMA = 2` landed), `U25` (`check-lockfiles` & `doctor`) |
-| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking & translation plane (`§10`–`§12`) for U25 & U26** | Sprints 6–9 & §11–§12 shipped (`avm-manifest` `FORMAT_V4` ML-DSA-65 + `FORMAT_V5` planned, `.avm` **v3** cells with `data_start` rodata, `cps2cell`, `avce-from-object`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + `lfi-verify` `LFI-4003` + probed `pivot_root` + `elf_audit` + `canonical_archive`, four-stage hermetic bootstrap, §12 Rust→Austral loop/gates via `../unfer/logos`). Links Austral CPS cells and `no_std` LFI Rust `.avm` v3 cells calling host `cap-std` verbs |
-| [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md) | **Android packaging consumer (`app.suzuri` on F-Droid)** | Design / Sprint 1: converts `termux-packages` into `avm-pkg` trees under isolated `/data/data/app.suzuri/files/s/<26-b32>-<name>/` + atomic `profile/`, sharing `$ORIGIN`-relative linking with `U25` while consuming `avm-manifest` v4/v5 ML-DSA-65 + `D24` claims + `GAVMPK02` + `PackRepo` (Cloudflare R2) and keeping `safestos/pkg` Cranelift-free |
+| [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) | **Packaging / CAS / signing / cell-linking & translation plane (`§10`–`§12`) for U25 & U26** | Sprints 6–10 shipped (`avm-manifest` `FORMAT_V4` ML-DSA-65 + `FORMAT_V5` `prefix_profile`/`prefix_mode`, Sprint 10 prefix/Android Gate 11.9, `.avm` **v3** cells with `data_start`, `cps2cell`, `avce-from-object`, `avm-exec` `linker.rs` + `load_with_bti` `LFI-4002` + `lfi-verify` `LFI-4003` + probed `pivot_root` + `elf_audit` + `canonical_archive`, `../graft` `GAVMPK02` sync, four-stage hermetic bootstrap, `§12` `M4` built at 227 rows with `M1–M3` frozen via `../unfer/logos`). Links Austral CPS cells and `no_std` LFI Rust `.avm` v3 cells calling host `cap-std` verbs |
+| [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md) & [`extended.md`](extended.md) | **Ultrafinitist Liquid verification, proof-caching & witness recheck (`UL0`–`UL8`, `EX1`–`EX5`)** | `UL0`–`UL7` implemented (`UL7` closed via `scripts/check-ul7-roundtrip`, commit `79fdebd5e`); `UL7b` Phase 1 + 6 anchors + `UL7b.3` landed; `UL7b.2b` direct Why3→DeltaNet & `UL8` open; `extended.md` adapts `EX1`–`EX5` (`LiquidWhy3` opaque cache, `verdict.axioms`, witness-producing reflection, certified Egison rewrites, optional out-of-process `ANTT_CORE_BIN`); `` `../rattle/` `` read-only reference only |
+| [`PLAN_egison.md`](PLAN_egison.md) | **Native Egison pattern matching & certified symbolic rewrites (`E0`–`E7`)** | `E0`–`E6` complete (`0.27x` vs Sweet Egison GHC `-O2`, 25/25 cases, `FockOrderRunner` `6.7 µs`, `--egison-specialize` `6.42 µs`, 2026-12-19 v1 follow-ups landed, `HardwareBoundsGate` passes in both modes); `E7` (`EX4`) planned for certified rewrites & `.avm` v3 cells reusing cursors via `rewind` |
+| [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md) | **Android packaging consumer (`app.suzuri` on F-Droid, Sprint 4/4b live; Sprint 2 critical path)** | `avm-pkg` Sprint 1/10 (`FORMAT_V5`, `GAVMPK02`), zero-blob `fdroid` APK (`G8`), live R2 static-HTTPS `D24` `suzuri-channel/1` (`G5`), and RaTeX/GPUI `mathed` (`G11`–`G19`) shipped; Sprint 2 (`termux2avm` + `$ORIGIN` native `app.suzuri` Tier 0–1) is the open `G1`/`G2`/`G7` blocker; shares `$ORIGIN` linking while keeping `safestos/pkg` Cranelift-free/GUI-free |
 | [`docs/spectrum_plan.md`](docs/spectrum_plan.md) & `safestos/cranelift/src/sandbox.rs` | **Optional defense-in-depth OS / hypervisor isolation for U26** | `sandbox.rs` (Linux user/net/ipc namespaces + `no_new_privs` + seccomp-bpf + Landlock) and Cloud-Hypervisor / Uhyve / Hermit unikernels |
 | [`PLAN_umbrella_bend.md`](PLAN_umbrella_bend.md) (UB01 only) | **Descoped (2026-12-04); all Bend work paused** | Non-Bend `U32` compiler-oracle card descoped (no general umbrella compiler needed); `../rust` kept read-only |
 
@@ -432,9 +436,16 @@ never authorization verdicts.
    `$ORIGIN`/prefix-relative discovery) aligns with `avm-pkg` §11 and Suzuri's
    isolated Android store (`/data/data/app.suzuri/files/s/<26-b32>-<name>/` +
    `profile/`, `$ORIGIN` `DT_RUNPATH` with zero absolute `RPATH`s, `D24` ML-DSA-65
-   channel claims, and `stage0-posix` tiny-seed bootstrapping). Native Bionic
-   userland packages and LFI-sandboxed `.avm` cells share one `avm-manifest` /
-   `PackRepo` transport without blurring their runtime admission boundaries.
+   `suzuri-channel/1` claims, and `stage0-posix` tiny-seed bootstrapping). Native
+   Bionic userland packages (`elf_audit`) and compact `no_std` LFI `.avm` **v3**
+   guest cells calling host `cap-std` verbs share one `avm-manifest` /
+   `PackRepo` transport without blurring their runtime admission boundaries,
+   while Suzuri's APK stays strictly free of Typst, Why3, and `` `../rattle/` ``
+   (`antt-core`) native linkage.
+7. **Ultrafinitist Liquid compiler, `PLAN_egison.md`, `extended.md` (`EX1`–`EX5`), & `` `../rattle/` `` read-only reference seam:**
+   - **Strict out-of-process solver/checker boundary:** Why3 (LGPL, **N8**), `mm0-c`, `dnx-verify`, and any optional `ANTT_CORE_BIN` subprocess from [`extended.md`](extended.md) (`EX5`) stay strictly out-of-process and are **never** linked into `safestos/cranelift`, `safestos/adapter-rt` (`U10b` <1 MB), or `safestos/pkg`.
+   - **Opaque verification caching & `--egison-specialize` key discipline:** `EX1` opaque declaration-level caching in `lib/liquid/LiquidWhy3.ml` follows `umbrella/src/cache.rs` `SCHEMA` discipline (keying normalized declarations, active `Liquid_Profile`/lane, active `trusted_edges.json` axioms, library order, and prover versions, never sharing untrusted caches — closing the stale-cache defect documented in `` `../rattle/rattle/docs/THREAT_MODEL.md` ``). Likewise, if [`PLAN_egison.md`](PLAN_egison.md)'s opt-in `--egison-specialize` flag (`E6`) is ever exposed through `umbrella/src/frontend.rs`, it must join `frontend::Hardening` and be hashed in `umbrella/src/cache.rs` so default and specialized CPS artifacts never collide.
+   - **L3/L5 Non-Elision Invariant & read-only references:** Neither [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md) Liquid bounds proofs nor `--egison-specialize` may ever strip `--lfi-sandbox` `select_spectre_guard`/`csdb` (L3) or `LFI-5001` audits on untrusted/hosted cells. Like `` `../rust` `` and `` `../Valen` ``, `` `../rattle/` `` (`` `rattle/` ``, `` `antt/` ``, `` `x86-model/` ``) is strictly a **read-only architectural reference**.
 
 ---
 

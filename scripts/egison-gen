@@ -26,6 +26,13 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
                                                           `$x : $x : _` is its
                                                           nonlinear `Eql`
                                                           pattern (left = right)
+  multiset_cons   multiset  `$x : $xs`                    rows (x, checksum of the
+                                                          ordered remainder), one
+                                                          row per occurrence
+  multiset_head   multiset  `$x : _`                      the wildcard fast path:
+                                                          rows (x, remainder
+                                                          length), the remainder
+                                                          is never read
   unordered_pair  pair      `($a, $b) | ($b, $a)`          both orientations
   set_pairs       set       `$x : $y : _`                  every ordered pair over
                                                           the *distinct* values
@@ -38,6 +45,15 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
                                                           (`matcher:`,
                                                           `target_type:`,
                                                           `constructor:`)
+
+`multiset_cons` is the multiset cons with its ordered remainder bound. A v1
+row holds two Int64 values and the remainder is a list, so the row reports the
+remainder by an order-sensitive checksum: fold `acc*131 + (v + 1)` over the
+remainder's cells in target order, modulo 1000000007. `multiset_head` is the
+same cons with the remainder wildcarded: the fast path reads no remainder cell
+and reports the number of cells left after the occurrence. The two are one
+pattern with and without a bound tail, so the conformance suite checks the
+wildcard path against the general one.
 
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` (a predicate
 from `Egison.Core`'s `PredicateMode`, not a function value), boolean
@@ -905,6 +921,40 @@ MULTISET_EQL_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
 LIST_SPLITS_BODY = """                let split: Int64 := @embed(Int64, "$1", i);
                 cursor->left := split;
                 cursor->right := @embed(Int64, "$1", cursor->count - i);
+                found := true;
+                cursor->position := i + 1;
+                searching := false;"""
+
+# `multiset_cons`: one row per occurrence (the multiset cons removes that one
+# cell) and the row's second value is the ordered remainder's checksum. The
+# remainder is a list, which a two-Int64 row cannot hold, so the checksum folds
+# `acc*131 + (v + 1)` over the remaining cells in target order. `+ 1` keeps the
+# empty remainder (0) distinct from a remainder of one zero cell (1).
+MULTISET_CONS_BODY = """                let head: Int64 := get(cursor->target, i);
+                var acc: Int64 := 0;
+                var j: Index := 0;
+                while j < cursor->count do
+                    if j = i then
+                        skip;
+                    else
+                        acc := acc * 131;
+                        acc := acc + (get(cursor->target, j) + 1);
+                        acc := acc - ((acc / 1000000007) * 1000000007);
+                    end if;
+                    j := j + 1;
+                end while;
+                cursor->left := head;
+                cursor->right := acc;
+                found := true;
+                cursor->position := i + 1;
+                searching := false;"""
+
+# The wildcard fast path: the same cons with `_` for the remainder. Nothing of
+# the remainder is read — only the target's count, which the cursor already
+# carries — so the row is the element and how many cells follow the occurrence.
+MULTISET_HEAD_BODY = """                let head: Int64 := get(cursor->target, i);
+                cursor->left := head;
+                cursor->right := @embed(Int64, "$1", cursor->count - i - 1);
                 found := true;
                 cursor->position := i + 1;
                 searching := false;"""
@@ -2192,6 +2242,33 @@ def classify(rule):
             if left["name"] == right["name"]:
                 return "multiset_pairs", {"eql": True}
             return "multiset_pairs", {}
+        # PLAN_egison.md's E0/E2 multiset-cons ask: each occurrence with its
+        # ordered remainder. `$x : $xs` binds the remainder, `$x : _` is the
+        # wildcard fast path that never reads it.
+        if len(parts) == 2:
+            head = parse_binder(parts[0], rule["name"], pattern)
+            if head["predicates"] or head["values"]:
+                die(
+                    "rule `%s`: a multiset head binder has no predicate or "
+                    "value pattern in v1; the multiset is enumerated "
+                    "exhaustively or by a repeated binder name." % rule["name"]
+                )
+            tail = parts[1]
+            if tail == "_":
+                return "multiset_cons", {"wildcard": True}
+            if re.fullmatch(r"\$[a-z][a-z0-9_]*", tail):
+                if tail != "$" + head["name"]:
+                    return "multiset_cons", {"wildcard": False}
+                die(
+                    "rule `%s`: pattern `%s` names the remainder `%s` the same "
+                    "as its head; use a distinct binder or `_`."
+                    % (rule["name"], pattern, tail)
+                )
+            die(
+                "rule `%s`: multiset pattern `%s` is not in the v1 vocabulary. "
+                "A multiset cons binds its ordered remainder as `$x : $xs` or "
+                "wildcards it as `$x : _`." % (rule["name"], pattern)
+            )
         # PLAN_egison.md's `06-target-type-mismatch.egi`: a scalar pattern is
         # a scalar target, which the multiset matcher cannot decompose.
         if len(parts) < 2:
@@ -2202,8 +2279,9 @@ def classify(rule):
             )
         die(
             "rule `%s`: multiset pattern `%s` is not in the v1 vocabulary. "
-            "Supported: `$x : $y : _` and the nonlinear `$x : $x : _` "
-            "(both occurrences must hold equal values)."
+            "Supported: `$x : $y : _`, the nonlinear `$x : $x : _` (both "
+            "occurrences must hold equal values), and the multiset cons "
+            "`$x : $xs` or `$x : _`."
             % (rule["name"], pattern)
         )
     if target == "pair":
@@ -2546,6 +2624,15 @@ def render(rule):
         "split of the list, reported as the lengths of its two parts, and the "
         "splits run from the empty left part to the empty right part."
         if template == "list_splits"
+        else "The multiset cons reports one occurrence per row: the element and "
+        "the ordered remainder's checksum. The cursor owns the target and "
+        "releases it in `finish`."
+        if template == "multiset_cons" and not params.get("wildcard")
+        else "The multiset cons with the remainder wildcarded: the fast path "
+        "reads no remainder cell, so a row is the element and how many cells "
+        "follow the occurrence. The cursor owns the target and releases it in "
+        "`finish`."
+        if template == "multiset_cons" and params.get("wildcard")
         else "A nonlinear multiset pattern repeats one binder name, so the two "
         "occurrences must hold equal values (`Eql`). The cursor owns the target "
         "and releases it in `finish`."
@@ -2569,6 +2656,9 @@ def render(rule):
     elif template == "list_splits":
         body = LIST_SPLITS_BODY
         bound = "i > cursor->count"
+    elif template == "multiset_cons":
+        body = MULTISET_HEAD_BODY if params.get("wildcard") else MULTISET_CONS_BODY
+        bound = "i >= cursor->count"
     elif template == "multiset_pairs":
         body = MULTISET_EQL_BODY if params.get("eql") else MULTISET_BODY
         bound = "cursor->count = 0"

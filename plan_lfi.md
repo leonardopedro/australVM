@@ -7,8 +7,11 @@ the **SpectrumOS-style GPU-sharing sketch on 2026-12-05** (§L12 added: a module
 submits a validated batch through the existing `rs_gpu_*` surface, never a
 device), and reconciled with
 [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
-[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) and
-[`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md) (reconciled 2026-12-18 in §2c).
+[`PLAN_avm_pkg.md`](PLAN_avm_pkg.md),
+[`PLAN_gpu_kernels.md`](PLAN_gpu_kernels.md),
+[`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md), and
+[`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)
+(reconciled 2026-12-19 in §2c).
 - **Owner scope alignment (2026-12-04, reconciled with `scripts/capstd-probe` 2026-12-08):**
   LFI is the execution and sandboxing substrate not only for untrusted Austral
   CPS modules, but also for **untrusted Rust guest cells linked through
@@ -4182,9 +4185,9 @@ refuses — and neither plan claims the other's evidence.
      2026-12-18/19; or fd 3/4/5 + `LFIM` IPC) by opaque root index.
    - **Pure Rust compute translation lane:** [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) §12
      (`scripts/llm-translate` + `../unfer/logos` `rust_front.rs` CoreIR/CPS +
-     `dnx-verify`, M1–M3 **CLOSED / FROZEN at 225 selftest rows**, 2026-12-19 —
-     no further combinatorial loop fixtures) lowers pure Rust fragments directly
-     to Austral CPS, inheriting `lib/Totality.ml` **`fold` termination** and LFI L1–L7 natively.
+     `dnx-verify`, M1–M3 **CLOSED / FROZEN**, M4 built at 227 selftest rows,
+     2026-12-19 — no further combinatorial loop fixtures) lowers pure Rust
+     fragments directly to Austral CPS, inheriting `lib/Totality.ml` **`fold` termination** and LFI L1–L7 natively.
    - Because these lanes cover portable/untrusted Rust without cross-language
      MIR/ABI synthesis, [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md)
      descopes `U32` (`rustc_driver` direct-import oracle), `U31` (async), and
@@ -4271,17 +4274,27 @@ refuses — and neither plan claims the other's evidence.
    `safestos/pkg` — and is wired into `scripts/verify-invariants` in Umbrella
    `U25`); `safestos/pkg` stays independent of Cranelift by calling `cps2cell`
    out-of-process.
-8. **Android Suzuri packaging boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
+8. **Android Suzuri packaging & cell-confinement boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
    On Android (`app.suzuri`), `avm-pkg`'s per-package isolated store
    (`files/s/<26-b32>-<name>/` + `profile/`, `targetSdkVersion=28`, mode `0700`,
    `elf_audit` `ElfRole::Executable`/`SharedLibrary` + `min(p_align) >= 0x4000`,
-   zero `/data/data/com.termux` leaks) governs **native Bionic userland packages**,
-   whereas L7 (`OpenShellSandboxService` / `cps_worker` FD-only sealed `memfd` /
-   Android `isolated_app`, zero app-data path access) and L4 (`load_with_bti`
-   `LFI-4002`, `lfi-verify` `LFI-4003`) govern **untrusted Austral CPS and
-   LFI-sandboxed Rust+`cap-std` `.avm` cells**. Both travel over the same
-   `avm-manifest` ML-DSA-65 + `GAVMPK02` + `PackRepo` store without relaxing
-   either set of admission checks.
+   zero `/data/data/com.termux` leaks) governs **native Bionic userland packages**
+   and Suzuri's native block-level Wayland figures (`wayland_view` `G12`: `foot`,
+   plotters), whereas L7 (`OpenShellSandboxService` / `cps_worker` FD-only sealed
+   `memfd` / Android `isolated_app`, zero app-data path access) and L4
+   (`load_with_bti` `LFI-4002`, `lfi-verify` `LFI-4003`, `LFI-5001`) govern
+   **untrusted Austral CPS and `no_std` LFI Rust `.avm` v3 cells** calling host
+   `cap-std` verbs per `scripts/capstd-probe`. Untrusted `.avm` cells (including
+   optional `mathed` `\exec`/`\kernel`/`MATHED_RULES_BIN` cells, with L6
+   borrow-threaded `rewind` for Egison cells) never receive direct Wayland or
+   Vulkan sockets and communicate only through L9 `LFIM` IPC, L10 retained-tree
+   UI contracts, or L12 validated GPU command batches. Both userland packages and
+   guest cells share `avm-manifest` ML-DSA-65 + `GAVMPK02` + `PackRepo` without
+   relaxing either set of admission checks.
+9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX5`), & L3/L5/L6 invariants:**
+   - **L3/L5 Non-Elision Invariant:** Neither `TRL-U` / Liquid bounds proofs (`extended.md` Phase 2 adaptation) nor `--egison-specialize` (`PLAN_egison.md` E6) may **ever** strip `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (**L3**) or bypass `audit_sandbox_addresses` (`LFI-5001`, **L5**) on untrusted or hosted cells, because speculative execution bypasses software-only proof obligations.
+   - **L6 bump-arena survival for Egison cells (`PLAN_egison.md` E5/E7):** Because L6 treats `au_free` as a no-op (`LFI-6001` on exhaustion), iterative Egison matchers and certified rewriters packaged as `.avm` v3 cells MUST reuse cursors via borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` rather than allocating per scan. All 8 generated rule modules already pass `HardwareBoundsGate` (`UL4b`) in both default and `--egison-specialize` modes.
+   - **Witness-producing reflection (`EX3`) & read-only `` `../rattle/x86-model/` ``:** Cranelift JIT fast paths only synthesize concrete certificates verified independently by a small trusted kernel (`LratBvCheck.ml`, `GramDecide.ml`, `mm0-c`), never injecting unverified JIT booleans as SMT axioms; Why3 and any optional `ANTT_CORE_BIN` stay strictly out-of-process; `` `../rattle/x86-model/` `` serves strictly as a read-only reference for executable ISA differential testing alongside `scripts/lfi-aarch64-crosscheck`.
 
 ---
 

@@ -173,6 +173,79 @@ def check(document: dict) -> None:
     check_lowering_edges(seen)
 
 
+LEDGER_KEYS = {
+    "schema", "module", "outcome", "solver", "prover", "why3_cli",
+    "why3_version", "prover_version", "trusted_edges_digest",
+    "trusted_edges_count", "profile",
+}
+
+
+def check_ledger(edges: dict, text: str, label: str = "ledger") -> None:
+    """Hold a `<module>.verdict.axioms` ledger to the declared edges.
+
+    EX2: a ledger names every trusted edge and admitted contract axiom a build
+    relied on. An edge row must name a declared edge with the declared kind;
+    an axiom row's `origin` must resolve through the same rule P5 rows use, so
+    an undeclared axiom or a mismatched origin is refused non-zero.
+    """
+    fields: dict[str, str] = {}
+    edge_rows: list[tuple[str, str, int]] = []
+    axiom_rows: list[tuple[str, str, int]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            raise EdgeError(f"{label}:{lineno}: line is not `key = value`")
+        key, value = [p.strip() for p in line.split("=", 1)]
+        if key == "edge":
+            if "|" not in value:
+                raise EdgeError(f"{label}:{lineno}: edge row has no `id | kind`")
+            ident, kind = [p.strip() for p in value.split("|", 1)]
+            edge_rows.append((ident, kind, lineno))
+        elif key == "axiom":
+            if "|" not in value:
+                raise EdgeError(f"{label}:{lineno}: axiom row has no `name | origin=`")
+            name, origin = [p.strip() for p in value.split("|", 1)]
+            if not name:
+                raise EdgeError(f"{label}:{lineno}: axiom row has no name")
+            if not origin.startswith("origin="):
+                raise EdgeError(f"{label}:{lineno}: axiom row origin is {origin!r}")
+            axiom_rows.append((name, origin.split("=", 1)[1].strip(), lineno))
+        elif key in LEDGER_KEYS:
+            fields[key] = value
+        else:
+            raise EdgeError(f"{label}:{lineno}: unknown ledger field {key!r}")
+    if fields.get("schema") != "1":
+        raise EdgeError(f"{label}: schema is {fields.get('schema')!r}, not 1")
+    if not fields.get("module"):
+        raise EdgeError(f"{label}: ledger names no module")
+    for ident, kind, lineno in edge_rows:
+        edge = edges.get(ident)
+        if edge is None:
+            raise EdgeError(
+                f"{label}:{lineno}: edge {ident!r} is not declared in "
+                "trusted_edges.json")
+        if edge["kind"] != kind:
+            raise EdgeError(
+                f"{label}:{lineno}: edge {ident!r} is {kind!r}, but "
+                f"trusted_edges.json declares {edge['kind']!r} (mismatched origin)")
+    for name, origin, lineno in axiom_rows:
+        resolve_origin(edges, origin, f"{label}:{lineno}: axiom {name!r}")
+    declared = {ident: e["kind"] for ident, e in edges.items()}
+    for ident, kind, _ in edge_rows:
+        if declared.get(ident) != kind:
+            raise EdgeError(f"{label}: edge row {ident!r} drifted")
+
+
+def check_ledger_files(edges: dict) -> int:
+    count = 0
+    for path in sorted((AVM / "mm0" / "ledgers").glob("*.verdict.axioms")):
+        check_ledger(edges, path.read_text(), str(path.relative_to(AVM)))
+        count += 1
+    return count
+
+
 def mutate(base: dict, mutate):
     copy = json.loads(json.dumps(base))
     mutate(copy)
@@ -269,9 +342,46 @@ def selftest(base: dict) -> int:
         "a marker naming a theorem the certificate lacks": (
             low_base, "-- edge: ul6.probe theorem: probe_transfer\n"),
     }
-    for what, (edges, text) in lowering_cases.items():
+    for what, (case_edges, text) in lowering_cases.items():
         try:
-            check_lowering_edges(edges, text)
+            check_lowering_edges(case_edges, text)
+            print(f"[FAIL] selftest: the gate accepted {what}")
+        except EdgeError:
+            refused += 1
+    # EX2: ledger rows must resolve to declared edges and origins.
+    ledger_base = {**edges, "probe.bridge": bridge}
+    good_ledger = (
+        "# ledger\nschema = 1\nmodule = Demo\noutcome = proved\n\n"
+        "edge = ul5.pass_emission | pass_emission\n"
+        "edge = probe.bridge | native_bridge\n"
+        "axiom = liquid.contract.f.requires | origin=proved\n"
+        "axiom = liquid.contract.f.requires | origin=trusted:probe.bridge\n")
+    try:
+        check_ledger(ledger_base, good_ledger, "good")
+    except EdgeError as why:
+        print(f"[FAIL] selftest: the gate refused a well-formed ledger: {why}")
+        return 1
+    ledger_cases = {
+        "a ledger with no schema": "module = Demo\n",
+        "a ledger with no module": "schema = 1\n",
+        "a ledger edge not declared in trusted_edges.json":
+            "schema = 1\nmodule = Demo\nedge = ul5.gone | runtime\n",
+        "a ledger edge with a mismatched kind":
+            "schema = 1\nmodule = Demo\nedge = ul5.pass_emission | runtime\n",
+        "a ledger axiom with an undeclared origin":
+            "schema = 1\nmodule = Demo\n"
+            "axiom = x | origin=trusted:ul5.gone\n",
+        "a ledger axiom with a non-bridge origin":
+            "schema = 1\nmodule = Demo\n"
+            "axiom = x | origin=trusted:ul5.pass_emission\n",
+        "a ledger line without key = value":
+            "schema = 1\nmodule = Demo\nnot a field\n",
+        "a ledger with an unknown field":
+            "schema = 1\nmodule = Demo\nsurprise = 1\n",
+    }
+    for what, text in ledger_cases.items():
+        try:
+            check_ledger(ledger_base, text, "probe")
             print(f"[FAIL] selftest: the gate accepted {what}")
         except EdgeError:
             refused += 1
@@ -286,7 +396,8 @@ def selftest(base: dict) -> int:
         refused += 1
     finally:
         TRANSFER = real
-    expected = len(cases) + len(origin_cases) + len(lowering_cases) + 1
+    expected = (len(cases) + len(origin_cases) + len(lowering_cases)
+                + len(ledger_cases) + 1)
     if refused != expected:
         print(f"[FAIL] selftest: {refused}/{expected} bad file(s) refused")
         return 1
@@ -305,8 +416,27 @@ def main(argv: list[str]) -> int:
         return 1
     if mode == "selftest":
         return selftest(document)
+    edges_by_id = {e["id"]: e for e in document["edges"]}
+    if mode == "ledger":
+        if len(argv) < 3:
+            print("[FAIL] usage: check-trusted-edges ledger <file>...")
+            return 2
+        try:
+            for rel in argv[2:]:
+                path = pathlib.Path(rel)
+                check_ledger(edges_by_id, path.read_text(), str(path))
+        except (EdgeError, OSError) as why:
+            print(f"[FAIL] ledger: {why}")
+            return 1
+        print(f"[ok] ledger: {len(argv) - 2} file(s) match trusted_edges.json")
+        return 0
+    try:
+        checked = check_ledger_files(edges_by_id)
+    except EdgeError as why:
+        print(f"[FAIL] ledger: {why}")
+        return 1
     print(f"[ok] {EDGES.relative_to(AVM)}: {len(document['edges'])} trusted edge(s), "
-          "every path present and every P5 origin resolved")
+          f"every path present and every P5 origin resolved; {checked} ledger(s) checked")
     return 0
 
 
