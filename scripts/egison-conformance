@@ -102,6 +102,16 @@ def expected_producer_resume():
     return seq[0] + 10 * seq[1] + (200 if remaining == 2 else 3000)
 
 
+def split_rows(length):
+    """Every split of a list of `length`: the two part lengths, empty ends in."""
+    return [(k, length - k) for k in range(length + 1)]
+
+
+def expected_list_splits():
+    rows = [fold_checksum(split_rows(len(seq))) for seq in sequences()]
+    return aggregate(rows)
+
+
 def expected_list_pairs():
     rows = []
     for seq in sequences():
@@ -215,6 +225,22 @@ def expected_set_logic_pairs():
             value for value in values if value % 2 == 1 and not is_prime(value)
         ]
         rows.append(fold_checksum([(a, b) for a in left for b in right]))
+    return aggregate(rows)
+
+
+def expected_set_value_pairs():
+    """Set value matching: left literal `#1`, right `#(x + 1)` over the bound x."""
+    rows = []
+    for seq in sequences():
+        values = dedup(seq)
+        pairs = [
+            (x, y)
+            for x in values
+            if x == 1
+            for y in values
+            if y == x + 1
+        ]
+        rows.append(fold_checksum(pairs))
     return aggregate(rows)
 
 
@@ -361,6 +387,45 @@ def expected_unordered():
     return aggregate(values)
 
 
+def expected_user_pair_adjacent():
+    """The consumer matcher yields `(first,second)` then `(second,first)`;
+    the pattern binds them to `($a, $b)` with the nested value test
+    `b = a + 1`."""
+    values = []
+    for first in range(3):
+        for second in range(3):
+            pairs = []
+            for left, right in ((first, second), (second, first)):
+                if right == left + 1:
+                    pairs.append((left, right))
+            values.append(fold_checksum(pairs))
+    return aggregate(values)
+
+
+def expected_user_pair_free():
+    """Two free bindings: both orientations survive, including `(1, 1)` twice."""
+    values = []
+    for first in range(3):
+        for second in range(3):
+            pairs = [(first, second), (second, first)]
+            values.append(fold_checksum(pairs))
+    return aggregate(values)
+
+
+def expected_user_pair_filter_first():
+    """A literal value pattern on the first child keeps orientations with left 2."""
+    values = []
+    for first in range(3):
+        for second in range(3):
+            pairs = [
+                (left, right)
+                for left, right in ((first, second), (second, first))
+                if left == 2
+            ]
+            values.append(fold_checksum(pairs))
+    return aggregate(values)
+
+
 def fold_events(events):
     """The event-stream fold the Fock runners use (`h*131 + value`)."""
     total = 0
@@ -462,6 +527,17 @@ CASES = [
         ],
     ),
     (
+        "ListSplits",
+        "ListSplitsRunner",
+        [
+            ("ls_exhaustive", expected_list_splits()),
+            ("ls_bfs", expected_list_splits()),
+            ("ls_resume", fold_checksum(split_rows(3)[:2])),
+            ("ls_first", 5),
+            ("ls_count", 6),
+        ],
+    ),
+    (
         "ListPairs",
         "ListPairsRunner",
         [
@@ -501,6 +577,35 @@ CASES = [
         [("up_exhaustive", expected_unordered()), ("up_bfs_exhaustive", expected_unordered())],
     ),
     (
+        "UserPairAdjacent",
+        "UserPairRunner",
+        [
+            ("upa_exhaustive", expected_user_pair_adjacent()),
+            ("upa_bfs_exhaustive", expected_user_pair_adjacent()),
+        ],
+    ),
+    (
+        "UserPairFree",
+        "UserPairFreeRunner",
+        [
+            ("upf_exhaustive", expected_user_pair_free()),
+            ("upf_bfs_exhaustive", expected_user_pair_free()),
+            # PLAN_egison.md's E2 matcher fixture: on `(1, 1)` both
+            # orientations survive, so the row appears twice.
+            ("upf_tie", fold_checksum([(1, 1), (1, 1)])),
+        ],
+    ),
+    (
+        "UserPairFilterFirst",
+        "UserPairFilterRunner",
+        [
+            ("upff_exhaustive", expected_user_pair_filter_first()),
+            ("upff_bfs_exhaustive", expected_user_pair_filter_first()),
+            # On `(1, 2)`, filtering the first child to 2 yields `(2, 1)`.
+            ("upff_plan", fold_checksum([(2, 1)])),
+        ],
+    ),
+    (
         "SetPairs",
         "SetRunner",
         [
@@ -536,6 +641,14 @@ CASES = [
         [
             ("sl_exhaustive", expected_set_logic_pairs()),
             ("sl_bfs_exhaustive", expected_set_logic_pairs()),
+        ],
+    ),
+    (
+        "SetValuePairs",
+        "SetValueRunner",
+        [
+            ("sv_exhaustive", expected_set_value_pairs()),
+            ("sv_bfs_exhaustive", expected_set_value_pairs()),
         ],
     ),
     (
@@ -607,10 +720,24 @@ CASES = [
 ]
 
 
+EXTRA_SOURCES = {
+    "UserPairAdjacent": [
+        "examples/egison/UserPairMatcher.aui,examples/egison/UserPairMatcher.aum",
+    ],
+    "UserPairFree": [
+        "examples/egison/UserPairMatcher.aui,examples/egison/UserPairMatcher.aum",
+    ],
+    "UserPairFilterFirst": [
+        "examples/egison/UserPairMatcher.aui,examples/egison/UserPairMatcher.aum",
+    ],
+}
+
+
 def compile_and_call(rule, runner, functions):
     sources = [
         "stdlib/egison/Core.aui,stdlib/egison/Core.aum",
         "stdlib/egison/Producer.aui,stdlib/egison/Producer.aum",
+    ] + EXTRA_SOURCES.get(rule, []) + [
         "stdlib/egison/rules/%s.aui,stdlib/egison/rules/%s.aum" % (rule, rule),
         "examples/egison/%s.aui,examples/egison/%s.aum" % (runner, runner),
     ]
@@ -694,6 +821,93 @@ def plan_pin(pattern):
     return int(found[0])
 
 
+JOIN_CANDIDATES = os.path.join(
+    ROOT, "docs", "data", "egison", "collection-join-candidates.tsv"
+)
+JOIN_SOURCE_REVISION = "92798dd0503693291a4ab34fd08898a25165ffa9"
+
+
+def parse_cells(text):
+    """`[1, 3]` or `1,3` as `['1', '3']`; `[]` or an empty cell as `[]`."""
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    return [cell.strip() for cell in text.split(",") if cell.strip() != ""]
+
+
+def check_join_candidates():
+    """PLAN_egison.md's E2 collection row: the recorded join candidates hold.
+
+    The multiset and set join examples are beyond v1, so no rule runs them.
+    The record is still checked: every expected row obeys its family's join
+    law, each value pattern's literal side is the row's left-hand side, and
+    every whole-target case lists its 2^n splits.
+    """
+    with open(JOIN_CANDIDATES, encoding="utf-8") as handle:
+        text = handle.read()
+    problems = []
+    if JOIN_SOURCE_REVISION not in text:
+        problems.append("the egison revision pin is missing")
+    rows = [
+        line.split("\t")
+        for line in text.splitlines()
+        if line and not line.startswith("#") and not line.startswith("family\t")
+    ]
+    if not rows:
+        problems.append("no candidate rows recorded")
+    for row in rows:
+        if len(row) != 5:
+            problems.append("a row does not have five cells: %r" % (row,))
+            continue
+        family, case, target_text, pattern, expected_text = row
+        target = parse_cells(target_text)
+        expected = []
+        for entry in [part for part in expected_text.split(";") if part]:
+            if ":" not in entry:
+                problems.append("%s/%s: `%s` is not `left:right`" % (family, case, entry))
+                continue
+            left, right = entry.split(":", 1)
+            expected.append((parse_cells(left), parse_cells(right)))
+        literal = re.search(r"#\[([^\]]*)\]", pattern)
+        literal_cells = parse_cells(literal.group(1)) if literal else None
+        for left, right in expected:
+            if family == "multiset_join":
+                if sorted(left + right) != sorted(target):
+                    problems.append(
+                        "%s/%s: %s + %s is not the target %s"
+                        % (family, case, left, right, target)
+                    )
+            elif family == "set_join":
+                if sorted(set(right)) != sorted(set(target)) or right != target:
+                    problems.append(
+                        "%s/%s: the right side %s is not the whole target %s"
+                        % (family, case, right, target)
+                    )
+                if not set(left) <= set(target):
+                    problems.append(
+                        "%s/%s: the left side %s is not a subset of %s"
+                        % (family, case, left, target)
+                    )
+            else:
+                problems.append("unknown join family `%s`" % family)
+            if literal_cells is not None and left != literal_cells:
+                problems.append(
+                    "%s/%s: the row's left side %s is not the pattern's literal %s"
+                    % (family, case, left, literal_cells)
+                )
+        if literal is None and len(expected) != 2 ** len(target):
+            problems.append(
+                "%s/%s: a whole-target join lists %d splits, the target needs %d"
+                % (family, case, len(expected), 2 ** len(target))
+            )
+    if problems:
+        for problem in problems:
+            print("FAIL join-candidates: %s" % problem)
+        return 1
+    print("ok   join-candidates: %d recorded rows hold their join law" % len(rows))
+    return 0
+
+
 def run_mathed_replay():
     """E4's editor goldens, through their own adapter and harness."""
     replay = os.path.join(ROOT, "scripts", "mathed-replay")
@@ -714,6 +928,24 @@ def run_mathed_replay():
 
 def main():
     failures = 0
+    # E2's negative fixtures: the generator must refuse a scalar target for a
+    # multiset matcher and a bound integer used as the whole list tail's value
+    # pattern. Pure Python, so it runs before the JIT cases.
+    gen = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "scripts", "egison-gen"), "--selftest"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        timeout=60,
+    )
+    for line in gen.stdout.decode("utf-8", "replace").splitlines():
+        if line.startswith("ok   egison-gen selftest"):
+            print(line)
+    if gen.returncode != 0:
+        print(gen.stdout.decode("utf-8", "replace").strip())
+        print(gen.stderr.decode("utf-8", "replace").strip())
+        failures += 1
+    failures += check_join_candidates()
     for rule, runner, functions in CASES:
         actual, error = compile_and_call(rule, runner, functions)
         if actual is None:

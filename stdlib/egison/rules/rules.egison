@@ -7,11 +7,12 @@
 # surprise.
 #
 # A binder may be decorated with a predicate, `$x @ (? even)`, and with a
-# value pattern, `$q @ #(p + 2)`. Predicates are a typed union in
-# `Egison.Core` (`even`, `odd`, `prime`) because a called `Fn` value is not
-# resolvable on the JIT. A predicate expression may combine the atoms with
-# `!`, `&&`, `||` and parentheses, e.g. `@ (? odd && ! ? prime)`. Predicates
-# are supported on set and stream binders.
+# value pattern, `$q @ #(p + 2)` or a literal `$x @ #1`. Predicates are a typed
+# union in `Egison.Core` (`even`, `odd`, `prime`) because a called `Fn` value
+# is not resolvable on the JIT. A predicate expression may combine the atoms
+# with `!`, `&&`, `||` and parentheses, e.g. `@ (? odd && ! ? prime)`.
+# Predicates are supported on set and stream binders, and set binders also
+# accept value patterns (literal or against the earlier binder).
 
 rule adjacent_pair
   target: list
@@ -24,6 +25,16 @@ rule list_pairs
   pattern: _ ++ $x : _ ++ $y : _
   strategy: dfs
   module: ListPairs
+
+# PLAN_egison.md's E0/E2 exit test: every split of a list, both empty ends
+# included. A v1 row holds two Int64 values, so a split is reported as the
+# lengths of its two parts; with the target fixed those lengths identify the
+# two parts. A five-element list has six splits, `(0, 5)` to `(5, 0)`.
+rule list_splits
+  target: list
+  pattern: $xs ++ $ys
+  strategy: dfs
+  module: ListSplits
 
 rule multiset_pairs
   target: multiset
@@ -71,6 +82,15 @@ rule set_logic_pairs
   strategy: dfs
   module: SetLogicPairs
 
+# Set value matching: the left binder takes the literal value 1 and the right
+# binder tests the value bound earlier, `x + 1`, so only `(1, 2)` rows survive
+# when the set holds both values.
+rule set_value_pairs
+  target: set
+  pattern: $x @ #1 : $y @ #(x + 1) : _
+  strategy: dfs
+  module: SetValuePairs
+
 # The twin-prime rule over the odd series 3, 5, 7, ...: adjacent cells are
 # `(p, p + 2)`, and both must be prime. The stride must equal the value
 # pattern's offset, so a non-stride-2 series reports `Limit(1)` instead of
@@ -92,3 +112,42 @@ rule sexy_prime
   strategy: dfs
   stride: 2
   module: SexyPrime
+
+# Extensibility (PLAN_egison.md): a statically resolved consumer matcher. The
+# matcher module `Example.UserPairMatcher` (examples/egison) owns the target
+# type `MatcherTarget`, the constructor `pair(eql, eql)` and its two
+# decompositions (the two orientations); the generated rule keeps only the
+# resumable decomposition index and applies the nested value test
+# `$b @ #(a + 1)` to the second child.
+rule user_pair_adjacent
+  target: user
+  matcher: Example.UserPairMatcher
+  target_type: MatcherTarget
+  constructor: pair(eql, eql)
+  pattern: ($a, $b @ #(a + 1))
+  strategy: dfs
+  module: UserPairAdjacent
+
+# PLAN_egison.md's E2 matcher-interface fixture: two free bindings over the
+# consumer matcher. On `(1, 1)` both orientations must survive, so the row
+# `(1, 1)` appears twice.
+rule user_pair_free
+  target: user
+  matcher: Example.UserPairMatcher
+  target_type: MatcherTarget
+  constructor: pair(eql, eql)
+  pattern: ($a, $b)
+  strategy: dfs
+  module: UserPairFree
+
+# The same matcher with a literal value pattern on the first child: on target
+# `(1, 2)` the second orientation yields left 2 and right 1, so the row is
+# `(2, 1)` and the first orientation is rejected.
+rule user_pair_filter_first
+  target: user
+  matcher: Example.UserPairMatcher
+  target_type: MatcherTarget
+  constructor: pair(eql, eql)
+  pattern: ($a @ #2, $b)
+  strategy: dfs
+  module: UserPairFilterFirst

@@ -18,6 +18,10 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
 
     adjacent_pair   list      `_ ++ $p : #(p + K) : _`      rows (p, p+K)
   list_pairs      list      `_ ++ $x : _ ++ $y : _`       rows (x, y), i < j
+  list_splits     list      `$xs ++ $ys`                  rows (left length,
+                                                          right length): every
+                                                          split, both empty
+                                                          ends included
   multiset_pairs  multiset  `$x : $y : _`                 rows (x, y), i != j;
                                                           `$x : $x : _` is its
                                                           nonlinear `Eql`
@@ -29,12 +33,18 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
                                                           separated by the
                                                           pattern, with value
                                                           offset K
+  user_matcher    user      `($a, $b @ #(a + K))`       a statically resolved
+                                                          consumer matcher
+                                                          (`matcher:`,
+                                                          `target_type:`,
+                                                          `constructor:`)
 
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` (a predicate
 from `Egison.Core`'s `PredicateMode`, not a function value), boolean
 combinations of them (`!`, `&&`, `||`, parentheses, e.g.
-`@ (? odd && ! ? prime)`), and `@ #(p + K)` (a value pattern). Predicates are
-supported on set and stream binders. A set
+`@ (? odd && ! ? prime)`), and `@ #K` or `@ #(p + K)` (a value pattern).
+Predicates are supported on set and stream binders, and set binders accept
+value patterns too (literal or against the earlier binder). A set
 selection keeps the original target (PLAN_egison.md: set cons pairs each
 choice with the original target), so `$x : $y : _` may pick the same element
 twice and a repeated value is one element. A `stream` rule searches the
@@ -852,7 +862,7 @@ MULTISET_EQL_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                         var j: Index := 0;
                         while j < count do
                             let right: Int64 := readable[j];
-                            if (j != i) and (left = right) then
+                            if (not (j = i)) and (left = right) then
                                 total := total + (left + right);
                             else
                                 skip;
@@ -868,7 +878,7 @@ MULTISET_EQL_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
                         var j: Index := 0;
                         while j < count do
                             let right: Int64 := readable[j];
-                            if (j != i) and (left = right) then
+                            if (not (j = i)) and (left = right) then
                                 total := total * 131;
                                 total := total + ((left * 31) + right);
                                 if total >= threshold then
@@ -887,6 +897,17 @@ MULTISET_EQL_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
             end case;
         end if;
 """
+
+# The list-split body: `i` is the length of the left part, and the right part
+# keeps the rest, so the six splits of a five-element list are (0,5) … (5,0)
+# in order. The split depends only on the target's length, so the row is the
+# two lengths; with the target fixed they identify the two parts.
+LIST_SPLITS_BODY = """                let split: Int64 := @embed(Int64, "$1", i);
+                cursor->left := split;
+                cursor->right := @embed(Int64, "$1", cursor->count - i);
+                found := true;
+                cursor->position := i + 1;
+                searching := false;"""
 
 ADJACENT_BODY = """                let left: Int64 := get(cursor->target, i);
                 let right: Int64 := get(cursor->target, i + 1);
@@ -1849,7 +1870,16 @@ def parse_rules(path):
             if not match:
                 die("%s:%d: expected `key: value`" % (path, number))
             key, value = match.group(1), match.group(2).strip()
-            if key not in ("target", "pattern", "strategy", "module", "stride"):
+            if key not in (
+                "target",
+                "pattern",
+                "strategy",
+                "module",
+                "stride",
+                "matcher",
+                "target_type",
+                "constructor",
+            ):
                 die("%s:%d: unknown rule field `%s`" % (path, number, key))
             current[key] = value
             field = key
@@ -1964,9 +1994,10 @@ def parse_predicate_expression(text, rule_name, pattern):
 def parse_binder(text, rule_name, pattern):
     """Parse `$name` and its `@ (...)` decorations.
 
-    Returns `{"name": str, "predicates": [node], "values": [(str, str)]}`.
-    A decoration outside `@ (<predicate expression>)` and `@ #(var + K)` is
-    refused here, so a template only ever sees the v1 vocabulary.
+    Returns `{"name": str, "predicates": [node], "values": [(str, str)]}`,
+    where a literal value pattern has `None` as its variable name. A
+    decoration outside `@ (<predicate expression>)`, `@ #K` and `@ #(var + K)`
+    is refused here, so a template only ever sees the v1 vocabulary.
     """
     text = text.strip()
     match = re.match(r"\$([a-z][a-z0-9_]*)", text)
@@ -2006,9 +2037,15 @@ def parse_binder(text, rule_name, pattern):
             binder["values"].append((value.group(1), value.group(2)))
             rest = rest[value.end():].strip()
             continue
+        literal = re.match(r"@ #([0-9]+)", rest)
+        if literal:
+            binder["values"].append((None, literal.group(1)))
+            rest = rest[literal.end():].strip()
+            continue
         die(
             "rule `%s`: `%s` is not a v1 binder decoration. Supported: "
-            "`@ (<predicate expression>)` and `@ #(x + K)`." % (rule_name, rest)
+            "`@ (<predicate expression)`, `@ #K` and `@ #(x + K)`."
+            % (rule_name, rest)
         )
     return binder
 
@@ -2063,6 +2100,24 @@ def predicate_imports(predicates):
     return "".join(",\n    " + mode for mode in modes) + ",\n    admitPredicate"
 
 
+def join_extension(family, pattern, rule_name):
+    """The refusal for a multiset or set join, or None.
+
+    PLAN_egison.md's E2 collection row records the upstream join examples as
+    candidate fixtures beyond v1's list join, so a rule that names one is
+    refused by name and pointed at that record instead of reading as a
+    vocabulary miss.
+    """
+    if "++" not in pattern:
+        return None
+    return (
+        "rule `%s`: %s join `%s` is an extension beyond v1's list join; its "
+        "candidate fixtures are recorded in "
+        "docs/data/egison/collection-join-candidates.tsv."
+        % (rule_name, family, pattern)
+    )
+
+
 def classify(rule):
     """Map a rule block to (template, parameters) or refuse it."""
     for key in ("target", "pattern", "strategy"):
@@ -2082,14 +2137,43 @@ def classify(rule):
         match = re.fullmatch(r"_ \+\+ \$([a-z][a-z0-9_]*) : #\(\1 \+ ([0-9]+)\) : _", pattern)
         if match:
             return "adjacent_pair", {"offset": match.group(2)}
+        # PLAN_egison.md's E0/E2 exit test: every split of a list, both empty
+        # ends included. A v1 row holds two Int64 values, so the split is
+        # reported as the lengths of its two parts.
+        match = re.fullmatch(
+            r"\$([a-z][a-z0-9_]*) \+\+ \$([a-z][a-z0-9_]*)", pattern
+        )
+        if match:
+            if match.group(1) == match.group(2):
+                die(
+                    "rule `%s`: a list split needs two distinct binders."
+                    % rule["name"]
+                )
+            return "list_splits", {}
         if re.fullmatch(r"_ \+\+ \$[a-z][a-z0-9_]* : _ \+\+ \$[a-z][a-z0-9_]* : _", pattern):
             return "list_pairs", {}
+        # PLAN_egison.md's `31-nonlinear-target-type.egi`: a bound Int64 may
+        # not be a value pattern for the whole list tail, because the tail is
+        # a list. Name that type error instead of a generic vocabulary miss.
+        tail_value = re.fullmatch(
+            r"(?:_ \+\+ )?\$([a-z][a-z0-9_]*) : #\(?([a-z][a-z0-9_]*)\)?",
+            pattern,
+        )
+        if tail_value:
+            die(
+                "rule `%s`: pattern `%s` uses the bound integer `$%s` as a "
+                "value pattern for the entire list tail; the tail is a list, "
+                "not an Int64." % (rule["name"], pattern, tail_value.group(1))
+            )
         die(
             "rule `%s`: list pattern `%s` is not in the v1 vocabulary. "
             "Supported: `_ ++ $x : #(x + K) : _` and "
             "`_ ++ $x : _ ++ $y : _`." % (rule["name"], pattern)
         )
     if target == "multiset":
+        join = join_extension("multiset", pattern, rule["name"])
+        if join is not None:
+            die(join)
         parts = pattern.split(" : ")
         if len(parts) == 3 and parts[2] == "_":
             left = parse_binder(parts[0], rule["name"], pattern)
@@ -2108,6 +2192,14 @@ def classify(rule):
             if left["name"] == right["name"]:
                 return "multiset_pairs", {"eql": True}
             return "multiset_pairs", {}
+        # PLAN_egison.md's `06-target-type-mismatch.egi`: a scalar pattern is
+        # a scalar target, which the multiset matcher cannot decompose.
+        if len(parts) < 2:
+            die(
+                "rule `%s`: pattern `%s` is scalar, but the multiset matcher "
+                "needs a collection target; a scalar target is a type error."
+                % (rule["name"], pattern)
+            )
         die(
             "rule `%s`: multiset pattern `%s` is not in the v1 vocabulary. "
             "Supported: `$x : $y : _` and the nonlinear `$x : $x : _` "
@@ -2127,20 +2219,47 @@ def classify(rule):
             "Supported: `($a, $b) | ($b, $a)`." % (rule["name"], pattern)
         )
     if target == "set":
+        join = join_extension("set", pattern, rule["name"])
+        if join is not None:
+            die(join)
         parts = pattern.split(" : ")
         if len(parts) == 3 and parts[2] == "_":
             left = parse_binder(parts[0], rule["name"], pattern)
             right = parse_binder(parts[1], rule["name"], pattern)
-            if left["values"] or right["values"]:
+            for binder in (left, right):
+                if len(binder["values"]) > 1:
+                    die(
+                        "rule `%s`: binder `$%s` has more than one value "
+                        "pattern; v1 matches one value test per binder."
+                        % (rule["name"], binder["name"])
+                    )
+            if left["values"] and left["values"][0][0] is not None:
+                variable = left["values"][0][0]
                 die(
-                    "rule `%s`: a set binder has no value pattern in v1; the "
-                    "set is enumerated exhaustively." % rule["name"]
+                    "rule `%s`: value pattern on `$%s` refers to `$%s`, but "
+                    "no earlier binder exists; an unbound name is a build-time "
+                    "error." % (rule["name"], left["name"], variable)
                 )
+            if right["values"]:
+                variable = right["values"][0][0]
+                if variable is not None and variable != left["name"]:
+                    die(
+                        "rule `%s`: value pattern on `$%s` refers to `$%s`, "
+                        "which is not an earlier binder; an unbound name is a "
+                        "build-time error. The earlier binder is `$%s`."
+                        % (
+                            rule["name"],
+                            right["name"],
+                            variable,
+                            left["name"],
+                        )
+                    )
             return "set_pairs", {"left": left, "right": right}
         die(
             "rule `%s`: set pattern `%s` is not in the v1 vocabulary. "
             "Supported: `$x : $y : _`, with optional "
-            "`@ (? even|odd|prime)` on either binder." % (rule["name"], pattern)
+            "`@ (? even|odd|prime)`, `@ #K` or `@ #(x + K)` on a binder."
+            % (rule["name"], pattern)
         )
     if target == "stream":
         if pattern.startswith("_ ++ ") and pattern.endswith(" : _"):
@@ -2175,9 +2294,122 @@ def classify(rule):
             "`_ ++ $p : _ ++ $q @ #(p + K) : _`, with optional "
             "`@ (? even|odd|prime)` on either binder." % (rule["name"], pattern)
         )
+    if target == "user":
+        for key in ("matcher", "target_type", "constructor"):
+            if key not in rule:
+                die(
+                    "rule `%s`: a user-matcher rule needs a `%s` field."
+                    % (rule["name"], key)
+                )
+        matcher = rule["matcher"]
+        if not re.fullmatch(
+            r"[A-Z][A-Za-z0-9]*(\.[A-Z][A-Za-z0-9]*)+", matcher
+        ):
+            die(
+                "rule `%s`: matcher module `%s` is not a PascalCase Austral "
+                "module name." % (rule["name"], matcher)
+            )
+        target_type = rule["target_type"]
+        if not re.fullmatch(r"[A-Z][A-Za-z0-9]*", target_type):
+            die(
+                "rule `%s`: target type `%s` is not a PascalCase type name."
+                % (rule["name"], target_type)
+            )
+        constructor_text = re.sub(r"\s+", " ", rule["constructor"]).strip()
+        constructor = re.fullmatch(
+            r"([a-z][a-z0-9_]*)\(([a-z][a-z0-9_]*), ([a-z][a-z0-9_]*)\)",
+            constructor_text,
+        )
+        if constructor is None:
+            die(
+                "rule `%s`: constructor `%s` is not in the user-matcher "
+                "vocabulary (only `pair(child, child)`)."
+                % (rule["name"], constructor_text)
+            )
+        constructor_name, left_child, right_child = constructor.groups()
+        if constructor_name != "pair":
+            die(
+                "rule `%s`: constructor `%s` is not supported by the v1 user "
+                "matcher template (only `pair`)."
+                % (rule["name"], constructor_name)
+            )
+        child_matchers = {"something", "eql"}
+        for child in (left_child, right_child):
+            if child not in child_matchers:
+                die(
+                    "rule `%s`: child matcher `%s` is not in the v1 vocabulary "
+                    "(%s)." % (rule["name"], child, ", ".join(sorted(child_matchers)))
+                )
+        binding = re.fullmatch(r"\((.+), (.+)\)", pattern)
+        if binding is None:
+            die(
+                "rule `%s`: user-matcher pattern `%s` is not in the v1 "
+                "vocabulary. Supported: `($x, $y)` with optional `@ #K`, "
+                "`@ #(x + K)` on the `eql` child binders."
+                % (rule["name"], pattern)
+            )
+        left = parse_binder(binding.group(1), rule["name"], pattern)
+        right = parse_binder(binding.group(2), rule["name"], pattern)
+        for binder, child in ((left, left_child), (right, right_child)):
+            if binder["predicates"]:
+                die(
+                    "rule `%s`: predicate patterns are not supported on the "
+                    "user-matcher template." % rule["name"]
+                )
+            if len(binder["values"]) > 1:
+                die(
+                    "rule `%s`: binder `$%s` has more than one value pattern; "
+                    "the user-matcher template matches one value test per "
+                    "binder." % (rule["name"], binder["name"])
+                )
+            if binder["values"] and child != "eql":
+                die(
+                    "rule `%s`: binder `$%s` has a value pattern, but its "
+                    "child matcher is `%s`; a value test needs an `eql` child "
+                    "matcher." % (rule["name"], binder["name"], child)
+                )
+        if left["name"] == right["name"]:
+            die(
+                "rule `%s`: pattern `%s` repeats binder `$%s`; the user-matcher "
+                "template needs two distinct binders."
+                % (rule["name"], pattern, left["name"])
+            )
+        left_offset = None
+        if left["values"]:
+            variable, offset = left["values"][0]
+            if variable is not None:
+                die(
+                    "rule `%s`: value pattern on `$%s` refers to `$%s`, but "
+                    "no earlier binder exists; an unbound name is a build-time "
+                    "error."
+                    % (rule["name"], left["name"], variable)
+                )
+            left_offset = offset
+        right_variable = None
+        right_offset = None
+        if right["values"]:
+            variable, offset = right["values"][0]
+            if variable is not None and variable != left["name"]:
+                die(
+                    "rule `%s`: value pattern on `$%s` refers to `$%s`, "
+                    "which is not an earlier binder; an unbound name is a "
+                    "build-time error. The earlier binder is `$%s`."
+                    % (rule["name"], right["name"], variable, left["name"])
+                )
+            right_variable = variable
+            right_offset = offset
+        return "user_matcher", {
+            "matcher": matcher,
+            "target_type": target_type,
+            "left": left,
+            "right": right,
+            "left_offset": left_offset,
+            "right_variable": right_variable,
+            "right_offset": right_offset,
+        }
     die(
         "rule `%s`: target `%s` is not in the v1 vocabulary "
-        "(list, multiset, pair, set, stream)" % (rule["name"], target)
+        "(list, multiset, pair, set, stream, user)" % (rule["name"], target)
     )
 
 
@@ -2281,6 +2513,8 @@ def render(rule):
         return render_set(rule, module, header, params)
     if template == "stream_adjacent":
         return render_stream_adjacent(rule, module, header, params)
+    if template == "user_matcher":
+        return render_user_matcher(rule, module, header, params)
     if template == "unordered_pair":
         ownership = (
             "The target is the pair `(firstValue, secondValue)`, so the cursor "
@@ -2308,6 +2542,10 @@ def render(rule):
         "It owns the target and releases it in `finish`; every step advances "
         "`position` past the matched head, so overlapping matches are reported."
         if template == "adjacent_pair"
+        else "It owns the target and releases it in `finish`; a row is one "
+        "split of the list, reported as the lengths of its two parts, and the "
+        "splits run from the empty left part to the empty right part."
+        if template == "list_splits"
         else "A nonlinear multiset pattern repeats one binder name, so the two "
         "occurrences must hold equal values (`Eql`). The cursor owns the target "
         "and releases it in `finish`."
@@ -2328,6 +2566,9 @@ def render(rule):
             "            skip;\n"
             "        end if;\n"
         )
+    elif template == "list_splits":
+        body = LIST_SPLITS_BODY
+        bound = "i > cursor->count"
     elif template == "multiset_pairs":
         body = MULTISET_EQL_BODY if params.get("eql") else MULTISET_BODY
         bound = "cursor->count = 0"
@@ -2449,10 +2690,30 @@ def render_set(rule, module, header, params):
     left = params["left"]
     right = params["right"]
     predicates = left["predicates"] + right["predicates"]
+
+    def combine_conditions(*parts):
+        parts = [part for part in parts if part and part != "true"]
+        if not parts:
+            return "true"
+        if len(parts) == 1:
+            return parts[0]
+        return " and ".join("(%s)" % part for part in parts)
+
     conditions = {}
-    for binder, index in ((left, "i"), (right, "j")):
-        call = predicate_call(binder["predicates"], "get(cursor->reps, %s)" % index)
-        conditions[index] = call if call else "true"
+    for binder, index, other in (
+        (left, "i", None),
+        (right, "j", "get(cursor->reps, i)"),
+    ):
+        candidate = "get(cursor->reps, %s)" % index
+        predicate = predicate_call(binder["predicates"], candidate)
+        value_test = "true"
+        if binder["values"]:
+            variable, offset = binder["values"][0]
+            if variable is None:
+                value_test = "%s = %s" % (candidate, offset)
+            else:
+                value_test = "%s = (%s + %s)" % (candidate, other, offset)
+        conditions[index] = combine_conditions(predicate, value_test)
     # The stream carries no buffer, so its first-occurrence test and predicates
     # are stated over the computed values; the indices are in scope as
     # `leftIndex`/`rightIndex` in both orderings the impl emits.
@@ -2467,8 +2728,16 @@ def render_set(rule, module, header, params):
             % index
         )
         call = predicate_call(binder["predicates"], value)
+        if binder["values"]:
+            variable, offset = binder["values"][0]
+            if variable is None:
+                value_test = "%s = %s" % (value, offset)
+            else:
+                value_test = "%s = (left + %s)" % (value, offset)
+            call = combine_conditions(call, value_test)
         if call:
-            stream_conditions[index] = "(%s) and %s" % (representative, call)
+            rendered = "(%s)" % call if binder["values"] else call
+            stream_conditions[index] = "(%s) and %s" % (representative, rendered)
             ascending_stream_conditions[index] = call
         else:
             stream_conditions[index] = representative
@@ -2511,6 +2780,7 @@ def render_set(rule, module, header, params):
             .replace("get(cursor->reps, i)", "left")
             .replace("cursor->", "c."),
             right_condition=conditions["j"]
+            .replace("get(cursor->reps, i)", "left")
             .replace("get(cursor->reps, j)", "right")
             .replace("cursor->", "c."),
         ),
@@ -2553,6 +2823,200 @@ def render_set(rule, module, header, params):
         pragma="pragma Unsafe_Module;\n\n",
         memory_import="import Austral.Memory (Address, Pointer);\n",
         address_import=",\n    addressOf",
+    )
+    return header + interface, header + body
+
+
+USER_MATCHER_IMPL = """import Egison.Core (
+    Pair,
+    PairOf,
+    Verdict,
+    Found,
+    Done,
+    FoldMode,
+    SearchStrategy,
+    DepthFirst,
+    SumOf,
+    ChecksumOf,
+    reduceValues
+);
+import {matcher} (
+    {target_type},
+    decompositionCount,
+    decompositionLeft,
+    decompositionRight,
+    finishTarget
+);
+
+module body Egison.Rules.{module} is
+    record Cursor: Linear is
+        target: {target_type};
+        phase: Index;
+        strategy: SearchStrategy;
+        left: Int64;
+        right: Int64;
+    end;
+
+    function start(target: {target_type}): Cursor is
+        return startWith(target, DepthFirst());
+    end;
+
+    function startWith(target: {target_type}, strategy: SearchStrategy): Cursor is
+        return Cursor(
+            target => target,
+            phase => 0,
+            strategy => strategy,
+            left => 0 : Int64,
+            right => 0 : Int64
+        );
+    end;
+
+    generic [R: Region]
+    function advanceRow(cursor: &![Cursor, R]): Bool is
+        var found: Bool := false;
+        var searching: Bool := true;
+        while searching do
+            let phase: Index := cursor->phase;
+            if phase >= decompositionCount(cursor->target) then
+                searching := false;
+            else
+                let leftValue: Int64 := decompositionLeft(cursor->target, phase);
+                let rightValue: Int64 := decompositionRight(cursor->target, phase);
+                cursor->phase := phase + 1;
+                if ({condition}) then
+                    cursor->left := leftValue;
+                    cursor->right := rightValue;
+                    found := true;
+                    searching := false;
+                else
+                    skip;
+                end if;
+            end if;
+        end while;
+        return found;
+    end;
+
+    generic [R: Region]
+    function advance(cursor: &![Cursor, R]): Verdict is
+        if advanceRow(&~cursor) then
+            return Found(left => cursor->left, right => cursor->right);
+        end if;
+        return Done();
+    end;
+
+    generic [R: Region]
+    function rowLeft(cursor: &![Cursor, R]): Int64 is
+        return cursor->left;
+    end;
+
+    generic [R: Region]
+    function rowRight(cursor: &![Cursor, R]): Int64 is
+        return cursor->right;
+    end;
+
+    function finish(cursor: Cursor): Unit is
+        let {{ target: {target_type}, phase: Index, strategy: SearchStrategy, left: Int64, right: Int64 }} := cursor;
+        finishTarget(target);
+        return nil;
+    end;
+
+    function firstRow(target: {target_type}): Option[Pair] is
+        return firstRowWith(target, DepthFirst());
+    end;
+
+    function firstRowWith(target: {target_type}, strategy: SearchStrategy): Option[Pair] is
+        var cursor: Cursor := startWith(target, strategy);
+        let step: Verdict := advance(&!cursor);
+        var answer: Option[Pair] := None();
+        case step of
+            when Found(left: Int64, right: Int64) do
+                answer := Some(value => PairOf(left => left, right => right));
+            when Done do
+                skip;
+            when Limit(code: Int64) do
+                skip;
+        end case;
+        finish(cursor);
+        return answer;
+    end;
+
+    function foldCursor(cursor: Cursor, mode: FoldMode): Int64 is
+        var c: Cursor := cursor;
+        var total: Int64 := 0;
+        while advanceRow(&!c) do
+            let row: Int64 := reduceValues(mode, c.left, c.right);
+            case mode of
+                when SumOf do
+                    total := total + row;
+                when ChecksumOf do
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + row;
+                    total := total - ((total / 1000000007) * 1000000007);
+            end case;
+        end while;
+        finish(c);
+        return total;
+    end;
+
+    function foldRows(target: {target_type}, mode: FoldMode): Int64 is
+        return foldRowsWith(target, DepthFirst(), mode);
+    end;
+
+    function foldRowsWith(target: {target_type}, strategy: SearchStrategy, mode: FoldMode): Int64 is
+        return foldCursor(startWith(target, strategy), mode);
+    end;
+end module body.
+"""
+
+
+def render_user_matcher(rule, module, header, params):
+    """The `user_matcher` template: a statically resolved consumer matcher.
+
+    The rule names the consumer's Austral matcher module, its target type and
+    the constructor with its child matcher types. The generated module never
+    knows how the matcher decomposes its target: it calls the matcher module's
+    indexed decomposition functions, applies the pattern's value test, and
+    keeps the resumable index itself, so a domain matcher stays out of the
+    central template vocabulary.
+    """
+    target_type = params["target_type"]
+    parts = []
+    if params["left_offset"] is not None:
+        parts.append("leftValue = %s" % params["left_offset"])
+    if params["right_offset"] is not None:
+        if params["right_variable"] is None:
+            parts.append("rightValue = %s" % params["right_offset"])
+        else:
+            parts.append(
+                "rightValue = (leftValue + %s)" % params["right_offset"]
+            )
+    condition = " and ".join(parts) if parts else "true"
+    interface = INTERFACE.format(
+        module=module,
+        rule=rule["name"],
+        ownership=(
+            "It delegates decomposition enumeration to the statically resolved "
+            "matcher `%s`; the cursor owns the matcher target and releases it "
+            "in `finish`." % params["matcher"]
+        ),
+        producer_import="import %s (%s);" % (params["matcher"], target_type),
+        producer_signatures="",
+        producer_fold_signature="",
+        stream_signatures="",
+        finish_keeping_signature="",
+        rewind_signature="",
+        row_output_signature="",
+        open_signature="function start(target: %s): Cursor;" % target_type,
+        with_args="target: %s" % target_type,
+        first_args="target: %s" % target_type,
+        fold_args="target: %s" % target_type,
+    )
+    body = USER_MATCHER_IMPL.format(
+        module=module,
+        matcher=params["matcher"],
+        target_type=target_type,
+        condition=condition,
     )
     return header + interface, header + body
 
@@ -2616,7 +3080,7 @@ MULTISET_EQL_BODY = """                var outer: Index := cursor->outer;
                 var innerIndex: Index := cursor->inner;
                 var found: Bool := false;
                 while (not found) and (outer < cursor->count) do
-                    if (outer != innerIndex) and (get(cursor->target, outer) = get(cursor->target, innerIndex)) then
+                    if (not (outer = innerIndex)) and (get(cursor->target, outer) = get(cursor->target, innerIndex)) then
                         let value: Int64 := get(cursor->target, outer);
                         cursor->left := value;
                         cursor->right := value;
@@ -2717,6 +3181,67 @@ MULTISET_BODY = """                var k: Index := cursor->position;
                 end if;"""
 
 
+NEGATIVE_FIXTURES = (
+    (
+        "scalar-target-for-multiset",
+        "rule scalar_multiset\n  target: multiset\n  pattern: $x\n  strategy: dfs\n",
+        ("is scalar", "multiset matcher", "type error"),
+    ),
+    (
+        "bound-integer-list-tail-value-pattern",
+        "rule tail_value\n  target: list\n  pattern: _ ++ $x : #x\n  strategy: dfs\n",
+        ("value pattern for the entire list tail", "not an Int64"),
+    ),
+    (
+        "unbound-set-value-pattern",
+        "rule set_unbound\n  target: set\n  pattern: $x : $y @ #(z + 1) : _\n  strategy: dfs\n",
+        ("unbound name", "build-time error"),
+    ),
+    (
+        "multiset-join-beyond-v1",
+        "rule multiset_join\n  target: multiset\n  pattern: $xs ++ $ys\n  strategy: dfs\n",
+        ("multiset join", "beyond v1", "collection-join-candidates.tsv"),
+    ),
+    (
+        "set-join-beyond-v1",
+        "rule set_join\n  target: set\n  pattern: $xs ++ $ys\n  strategy: dfs\n",
+        ("set join", "beyond v1", "collection-join-candidates.tsv"),
+    ),
+    (
+        "user-value-pattern-needs-eql-child",
+        "rule user_value\n  target: user\n  matcher: Example.UserPairMatcher\n  target_type: MatcherTarget\n  constructor: pair(something, eql)\n  pattern: ($a @ #1, $b)\n  strategy: dfs\n",
+        ("value pattern", "eql", "child matcher"),
+    ),
+)
+
+
+def selftest():
+    """Require each E2 negative fixture to fail at generation time."""
+    failures = 0
+    for name, rule_text, expected in NEGATIVE_FIXTURES:
+        with tempfile.TemporaryDirectory(prefix="egison-gen-selftest-") as scratch:
+            rules_path = os.path.join(scratch, "rules.egison")
+            with open(rules_path, "w", encoding="utf-8") as handle:
+                handle.write(rule_text)
+            result = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--rules", rules_path,
+                 "--out", os.path.join(scratch, "out")],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            error = result.stderr.decode("utf-8", "replace")
+            missing = [text for text in expected if text not in error]
+            if result.returncode != 1 or missing:
+                print(
+                    "FAIL egison-gen selftest %s: exit %d, missing %s (%s)"
+                    % (name, result.returncode, missing, error.strip())
+                )
+                failures += 1
+            else:
+                print("ok   egison-gen selftest %s refused" % name)
+    return 1 if failures else 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rules", default=DEFAULT_RULES)
@@ -2726,7 +3251,14 @@ def main(argv):
         action="store_true",
         help="regenerate into a scratch dir and fail if the tree differs",
     )
+    parser.add_argument(
+        "--selftest",
+        action="store_true",
+        help="require the E2 negative fixtures to fail at generation time",
+    )
     args = parser.parse_args(argv)
+    if args.selftest:
+        return selftest()
     rules = parse_rules(args.rules)
     seen = set()
     rendered = []

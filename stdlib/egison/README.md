@@ -42,21 +42,40 @@ python3 scripts/egison-gen --check  # fail if they would change
 ```
 
 A rule names one of the v1 templates (`adjacent_pair`, `list_pairs`,
-`multiset_pairs`, `unordered_pair`, `set_pairs`, `stream_adjacent`). A stream
+`multiset_pairs`, `unordered_pair`, `set_pairs`, `stream_adjacent`,
+`user_matcher`). A stream
 rule also declares the series stride its value pattern assumes (`stride:`), so
 `twin_prime` (adjacent, `stride` = offset) and `sexy_prime` (three cells apart,
 `stride: 2` for offset 6) share one template. A pattern outside that vocabulary
-is a build-time refusal. The generated module's header
+is a build-time refusal. Two E2 negative fixtures are pinned this way: a
+scalar pattern under the multiset matcher (the plan's
+`06-target-type-mismatch.egi`) and a bound integer used as a value pattern
+for the whole list tail (`31-nonlinear-target-type.egi`). The generator's
+`--selftest` flag requires both refusals, and `scripts/egison-conformance`
+runs it before the JIT cases. The generated module's header
 records the source rule, target kind, pattern and strategy so a compiled
 artifact says what it is.
 
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` — a predicate
-pattern — and `@ #(p + K)` — a value pattern. The predicate is a typed
+pattern — and `@ #K` or `@ #(p + K)` — a value pattern. The predicate is a typed
 `PredicateMode` union in `Egison.Core`, not a function value, because a called
 `Fn` parameter is not resolvable on the JIT. A predicate expression can
 combine the atoms with `!`, `&&`, `||` and parentheses, in that precedence
 order, e.g. `@ (? odd && ! ? prime)`. v1 supports predicates on set and stream
-binders.
+binders, and set value matching on both set binders: a literal `@ #K` or a
+test against the earlier binding `@ #(x + K)` (`set_value_pairs` fixture).
+
+A `user_matcher` rule resolves a consumer-defined Austral matcher statically:
+fields `matcher:`, `target_type:` and `constructor:` name the module, its
+target type and the constructor with its child matcher types (e.g.
+`pair(eql, eql)`). The matcher module exports `decompositionCount`,
+`decompositionLeft`, `decompositionRight` and `finishTarget`; the generated
+cursor keeps the resumable decomposition index, calls those functions, and
+applies the pattern's nested value test on an `eql` child. The fixtures
+`user_pair_adjacent`, `user_pair_free` and `user_pair_filter_first` use
+`Example.UserPairMatcher` (in `examples/egison`) with patterns
+`($a, $b @ #(a + 1))`, `($a, $b)` and `($a @ #2, $b)`. A value test on a
+non-`eql` child is a build-time refusal.
 
 ## API (per generated rule module)
 
@@ -211,7 +230,10 @@ never reports `Done`, so the caller bounds demand by row count exactly as for
 
 ## v1 vocabulary and limits
 
-Supported: list `cons`/`join`-shaped splits (`_ ++ p : rest`), adjacent
+Supported: list `cons`/`join`-shaped splits (`_ ++ p : rest`), every split of
+a list as the lengths of its two parts (`$xs ++ $ys`, fixture rule
+`list_splits`: a five-element list gives the six splits `(0, 5)` … `(5, 0)`),
+adjacent
 equality-by-offset (`#(p + 2)`), multiset `cons` over occurrences (including
 the nonlinear `Multiset Eql` pattern `$x : $x : _`, where a repeated binder
 name requires equal values: `[7, 8, 7]` gives `(7, 7)` twice, fixture rule
@@ -219,7 +241,10 @@ name requires equal values: `[7, 8, 7]` gives `(7, 7)` twice, fixture rule
 pair with a consumer-defined child matcher (`FilterMode`), the set matcher and
 the predicate patterns `(? even)`, `(? odd)`, `(? prime)` on set and stream
 binders, including the follow-up operators `!`, `&&` and `||` over those atoms
-(fixture rule `set_logic_pairs`).
+(fixture rule `set_logic_pairs`), and set value matching (`@ #K` and
+`@ #(x + K)` on set binders, fixture rule `set_value_pairs`), and the
+consumer-defined `Example.UserPairMatcher` fixtures (`user_pair_adjacent`,
+`user_pair_free`, `user_pair_filter_first`).
 
 A set is unordered and multiplicity-insensitive: a repeated value is one
 element, rows are ordered by each selected value's first occurrence, and a
@@ -228,9 +253,12 @@ selection keeps the original set — the plan's set-cons rule — so
 That is what separates it from the multiset matcher, whose `cons` removes one
 occurrence and whose pairs are `i != j`.
 
-Not in v1: nonlinear patterns beyond the multiset equality fixture,
-user-written matcher values at runtime, and non-`Int64` elements. Those are
-the plan's later vocabulary. Unbounded input exists as the arithmetic series (`startStream`),
+Not in v1: multiset join and set join, nonlinear patterns beyond the multiset
+equality fixture, user-written matcher values at runtime, and non-`Int64`
+elements. Those are the plan's later vocabulary. The two joins keep their
+upstream examples as candidates in
+`docs/data/egison/collection-join-candidates.tsv`, checked for the join law by
+`scripts/egison-conformance`; a rule that asks for one is refused by name. Unbounded input exists as the arithmetic series (`startStream`),
 because a general infinite stream would need a generator function value.
 
 ## Backend status (measured 2026-12-07)
@@ -266,7 +294,10 @@ the example runners do exactly that.
 `scripts/egison-conformance` computes the expected ordered results in Python
 for every target of length 0–5 over `{0,1,2}` and compares them with the
 checksums returned by separate JIT processes (one per rule module). It also
-covers BFS order for all ten rules, the nonlinear `Multiset Eql` fixture,
+covers BFS order for all rules, the nonlinear `Multiset Eql` fixture,
+the consumer-defined `Example.UserPairMatcher` fixtures (free bindings on
+`(1, 1)` keep both orientations; a first-child `#2` filter on `(1, 2)` keeps
+only `(2, 1)`),
 resumed matching, first-result, no-match, overlapping
 rows, duplicate values (including `[1, 1, 2]` as the set `{1, 2}`), predicate
 patterns on the set matcher, producer hand-off, resuming a producer across two

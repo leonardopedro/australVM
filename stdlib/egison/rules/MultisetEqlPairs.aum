@@ -126,7 +126,7 @@ module body Egison.Rules.MultisetEqlPairs is
                 var innerIndex: Index := cursor->inner;
                 var found: Bool := false;
                 while (not found) and (outer < cursor->count) do
-                    if (outer != innerIndex) and (get(cursor->target, outer) = get(cursor->target, innerIndex)) then
+                    if (not (outer = innerIndex)) and (get(cursor->target, outer) = get(cursor->target, innerIndex)) then
                         let value: Int64 := get(cursor->target, outer);
                         cursor->left := value;
                         cursor->right := value;
@@ -238,7 +238,7 @@ module body Egison.Rules.MultisetEqlPairs is
                         var j: Index := 0;
                         while j < count do
                             let right: Int64 := readable[j];
-                            if (j != i) and (left = right) then
+                            if (not (j = i)) and (left = right) then
                                 total := total + (left + right);
                             else
                                 skip;
@@ -254,7 +254,7 @@ module body Egison.Rules.MultisetEqlPairs is
                         var j: Index := 0;
                         while j < count do
                             let right: Int64 := readable[j];
-                            if (j != i) and (left = right) then
+                            if (not (j = i)) and (left = right) then
                                 total := total * 131;
                                 total := total + ((left * 31) + right);
                                 if total >= threshold then

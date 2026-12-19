@@ -11,8 +11,12 @@ line and still returns `Int64`).
 | --- | --- | --- |
 | `AdjacentRunner` | `AdjacentPair` | exhaustive length 0–5 checksum, BFS, resumed matching, first result, no match, producer hand-off |
 | `ListPairsRunner` | `ListPairs` | exhaustive `i < j` pairs, breadth-first order, a BFS prefix closed mid-frontier, producer hand-off, and fair/lexicographic prefixes over an unbounded series |
+| `ListSplitsRunner` | `ListSplits` | E0/E2's every-split exit test: a five-element list yields six splits `(0,5)` … `(5,0)`, BFS equality, a resumed walk, the first split, and the six-row count |
 | `MultisetRunner` | `MultisetPairs` | exhaustive ordered occurrence pairs, breadth-first order, duplicate values, producer hand-off |
 | `UnorderedRunner` | `UnorderedPair` | both orientations for every pair, with each child-matcher mode, BFS |
+| `UserPairRunner` | `UserPairAdjacent` | a consumer-defined matcher (`UserPairMatcher`: target type `MatcherTarget`, constructor `pair(eql, eql)`, two decompositions) with the nested value test `$b @ #(a + 1)`, BFS equality |
+| `UserPairFreeRunner` | `UserPairFree` | the same consumer matcher with two free bindings: on `(1, 1)` both orientations survive, so the row appears twice |
+| `UserPairFilterRunner` | `UserPairFilterFirst` | the same consumer matcher with a literal first-child value test: on `(1, 2)` only `(2, 1)` survives |
 | `SetRunner` | `SetPairs` | the set matcher: ordered pairs over the distinct values, `[1,1,2]` as `{1,2}`, BFS, producer hand-off |
 | `SetEvenRunner` | `SetEvenPairs` | `(? even)` on both set binders, BFS equality |
 | `TwinPrimeRunner` | `TwinPrime` | the nine-row twin-prime prefix over `3, 5, 7, …` under both strategies, its reach, the stride-1 `Limit(1)`, and the plan's first-50 prefix with its demand and allocation counts |
@@ -28,9 +32,9 @@ Run everything with:
 examples/egison/run.sh
 ```
 
-That typechecks all eight rules together, typechecks the minimal entry, and
+That typechecks all fifteen rules together, typechecks the minimal entry, and
 then runs `scripts/egison-conformance`, which computes the ordered results in
-Python and compares them with the checksums from ten separate JIT processes,
+Python and compares them with the checksums from fifteen separate JIT processes,
 then replays the editor goldens in one more.
 
 The two Fock consumers are the E4 port of B9b's Haskell functions. The
