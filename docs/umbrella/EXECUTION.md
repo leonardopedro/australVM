@@ -6340,11 +6340,39 @@ unprivileged user namespaces refuses (`LFI-7003`) rather than running
 unconfined.
 
 Measured (2026-12-19, host aarch64): `cargo test --offline --test
-cps_worker_image` → **26 passed** (the new cases: the confined image run
-returns `entry=main x0=42` and `sandbox=os`; a granted `--cap-root` capability
+cps_worker_image` → **27 passed** (the new cases: the confined image run
+returns `entry=main x0=42` and `sandbox=os`; the same image passed as
+`/dev/fd/<memfd>` also runs; a granted `--cap-root` capability
 read still returns `x0=11` inside the sandbox); `cargo test --offline --test
 isolation` → **7 passed** (the new case runs the L7 handoff through
 `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`); `--lib -- sandbox::tests` → **3 passed**.
 **Limit:** the OS sandbox is opt-in; its empty network namespace has no
 reachable endpoint, so guest network verbs are unavailable under it; optional
 VM/hypervisor wrapping and wrapping legacy native workers remain open.
+
+## U27 — native aarch64 runner in the nightly umbrella matrix (2026-12-19)
+
+`nightly-gate.yml`'s `umbrella-fast-lanes` job now uses a matrix
+(`ubuntu-latest`, `ubuntu-24.04-arm`) with one shared job definition, so the
+same `cli`/`build`/`abi`/`capability`/`e2e`/`package`/`isolated` lanes run
+natively on x86_64 and aarch64. This is the CI runner-matrix wiring, not a
+hosted run: no hosted run of the aarch64 leg has been observed from this
+checkout, so U27 remains `implemented with gaps` until both legs are recorded
+green.
+
+**Measured locally (2026-12-19, host aarch64):**
+
+- `LD_LIBRARY_PATH="$PWD/safestos/cranelift/target/release" python3
+  scripts/test-umbrella --lane e2e --strict` → **2 passed** (`E2E01` 8.3 s,
+  `FS09` 42.1 s), exit 0.
+- `--lane cli --lane capability --lane package --lane isolated --strict` →
+  **5 passed** (`HAR01` 0.8 s, `HAR03` 0.5 s, `HAR02` 39.4 s, `PKG05` 252.1 s,
+  `ISO01` 57.1 s), exit 0.
+- `--lane build --lane abi --strict` → **31 selected, 31 pass, 0 fail, 0 gap**,
+  exit 0 (4,523,428 ms case time; slowest cases `SUITE_CAPSTD` 1,066,254 ms and
+  `SUITE_SCALAR_ABI` 1,052,643 ms). All seven lanes therefore passed locally on
+  `aarch64`.
+
+**Limit:** the workflow YAML was syntax-checked only; the hosted
+`ubuntu-24.04-arm` runner and its Nix cache build were not exercised here, and
+no `x86_64` lane result was measured.
