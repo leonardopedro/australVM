@@ -85,6 +85,17 @@ module Egison.Rules.ListPairs is
     """
     generic [R: Region]
     function advanceRow(cursor: &![Cursor, R]): Bool;
+    record Row: Free is
+        left: Int64;
+        right: Int64;
+    end;
+
+    """
+    Advance to the next row and write its two values into `row`, saving the
+    two accessor calls per row. Returns `true`, or `false` at the end.
+    """
+    generic [R1: Region, R2: Region]
+    function advanceRowInto(cursor: &![Cursor, R1], row: &![Row, R2]): Bool;
 
     generic [R: Region]
     function rowLeft(cursor: &![Cursor, R]): Int64;

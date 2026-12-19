@@ -37,6 +37,11 @@ import Egison.Producer (
 );
 
 module body Egison.Rules.ListPairs is
+    record Row: Free is
+        left: Int64;
+        right: Int64;
+    end;
+
     record Cursor: Linear is
         target: Target;
         count: Index;
@@ -126,6 +131,61 @@ module body Egison.Rules.ListPairs is
         end if;
         cursor->left := left;
         cursor->right := right;
+        return true;
+    end;
+
+    generic [R1: Region, R2: Region]
+    function advanceRowInto(cursor: &![Cursor, R1], row: &![Row, R2]): Bool is
+        if cursor->breadth then
+            var i: Index := cursor->position;
+            var span: Index := cursor->inner;
+            if span = 0 then
+                span := 1 : Index;
+            else
+                skip;
+            end if;
+            let readable: Pointer[Int64] := cursor->base;
+            while (i + span) < cursor->count do
+                let left: Int64 := readable[i];
+                let right: Int64 := readable[i + span];
+                var next: Index := i + 1;
+                var nextSpan: Index := span;
+                if (next + nextSpan) >= cursor->count then
+                    next := 0 : Index;
+                    nextSpan := span + 1;
+                else
+                    skip;
+                end if;
+                cursor->position := next;
+                cursor->inner := nextSpan;
+                row->left := left;
+                row->right := right;
+                return true;
+            end while;
+            cursor->position := cursor->count;
+            return false;
+        else
+            skip;
+        end if;
+        var i: Index := cursor->position;
+        if (i + 2) > cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := cursor->base;
+        let left: Int64 := readable[i];
+        let j: Index := cursor->inner;
+        let right: Int64 := readable[j];
+        let nextInner: Index := j + 1;
+        if nextInner >= cursor->count then
+            cursor->position := i + 1;
+            cursor->inner := i + 2;
+        else
+            cursor->position := i;
+            cursor->inner := nextInner;
+        end if;
+        row->left := left;
+        row->right := right;
         return true;
     end;
 
@@ -247,42 +307,46 @@ module body Egison.Rules.ListPairs is
             let readable: Pointer[Int64] := c.base;
             var count: Index := c.count;
             var i: Index := c.position;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < count do
                 let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            while (i + 2) <= count do
-                let left: Int64 := readable[i];
-                var j: Index := i + 1;
-                while j < count do
-                    let right: Int64 := readable[j];
-                    case mode of
-                        when SumOf do
+            case mode of
+                when SumOf do
+                    while (i + 2) <= count do
+                        let left: Int64 := readable[i];
+                        var j: Index := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
                             total := total + (left + right);
-                        when ChecksumOf do
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
+                when ChecksumOf do
+                    while (i + 2) <= count do
+                        let left: Int64 := readable[i];
+                        var j: Index := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
                             total := total * 131;
                             total := total + ((left * 31) + right);
-                            if (not small) or (total > 5000000000000000) then
+                            if total >= threshold then
                                 total := total - ((total / 1000000007) * 1000000007);
                             else
                                 skip;
                             end if;
-                    end case;
-                    j := j + 1;
-                end while;
-                i := i + 1;
-            end while;
-            case mode of
-                when SumOf do
-                    skip;
-                when ChecksumOf do
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;

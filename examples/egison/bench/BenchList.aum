@@ -22,6 +22,8 @@ import Egison.Rules.ListPairs (
     Cursor,
     start,
     advanceRow,
+    advanceRowInto,
+    Row,
     rowLeft,
     rowRight,
     finish,
@@ -76,9 +78,10 @@ module body Example.EgisonBenchList is
         var cursor: Cursor := start(ascending(count), count);
         var answer: Int64 := 0 - 1;
         var running: Bool := true;
-        while running and advanceRow(&!cursor) do
-            let left: Int64 := rowLeft(&!cursor);
-            let right: Int64 := rowRight(&!cursor);
+        var row: Row := Row(left => 0 : Int64, right => 0 : Int64);
+        while running and advanceRowInto(&!cursor, &!row) do
+            let left: Int64 := row.left;
+            let right: Int64 := row.right;
             if (left + right) = goal then
                 answer := (left * 31) + right;
                 running := false;

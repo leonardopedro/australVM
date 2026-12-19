@@ -230,57 +230,75 @@ module body Egison.Rules.SetPairs is
                 end case;
             end while;
         else
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.reps));
             var reps: Index := c.repCount;
             var i: Index := c.position;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < reps do
-                let value: Int64 := get(c.reps, check);
+                let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            while i < reps do
-                let left: Int64 := get(c.reps, i);
-                if true then
-                    var j: Index := 0;
-                    if i = c.position then
-                        j := c.inner;
-                    else
-                        skip;
-                    end if;
-                    while j < reps do
-                        let right: Int64 := get(c.reps, j);
+            case mode of
+                when SumOf do
+                    while i < reps do
+                        let left: Int64 := readable[i];
                         if true then
-                            case mode of
-                                when SumOf do
+                            var j: Index := 0;
+                            if i = c.position then
+                                j := c.inner;
+                            else
+                                skip;
+                            end if;
+                            while j < reps do
+                                let right: Int64 := readable[j];
+                                if true then
                                     total := total + (left + right);
-                                when ChecksumOf do
+                                else
+                                    skip;
+                                end if;
+                                j := j + 1;
+                            end while;
+                        else
+                            skip;
+                        end if;
+                        i := i + 1;
+                    end while;
+                when ChecksumOf do
+                    while i < reps do
+                        let left: Int64 := readable[i];
+                        if true then
+                            var j: Index := 0;
+                            if i = c.position then
+                                j := c.inner;
+                            else
+                                skip;
+                            end if;
+                            while j < reps do
+                                let right: Int64 := readable[j];
+                                if true then
                                     total := total * 131;
                                     total := total + ((left * 31) + right);
-                                    if (not small) or (total > 5000000000000000) then
+                                    if total >= threshold then
                                         total := total - ((total / 1000000007) * 1000000007);
                                     else
                                         skip;
                                     end if;
-                            end case;
+                                else
+                                    skip;
+                                end if;
+                                j := j + 1;
+                            end while;
                         else
                             skip;
                         end if;
-                        j := j + 1;
+                        i := i + 1;
                     end while;
-                else
-                    skip;
-                end if;
-                i := i + 1;
-            end while;
-            case mode of
-                when SumOf do
-                    skip;
-                when ChecksumOf do
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;
@@ -480,84 +498,95 @@ module body Egison.Rules.SetPairs is
         rows: Int64,
         mode: FoldMode
     ): Int64 is
-        var cursor: StreamCursor := startStream(seriesFirst, seriesStep, seriesStrategy);
+        let breadth: Bool := isBreadthFirst(seriesStrategy);
         var total: Int64 := 0;
         var collected: Int64 := 0;
-        if cursor.seriesStep > (0 : Int64) then
-            if cursor.breadth then
-                while collected < rows do
-                    let leftIndex: Int64 := cursor.seriesIndex;
-                    let rightIndex: Int64 := cursor.seriesSum - leftIndex;
-                    let left: Int64 := cursor.seriesFirst + (cursor.seriesStep * leftIndex);
-                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                    cursor.seriesReach := cursor.seriesSum;
-                    if leftIndex >= cursor.seriesSum then
-                        cursor.seriesSum := cursor.seriesSum + (1 : Int64);
-                        cursor.seriesIndex := 0 : Int64;
-                    else
-                        cursor.seriesIndex := leftIndex + (1 : Int64);
-                    end if;
-                    case mode of
-                        when SumOf do
+        var sum: Int64 := 0;
+        var i: Int64 := 0;
+        if seriesStep > (0 : Int64) then
+            if breadth then
+                case mode of
+                    when SumOf do
+                        while collected < rows do
+                            let leftIndex: Int64 := i;
+                            let rightIndex: Int64 := sum - i;
+                            let left: Int64 := seriesFirst + (seriesStep * leftIndex);
+                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);
+                            if i >= sum then
+                                sum := sum + (1 : Int64);
+                                i := 0 : Int64;
+                            else
+                                i := i + (1 : Int64);
+                            end if;
                             total := total + (left + right);
-                        when ChecksumOf do
+                            collected := collected + (1 : Int64);
+                        end while;
+                    when ChecksumOf do
+                        while collected < rows do
+                            let leftIndex: Int64 := i;
+                            let rightIndex: Int64 := sum - i;
+                            let left: Int64 := seriesFirst + (seriesStep * leftIndex);
+                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);
+                            if i >= sum then
+                                sum := sum + (1 : Int64);
+                                i := 0 : Int64;
+                            else
+                                i := i + (1 : Int64);
+                            end if;
                             total := (total * 131) + ((left * 31) + right);
                             if total > 5000000000000000 then
                                 total := total - ((total / 1000000007) * 1000000007);
                             else
                                 skip;
                             end if;
-                    end case;
-                    collected := collected + (1 : Int64);
-                end while;
+                            collected := collected + (1 : Int64);
+                        end while;
+                end case;
             else
-                while collected < rows do
-                    let rightIndex: Int64 := cursor.seriesSum;
-                    let left: Int64 := cursor.seriesFirst;
-                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                    if rightIndex > cursor.seriesReach then
-                        cursor.seriesReach := rightIndex;
-                    else
-                        skip;
-                    end if;
-                    cursor.seriesSum := rightIndex + (1 : Int64);
-                    case mode of
-                        when SumOf do
+                case mode of
+                    when SumOf do
+                        while collected < rows do
+                            let rightIndex: Int64 := sum;
+                            let left: Int64 := seriesFirst;
+                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);
+                            sum := rightIndex + (1 : Int64);
                             total := total + (left + right);
-                        when ChecksumOf do
+                            collected := collected + (1 : Int64);
+                        end while;
+                    when ChecksumOf do
+                        while collected < rows do
+                            let rightIndex: Int64 := sum;
+                            let left: Int64 := seriesFirst;
+                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);
+                            sum := rightIndex + (1 : Int64);
                             total := (total * 131) + ((left * 31) + right);
                             if total > 5000000000000000 then
                                 total := total - ((total / 1000000007) * 1000000007);
                             else
                                 skip;
                             end if;
-                    end case;
-                    collected := collected + (1 : Int64);
-                end while;
+                            collected := collected + (1 : Int64);
+                        end while;
+                end case;
             end if;
         else
             while collected < rows do
-                var sum: Int64 := cursor.seriesSum;
-                var i: Int64 := cursor.seriesIndex;
                 var searching: Bool := true;
 
             while searching do
-            if cursor.breadth then
+            if breadth then
                 let leftIndex: Int64 := i;
                 let rightIndex: Int64 := sum - i;
-                let left: Int64 := cursor.seriesFirst + (cursor.seriesStep * leftIndex);
-                let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                cursor.seriesReach := sum;
+                let left: Int64 := seriesFirst + (seriesStep * leftIndex);
+                let right: Int64 := seriesFirst + (seriesStep * rightIndex);
                 if i >= sum then
                     sum := sum + (1 : Int64);
                     i := 0 : Int64;
                 else
                     i := i + (1 : Int64);
                 end if;
-                cursor.seriesSum := sum;
-                cursor.seriesIndex := i;
-                if streamRepresentative(cursor.seriesFirst, cursor.seriesStep, leftIndex) then
-                    if streamRepresentative(cursor.seriesFirst, cursor.seriesStep, rightIndex) then
+                if streamRepresentative(seriesFirst, seriesStep, leftIndex) then
+                    if streamRepresentative(seriesFirst, seriesStep, rightIndex) then
                         case mode of
                             when SumOf do
                                 total := total + (left + right);
@@ -573,19 +602,14 @@ module body Egison.Rules.SetPairs is
                         searching := false;
                     end if;
                 end if;
-                sum := cursor.seriesSum;
-                i := cursor.seriesIndex;
             else
                 let leftIndex: Int64 := 0 : Int64;
-                let rightIndex: Int64 := cursor.seriesSum;
-                let left: Int64 := cursor.seriesFirst + (cursor.seriesStep * leftIndex);
-                let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                if rightIndex > cursor.seriesReach then
-                    cursor.seriesReach := rightIndex;
-                end if;
-                cursor.seriesSum := rightIndex + (1 : Int64);
-                if streamRepresentative(cursor.seriesFirst, cursor.seriesStep, leftIndex) then
-                    if streamRepresentative(cursor.seriesFirst, cursor.seriesStep, rightIndex) then
+                let rightIndex: Int64 := sum;
+                let left: Int64 := seriesFirst + (seriesStep * leftIndex);
+                let right: Int64 := seriesFirst + (seriesStep * rightIndex);
+                sum := rightIndex + (1 : Int64);
+                if streamRepresentative(seriesFirst, seriesStep, leftIndex) then
+                    if streamRepresentative(seriesFirst, seriesStep, rightIndex) then
                         case mode of
                             when SumOf do
                                 total := total + (left + right);
@@ -601,14 +625,11 @@ module body Egison.Rules.SetPairs is
                         searching := false;
                     end if;
                 end if;
-                sum := cursor.seriesSum;
-                i := cursor.seriesIndex;
             end if;
             end while;
 
             end while;
         end if;
-        finishStream(cursor);
         case mode of
             when SumOf do
                 skip;

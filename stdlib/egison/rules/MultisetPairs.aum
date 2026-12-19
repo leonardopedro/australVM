@@ -218,47 +218,66 @@ module body Egison.Rules.MultisetPairs is
         else
             let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.target));
             var count: Index := c.count;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < count do
                 let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            var i: Index := 0;
-            while i < count do
-                let left: Int64 := readable[i];
-                var j: Index := 0;
-                while j < count do
-                    if j /= i then
-                        let right: Int64 := readable[j];
-                        case mode of
-                            when SumOf do
-                                total := total + (left + right);
-                            when ChecksumOf do
-                                total := total * 131;
-                                total := total + ((left * 31) + right);
-                                if (not small) or (total > 5000000000000000) then
-                                    total := total - ((total / 1000000007) * 1000000007);
-                                else
-                                    skip;
-                                end if;
-                        end case;
-                    else
-                        skip;
-                    end if;
-                    j := j + 1;
-                end while;
-                i := i + 1;
-            end while;
             case mode of
                 when SumOf do
-                    skip;
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < i do
+                            let right: Int64 := readable[j];
+                            total := total + (left + right);
+                            j := j + 1;
+                        end while;
+                        j := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            total := total + (left + right);
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                 when ChecksumOf do
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < i do
+                            let right: Int64 := readable[j];
+                            total := total * 131;
+                            total := total + ((left * 31) + right);
+                            if total >= threshold then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        j := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            total := total * 131;
+                            total := total + ((left * 31) + right);
+                            if total >= threshold then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;

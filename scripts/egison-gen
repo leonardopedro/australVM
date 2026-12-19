@@ -28,8 +28,10 @@ scheduled breadth-first through `startWith`/`foldRowsWith`):
                                                           offset K
 
 A binder may carry `@ (? even)`, `@ (? odd)` or `@ (? prime)` (a predicate
-from `Egison.Core`'s `PredicateMode`, not a function value) and `@ #(p + K)`
-(a value pattern). Predicates are supported on set and stream binders. A set
+from `Egison.Core`'s `PredicateMode`, not a function value), boolean
+combinations of them (`!`, `&&`, `||`, parentheses, e.g.
+`@ (? odd && ! ? prime)`), and `@ #(p + K)` (a value pattern). Predicates are
+supported on set and stream binders. A set
 selection keeps the original target (PLAN_egison.md: set cons pairs each
 choice with the original target), so `$x : $y : _` may pick the same element
 twice and a repeated value is one element. A `stream` rule searches the
@@ -120,7 +122,7 @@ module Egison.Rules.{module} is
     """
     generic [R: Region]
     function advanceRow(cursor: &![Cursor, R]): Bool;
-
+{row_output_signature}
     generic [R: Region]
     function rowLeft(cursor: &![Cursor, R]): Int64;
 
@@ -199,7 +201,7 @@ import Egison.Producer (
 );
 
 module body Egison.Rules.{module} is
-    record Cursor: Linear is
+{row_type}    record Cursor: Linear is
         target: Target;
         count: Index;
         position: Index;
@@ -235,7 +237,7 @@ module body Egison.Rules.{module} is
     generic [R: Region]
     function advanceRow(cursor: &![Cursor, R]): Bool is
 {bfs_branch}{dfs_block}    end;
-
+{row_output_impl}
     generic [R: Region]
     function advance(cursor: &![Cursor, R]): Verdict is
         if advanceRow(&~cursor) then
@@ -604,42 +606,46 @@ LIST_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
             let readable: Pointer[Int64] := c.base;
             var count: Index := c.count;
             var i: Index := c.position;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < count do
                 let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            while (i + 2) <= count do
-                let left: Int64 := readable[i];
-                var j: Index := i + 1;
-                while j < count do
-                    let right: Int64 := readable[j];
-                    case mode of
-                        when SumOf do
+            case mode of
+                when SumOf do
+                    while (i + 2) <= count do
+                        let left: Int64 := readable[i];
+                        var j: Index := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
                             total := total + (left + right);
-                        when ChecksumOf do
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
+                when ChecksumOf do
+                    while (i + 2) <= count do
+                        let left: Int64 := readable[i];
+                        var j: Index := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
                             total := total * 131;
                             total := total + ((left * 31) + right);
-                            if (not small) or (total > 5000000000000000) then
+                            if total >= threshold then
                                 total := total - ((total / 1000000007) * 1000000007);
                             else
                                 skip;
                             end if;
-                    end case;
-                    j := j + 1;
-                end while;
-                i := i + 1;
-            end while;
-            case mode of
-                when SumOf do
-                    skip;
-                when ChecksumOf do
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;
@@ -663,64 +669,83 @@ SET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
             while advanceRow(&!c) do
 """ + fold_row("                ", "c.left", "c.right") + """            end while;
         else
+            let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.reps));
             var reps: Index := c.repCount;
             var i: Index := c.position;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < reps do
-                let value: Int64 := get(c.reps, check);
+                let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            while i < reps do
-                let left: Int64 := get(c.reps, i);
-                if {left_condition} then
-                    var j: Index := 0;
-                    if i = c.position then
-                        j := c.inner;
-                    else
-                        skip;
-                    end if;
-                    while j < reps do
-                        let right: Int64 := get(c.reps, j);
-                        if {right_condition} then
-                            case mode of
-                                when SumOf do
+            case mode of
+                when SumOf do
+                    while i < reps do
+                        let left: Int64 := readable[i];
+                        if {left_condition} then
+                            var j: Index := 0;
+                            if i = c.position then
+                                j := c.inner;
+                            else
+                                skip;
+                            end if;
+                            while j < reps do
+                                let right: Int64 := readable[j];
+                                if {right_condition} then
                                     total := total + (left + right);
-                                when ChecksumOf do
+                                else
+                                    skip;
+                                end if;
+                                j := j + 1;
+                            end while;
+                        else
+                            skip;
+                        end if;
+                        i := i + 1;
+                    end while;
+                when ChecksumOf do
+                    while i < reps do
+                        let left: Int64 := readable[i];
+                        if {left_condition} then
+                            var j: Index := 0;
+                            if i = c.position then
+                                j := c.inner;
+                            else
+                                skip;
+                            end if;
+                            while j < reps do
+                                let right: Int64 := readable[j];
+                                if {right_condition} then
                                     total := total * 131;
                                     total := total + ((left * 31) + right);
-                                    if (not small) or (total > 5000000000000000) then
+                                    if total >= threshold then
                                         total := total - ((total / 1000000007) * 1000000007);
                                     else
                                         skip;
                                     end if;
-                            end case;
+                                else
+                                    skip;
+                                end if;
+                                j := j + 1;
+                            end while;
                         else
                             skip;
                         end if;
-                        j := j + 1;
+                        i := i + 1;
                     end while;
-                else
-                    skip;
-                end if;
-                i := i + 1;
-            end while;
-            case mode of
-                when SumOf do
-                    skip;
-                when ChecksumOf do
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;
 """
 
 # `multiset_pairs` DFS rows are the full `count x count` product with `i = j`
-# skipped, in `i`-major order, so its fold runs the nested loop directly
+# skipped, in `i`-major order, so its fold runs the nested loop directly; the
+# inner loop is split around `i` so no row tests the diagonal each time
 # instead of paying `advanceRow` per row. The checksum reduction is delayed
 # like the list and set folds, with the old per-row path kept for cells outside
 # the small non-negative range.
@@ -730,47 +755,66 @@ MULTISET_PAIRS_FOLD_LOOP = """        if isBreadthFirst(c.strategy) then
         else
             let readable: Pointer[Int64] := @embed(Pointer[Int64], "$1", addressOf(c.target));
             var count: Index := c.count;
-            var small: Bool := true;
+            var threshold: Int64 := 5000000000000001 : Int64;
             var check: Index := 0;
             while check < count do
                 let value: Int64 := readable[check];
                 if (value < 0) or (value > 1000000000) then
-                    small := false;
+                    threshold := ((0 : Int64) - 9223372036854775807) - 1;
                 else
                     skip;
                 end if;
                 check := check + 1;
             end while;
-            var i: Index := 0;
-            while i < count do
-                let left: Int64 := readable[i];
-                var j: Index := 0;
-                while j < count do
-                    if j /= i then
-                        let right: Int64 := readable[j];
-                        case mode of
-                            when SumOf do
-                                total := total + (left + right);
-                            when ChecksumOf do
-                                total := total * 131;
-                                total := total + ((left * 31) + right);
-                                if (not small) or (total > 5000000000000000) then
-                                    total := total - ((total / 1000000007) * 1000000007);
-                                else
-                                    skip;
-                                end if;
-                        end case;
-                    else
-                        skip;
-                    end if;
-                    j := j + 1;
-                end while;
-                i := i + 1;
-            end while;
             case mode of
                 when SumOf do
-                    skip;
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < i do
+                            let right: Int64 := readable[j];
+                            total := total + (left + right);
+                            j := j + 1;
+                        end while;
+                        j := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            total := total + (left + right);
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                 when ChecksumOf do
+                    var i: Index := 0;
+                    while i < count do
+                        let left: Int64 := readable[i];
+                        var j: Index := 0;
+                        while j < i do
+                            let right: Int64 := readable[j];
+                            total := total * 131;
+                            total := total + ((left * 31) + right);
+                            if total >= threshold then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        j := i + 1;
+                        while j < count do
+                            let right: Int64 := readable[j];
+                            total := total * 131;
+                            total := total + ((left * 31) + right);
+                            if total >= threshold then
+                                total := total - ((total / 1000000007) * 1000000007);
+                            else
+                                skip;
+                            end if;
+                            j := j + 1;
+                        end while;
+                        i := i + 1;
+                    end while;
                     total := total - ((total / 1000000007) * 1000000007);
             end case;
         end if;
@@ -832,6 +876,83 @@ LIST_PAIRS_BODY = """                let readable: Pointer[Int64] := @embed(Poin
                 found := true;
                 searching := false;"""
 
+
+LIST_PAIRS_ROW_TYPE = """    record Row: Free is
+        left: Int64;
+        right: Int64;
+    end;
+
+"""
+
+LIST_PAIRS_ROW_SIGNATURE = '''    record Row: Free is
+        left: Int64;
+        right: Int64;
+    end;
+
+    """
+    Advance to the next row and write its two values into `row`, saving the
+    two accessor calls per row. Returns `true`, or `false` at the end.
+    """
+    generic [R1: Region, R2: Region]
+    function advanceRowInto(cursor: &![Cursor, R1], row: &![Row, R2]): Bool;
+'''
+
+LIST_PAIRS_ROW_IMPL = """
+    generic [R1: Region, R2: Region]
+    function advanceRowInto(cursor: &![Cursor, R1], row: &![Row, R2]): Bool is
+        if cursor->breadth then
+            var i: Index := cursor->position;
+            var span: Index := cursor->inner;
+            if span = 0 then
+                span := 1 : Index;
+            else
+                skip;
+            end if;
+            let readable: Pointer[Int64] := cursor->base;
+            while (i + span) < cursor->count do
+                let left: Int64 := readable[i];
+                let right: Int64 := readable[i + span];
+                var next: Index := i + 1;
+                var nextSpan: Index := span;
+                if (next + nextSpan) >= cursor->count then
+                    next := 0 : Index;
+                    nextSpan := span + 1;
+                else
+                    skip;
+                end if;
+                cursor->position := next;
+                cursor->inner := nextSpan;
+                row->left := left;
+                row->right := right;
+                return true;
+            end while;
+            cursor->position := cursor->count;
+            return false;
+        else
+            skip;
+        end if;
+        var i: Index := cursor->position;
+        if (i + 2) > cursor->count then
+            cursor->position := cursor->count;
+            return false;
+        end if;
+        let readable: Pointer[Int64] := cursor->base;
+        let left: Int64 := readable[i];
+        let j: Index := cursor->inner;
+        let right: Int64 := readable[j];
+        let nextInner: Index := j + 1;
+        if nextInner >= cursor->count then
+            cursor->position := i + 1;
+            cursor->inner := i + 2;
+        else
+            cursor->position := i;
+            cursor->inner := nextInner;
+        end if;
+        row->left := left;
+        row->right := right;
+        return true;
+    end;
+"""
 
 LIST_PAIRS_STREAM_SIGNATURES = '''    """
     Start a cursor over the unbounded series `first, first+step, ...`.
@@ -1152,24 +1273,95 @@ def stream_fold_accept(pad, left_condition, right_condition, stop_searching=Fals
     )
 
 
+def stream_fold_update(pad, left_condition, right_condition, kind):
+    if kind == "sum":
+        body = ["total := total + (left + right);"]
+    else:
+        body = [
+            "total := (total * 131) + ((left * 31) + right);",
+            "if total > 5000000000000000 then",
+            "    total := total - ((total / 1000000007) * 1000000007);",
+            "else",
+            "    skip;",
+            "end if;",
+        ]
+    body.append("collected := collected + (1 : Int64);")
+    if left_condition == "true" and right_condition == "true":
+        return "\n".join(pad + line for line in body)
+    inner = "\n".join(pad + "        " + line for line in body)
+    return (
+        f"{pad}if {left_condition} then\n"
+        f"{pad}    if {right_condition} then\n"
+        f"{inner}\n"
+        f"{pad}    end if;\n"
+        f"{pad}end if;"
+    )
+
+
+def ascending_stream_loop(conditions, kind, breadth):
+    update = stream_fold_update(
+        "                            ",
+        conditions["leftIndex"],
+        conditions["rightIndex"],
+        kind,
+    )
+    if breadth:
+        return (
+            "                        while collected < rows do\n"
+            "                            let leftIndex: Int64 := i;\n"
+            "                            let rightIndex: Int64 := sum - i;\n"
+            "                            let left: Int64 := seriesFirst + (seriesStep * leftIndex);\n"
+            "                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);\n"
+            "                            if i >= sum then\n"
+            "                                sum := sum + (1 : Int64);\n"
+            "                                i := 0 : Int64;\n"
+            "                            else\n"
+            "                                i := i + (1 : Int64);\n"
+            "                            end if;\n"
+            + update
+            + "\n"
+            "                        end while;"
+        )
+    return (
+        "                        while collected < rows do\n"
+        "                            let rightIndex: Int64 := sum;\n"
+        "                            let left: Int64 := seriesFirst;\n"
+        "                            let right: Int64 := seriesFirst + (seriesStep * rightIndex);\n"
+        "                            sum := rightIndex + (1 : Int64);\n"
+        + update
+        + "\n"
+        "                        end while;"
+    )
+
+
 def stream_fold_impl(ascending_conditions, descending_conditions):
-    asc_bf = stream_fold_accept(
-        "                    ",
-        ascending_conditions["leftIndex"],
-        ascending_conditions["rightIndex"],
-    )
-    asc_dfs = stream_fold_accept(
-        "                    ",
-        ascending_conditions["leftIndex"],
-        ascending_conditions["rightIndex"],
-    )
+    asc_bf_sum = ascending_stream_loop(ascending_conditions, "sum", True)
+    asc_bf_chk = ascending_stream_loop(ascending_conditions, "checksum", True)
+    asc_dfs_sum = ascending_stream_loop(ascending_conditions, "sum", False)
+    asc_dfs_chk = ascending_stream_loop(ascending_conditions, "checksum", False)
     desc_accept = stream_fold_accept(
         "                ",
         descending_conditions["leftIndex"],
         descending_conditions["rightIndex"],
         stop_searching=True,
     )
-    desc_loop = SET_STREAM_LOOP.format(accept=desc_accept).replace("cursor->", "cursor.")
+    desc_loop = SET_STREAM_LOOP.format(accept=desc_accept)
+    for old, new in (
+        ("cursor->breadth", "breadth"),
+        ("cursor->seriesFirst", "seriesFirst"),
+        ("cursor->seriesStep", "seriesStep"),
+        ("cursor->seriesReach", "reach"),
+        ("cursor->seriesSum", "sum"),
+        ("cursor->seriesIndex", "i"),
+    ):
+        desc_loop = desc_loop.replace(old, new)
+    for dead in (
+        "                reach := sum;\n",
+        "                if rightIndex > reach then\n                    reach := rightIndex;\n                end if;\n",
+        "                sum := sum;\n",
+        "                i := i;\n",
+    ):
+        desc_loop = desc_loop.replace(dead, "")
     return '''    function foldStreamPrefix(
         seriesFirst: Int64,
         seriesStep: Int64,
@@ -1177,48 +1369,33 @@ def stream_fold_impl(ascending_conditions, descending_conditions):
         rows: Int64,
         mode: FoldMode
     ): Int64 is
-        var cursor: StreamCursor := startStream(seriesFirst, seriesStep, seriesStrategy);
+        let breadth: Bool := isBreadthFirst(seriesStrategy);
         var total: Int64 := 0;
         var collected: Int64 := 0;
-        if cursor.seriesStep > (0 : Int64) then
-            if cursor.breadth then
-                while collected < rows do
-                    let leftIndex: Int64 := cursor.seriesIndex;
-                    let rightIndex: Int64 := cursor.seriesSum - leftIndex;
-                    let left: Int64 := cursor.seriesFirst + (cursor.seriesStep * leftIndex);
-                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                    cursor.seriesReach := cursor.seriesSum;
-                    if leftIndex >= cursor.seriesSum then
-                        cursor.seriesSum := cursor.seriesSum + (1 : Int64);
-                        cursor.seriesIndex := 0 : Int64;
-                    else
-                        cursor.seriesIndex := leftIndex + (1 : Int64);
-                    end if;
-{asc_bf}
-                end while;
+        var sum: Int64 := 0;
+        var i: Int64 := 0;
+        if seriesStep > (0 : Int64) then
+            if breadth then
+                case mode of
+                    when SumOf do
+{asc_bf_sum}
+                    when ChecksumOf do
+{asc_bf_chk}
+                end case;
             else
-                while collected < rows do
-                    let rightIndex: Int64 := cursor.seriesSum;
-                    let left: Int64 := cursor.seriesFirst;
-                    let right: Int64 := cursor.seriesFirst + (cursor.seriesStep * rightIndex);
-                    if rightIndex > cursor.seriesReach then
-                        cursor.seriesReach := rightIndex;
-                    else
-                        skip;
-                    end if;
-                    cursor.seriesSum := rightIndex + (1 : Int64);
-{asc_dfs}
-                end while;
+                case mode of
+                    when SumOf do
+{asc_dfs_sum}
+                    when ChecksumOf do
+{asc_dfs_chk}
+                end case;
             end if;
         else
             while collected < rows do
-                var sum: Int64 := cursor.seriesSum;
-                var i: Int64 := cursor.seriesIndex;
                 var searching: Bool := true;
 {desc_loop}
             end while;
         end if;
-        finishStream(cursor);
         case mode of
             when SumOf do
                 skip;
@@ -1227,7 +1404,13 @@ def stream_fold_impl(ascending_conditions, descending_conditions):
         end case;
         return total;
     end;
-'''.format(asc_bf=asc_bf, asc_dfs=asc_dfs, desc_loop=desc_loop)
+'''.format(
+        asc_bf_sum=asc_bf_sum,
+        asc_bf_chk=asc_bf_chk,
+        asc_dfs_sum=asc_dfs_sum,
+        asc_dfs_chk=asc_dfs_chk,
+        desc_loop=desc_loop,
+    )
 
 
 SET_STREAM_IMPL = '''
@@ -1616,12 +1799,106 @@ PREDICATES = {
 }
 
 
+def parse_predicate_expression(text, rule_name, pattern):
+    """Parse a boolean combination of `? even`/`? odd`/`? prime`.
+
+    Grammar: `or := and (|| and)*`, `and := unary (&& unary)*`,
+    `unary := ! unary | ? name | ( or )`. Returns a tuple AST
+    `("atom", name)` / `("not", node)` / `("and", left, right)` /
+    `("or", left, right)`. A name outside the vocabulary is refused here.
+    """
+    tokens = []
+    pos = 0
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        if text.startswith("&&", pos) or text.startswith("||", pos):
+            tokens.append(text[pos:pos + 2])
+            pos += 2
+            continue
+        if text[pos] in "!()":
+            tokens.append(text[pos])
+            pos += 1
+            continue
+        atom = re.match(r"\?\s*([a-z][a-z0-9_]*)", text[pos:])
+        if atom:
+            name = atom.group(1)
+            if name not in PREDICATES:
+                die(
+                    "rule `%s`: predicate `?%s` is not in the v1 vocabulary "
+                    "(%s)." % (rule_name, name, ", ".join(sorted(PREDICATES)))
+                )
+            tokens.append(("atom", name))
+            pos += atom.end()
+            continue
+        die(
+            "rule `%s`: predicate expression `%s` in `%s` has an unexpected "
+            "character `%s`. Supported: `?even`, `?odd`, `?prime`, `!`, "
+            "`&&`, `||` and parentheses." % (rule_name, text, pattern, text[pos])
+        )
+    if not tokens:
+        die("rule `%s`: empty predicate expression in `%s`." % (rule_name, pattern))
+    index = 0
+
+    def peek():
+        return tokens[index] if index < len(tokens) else None
+
+    def parse_or():
+        nonlocal index
+        node = parse_and()
+        while peek() == "||":
+            index += 1
+            node = ("or", node, parse_and())
+        return node
+
+    def parse_and():
+        nonlocal index
+        node = parse_unary()
+        while peek() == "&&":
+            index += 1
+            node = ("and", node, parse_unary())
+        return node
+
+    def parse_unary():
+        nonlocal index
+        token = peek()
+        if token == "!":
+            index += 1
+            return ("not", parse_unary())
+        if token == "(":
+            index += 1
+            node = parse_or()
+            if peek() != ")":
+                die(
+                    "rule `%s`: unbalanced parentheses in predicate expression "
+                    "`%s` of `%s`." % (rule_name, text, pattern)
+                )
+            index += 1
+            return node
+        if isinstance(token, tuple) and token[0] == "atom":
+            index += 1
+            return token
+        die(
+            "rule `%s`: predicate expression `%s` in `%s` is incomplete."
+            % (rule_name, text, pattern)
+        )
+
+    node = parse_or()
+    if index != len(tokens):
+        die(
+            "rule `%s`: predicate expression `%s` in `%s` has trailing tokens."
+            % (rule_name, text, pattern)
+        )
+    return node
+
+
 def parse_binder(text, rule_name, pattern):
     """Parse `$name` and its `@ (...)` decorations.
 
-    Returns `{"name": str, "predicates": [str], "values": [(str, str)]}`. A
-    decoration outside `@ (? name)` and `@ #(var + K)` is refused here, so a
-    template only ever sees the v1 vocabulary.
+    Returns `{"name": str, "predicates": [node], "values": [(str, str)]}`.
+    A decoration outside `@ (<predicate expression>)` and `@ #(var + K)` is
+    refused here, so a template only ever sees the v1 vocabulary.
     """
     text = text.strip()
     match = re.match(r"\$([a-z][a-z0-9_]*)", text)
@@ -1634,16 +1911,27 @@ def parse_binder(text, rule_name, pattern):
     binder = {"name": match.group(1), "predicates": [], "values": []}
     rest = text[match.end():].strip()
     while rest:
-        predicate = re.match(r"@ \(\? ([a-z][a-z0-9_]*)\)", rest)
-        if predicate:
-            name = predicate.group(1)
-            if name not in PREDICATES:
+        if rest.startswith("@ ("):
+            depth = 0
+            end = -1
+            for offset in range(2, len(rest)):
+                if rest[offset] == "(":
+                    depth += 1
+                elif rest[offset] == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end = offset
+                        break
+            if end < 0:
                 die(
-                    "rule `%s`: predicate `?%s` is not in the v1 vocabulary "
-                    "(%s)." % (rule_name, name, ", ".join(sorted(PREDICATES)))
+                    "rule `%s`: unbalanced `@ (` in `%s` of `%s`."
+                    % (rule_name, rest, pattern)
                 )
-            binder["predicates"].append(name)
-            rest = rest[predicate.end():].strip()
+            inner = rest[3:end]
+            binder["predicates"].append(
+                parse_predicate_expression(inner, rule_name, pattern)
+            )
+            rest = rest[end + 1:].strip()
             continue
         value = re.match(r"@ #\(([a-z][a-z0-9_]*) \+ ([0-9]+)\)", rest)
         if value:
@@ -1652,22 +1940,56 @@ def parse_binder(text, rule_name, pattern):
             continue
         die(
             "rule `%s`: `%s` is not a v1 binder decoration. Supported: "
-            "`@ (? even|odd|prime)` and `@ #(x + K)`." % (rule_name, rest)
+            "`@ (<predicate expression>)` and `@ #(x + K)`." % (rule_name, rest)
         )
     return binder
 
 
-def predicate_call(names, value_expression):
-    """The `admitPredicate` calls for `names`, joined with `and`."""
-    return " and ".join(
-        "admitPredicate(%s(), %s)" % (PREDICATES[name], value_expression)
-        for name in names
+def predicate_names(node):
+    """The predicate names an AST node uses."""
+    if node[0] == "atom":
+        return [node[1]]
+    if node[0] == "not":
+        return predicate_names(node[1])
+    return predicate_names(node[1]) + predicate_names(node[2])
+
+
+def render_predicate(node, value_expression):
+    """One predicate AST as an Austral Bool expression."""
+    op = node[0]
+    if op == "atom":
+        return "admitPredicate(%s(), %s)" % (
+            PREDICATES[node[1]],
+            value_expression,
+        )
+    if op == "not":
+        return "(not (%s))" % render_predicate(node[1], value_expression)
+    joiner = "and" if op == "and" else "or"
+    return "((%s) %s (%s))" % (
+        render_predicate(node[1], value_expression),
+        joiner,
+        render_predicate(node[2], value_expression),
     )
+
+
+def predicate_call(nodes, value_expression):
+    """The `admitPredicate` expression for `nodes`, joined with `and`."""
+    expressions = [
+        render_predicate(node, value_expression) for node in nodes
+    ]
+    if not expressions:
+        return ""
+    if len(expressions) == 1:
+        return expressions[0]
+    return " and ".join("(%s)" % expression for expression in expressions)
 
 
 def predicate_imports(predicates):
     """The extra `Egison.Core` imports the predicates need, one per line."""
-    modes = sorted({PREDICATES[name] for name in predicates})
+    names = []
+    for node in predicates:
+        names.extend(predicate_names(node))
+    modes = sorted({PREDICATES[name] for name in names})
     if not modes:
         return ""
     return "".join(",\n    " + mode for mode in modes) + ",\n    admitPredicate"
@@ -1888,6 +2210,7 @@ def render(rule):
             stream_signatures="",
             finish_keeping_signature="",
             rewind_signature="",
+            row_output_signature="",
             open_signature="function start(firstValue: Int64, secondValue: Int64, filter: FilterMode): Cursor;",
             with_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
             first_args="firstValue: Int64, secondValue: Int64, filter: FilterMode",
@@ -1950,6 +2273,9 @@ def render(rule):
         ),
         finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         rewind_signature=REWIND_SIGNATURE if template == "list_pairs" else "",
+        row_output_signature=(
+            LIST_PAIRS_ROW_SIGNATURE if template == "list_pairs" else ""
+        ),
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -1962,6 +2288,8 @@ def render(rule):
         dfs_block=dfs_block,
         initial_inner="initialInner" if multiset else "1",
         rewind_impl=REWIND_IMPL if template == "list_pairs" else "",
+        row_type=LIST_PAIRS_ROW_TYPE if template == "list_pairs" else "",
+        row_output_impl=LIST_PAIRS_ROW_IMPL if template == "list_pairs" else "",
         bfs_branch=bfs_branch,
         fold_loop=(
             LIST_PAIRS_FOLD_LOOP
@@ -2069,6 +2397,7 @@ def render_set(rule, module, header, params):
         stream_signatures=SET_STREAM_SIGNATURES,
         finish_keeping_signature=FINISH_KEEPING_SIGNATURE,
         rewind_signature="",
+        row_output_signature="",
         open_signature="function start(target: Target, count: Index): Cursor;",
         with_args="target: Target, count: Index",
         first_args="target: Target, count: Index",
@@ -2082,6 +2411,8 @@ def render_set(rule, module, header, params):
         module=module,
         bound="cursor->count = 0",
         initial_inner="0",
+        row_type="",
+        row_output_impl="",
         body=set_body,
         fold_loop=SET_PAIRS_FOLD_LOOP.format(
             left_condition=conditions["i"]

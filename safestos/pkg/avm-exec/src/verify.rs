@@ -1408,13 +1408,32 @@ fn effect(word: u32) -> Option<Effect> {
             store: false,
         });
     }
+    // SME2 multi-vector loads and stores (`ld1b`/`ld1h`/`ld1w`/`ld1d`,
+    // `st1*`, `ldnt1*`, `stnt1*` with a predicate-as-counter `pn8`-`pn15`
+    // and a list or range of vector registers) occupy the `0xA0`/`0xA1`
+    // top bytes with bit 23 clear and bit 22 set. Bit 21 selects a store.
+    // They write vector registers and no general-purpose register, have
+    // no write-back form, and the store half drops the tracked slots. A
+    // sample of 60,000 words in the `0xA0`/`0xA1` space disassembles only
+    // to these forms (bit 23 clear) or the outer products below (bit 23 set).
+    if word & 0xFEC0_0000 == 0xA040_0000 {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: word & 0x0020_0000 != 0,
+        });
+    }
     // SME non-memory instructions: outer products (`fmopa`/`fmops`,
-    // `bmopa`/`bmops`, `ftmopa`, ...) in top bytes 0x80/0x81, and ZA array
-    // vector, LUTI and ZA move forms in top bytes 0xC0/0xC1. They write ZA,
-    // ZT0 or vector/predicate state and no general-purpose register (the
-    // `movt` direction that writes one is decoded above), and none accesses
+    // `smopa`/`umopa`/`sumopa`/`usmopa` and their `*s` forms, plus the
+    // SME2 four-way outer products) in top bytes 0x80/0x81 and in the
+    // 0xA0/0xA1 space with bit 23 set, and ZA array vector, LUTI and ZA
+    // move forms in top bytes 0xC0/0xC1. They write ZA, ZT0 or
+    // vector/predicate state and no general-purpose register (the `movt`
+    // direction that writes one is decoded above), and none accesses
     // memory, so a copy stays live across them.
-    if word & 0xFE00_0000 == 0x8000_0000 || word & 0xFE00_0000 == 0xC000_0000 {
+    if word & 0xFE00_0000 == 0x8000_0000
+        || word & 0xFE00_0000 == 0xC000_0000
+        || word & 0xFE80_0000 == 0xA080_0000
+    {
         return Some(Effect::Registers {
             mask: 0,
             store: false,
@@ -3103,6 +3122,16 @@ mod tests {
             0xE100_614C,    // ldr za[w15, 12], [x10, #12, mul vl]
             0xE120_0121,    // str za[w12, 1], [x9, #1, mul vl]
             0x8081_1220,    // fmopa za0.s, p4/m, p0/m, z17.s, z1.s
+            0xA081_2000,    // smopa za0.s, p0/m, p1/m, z0.b, z1.b
+            0xA081_2008,    // smopa za0.s, p0/m, p1/m, z0.h, z1.h
+            0xA1A1_2000,    // umopa za0.s, p0/m, p1/m, z0.b, z1.b
+            0xA0A1_2000,    // sumopa za0.s, p0/m, p1/m, z0.b, z1.b
+            0xA081_2010,    // smops za0.s, p0/m, p1/m, z0.b, z1.b
+            0xA040_E000,    // ld1d {z0.d-z3.d}, pn8/z, [x0]
+            0xA060_E000,    // st1d {z0.d-z3.d}, pn8, [x0]
+            0xA040_E001,    // ldnt1d {z0.d-z3.d}, pn8/z, [x0]
+            0xA060_E001,    // stnt1d {z0.d-z3.d}, pn8, [x0]
+            0xA140_6000,    // ld1d {z0.d, z8.d}, pn8/z, [x0]
             0xC082_01E2,    // mov z2.s, p0/m, za3h.s[w12, 3]
             0xC04E_13EC,    // movt zt0[8], x12 (writes ZT0, not x5)
             0xC04F_03E4,    // movt zt0[0, mul vl], z4 (writes ZT0, not x5)

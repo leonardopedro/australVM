@@ -17,9 +17,9 @@ export LD_LIBRARY_PATH="$root:$root/safestos/cranelift/target/release${LD_LIBRAR
 
 core="stdlib/egison/Core.aui,stdlib/egison/Core.aum"
 producer="stdlib/egison/Producer.aui,stdlib/egison/Producer.aum"
-rules=(AdjacentPair ListPairs MultisetPairs UnorderedPair SetPairs SetEvenPairs TwinPrime SexyPrime)
+rules=(AdjacentPair ListPairs MultisetPairs UnorderedPair SetPairs SetEvenPairs SetLogicPairs TwinPrime SexyPrime)
 
-echo "# typecheck the eight rules together (no JIT, type-level only)"
+echo "# typecheck the nine rules together (no JIT, type-level only)"
 sources=("$core" "$producer")
 for rule in "${rules[@]}"; do
     sources+=("stdlib/egison/rules/$rule.aui,stdlib/egison/rules/$rule.aum")

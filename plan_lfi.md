@@ -536,6 +536,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the SME ZA memory forms (`ld1b`/`ld1h`/`ld1w`/`ld1d` and `st1b`-`st1d`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME ZA array and multi-vector memory forms (`ldr`/`str za[...]` and `ld1q`/`st1q`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the SME non-memory spaces (outer products, ZA array vector moves and `movt` ZT0 transfers) in the copy pass | done in this revision (§L4) |
+| host | L4: decode the SME2 multi-vector loads/stores and the `0xA0`/`0xA1` outer products in the copy pass | done in this revision (§L4) |
 | host | L4: decode the indexed SIMD/FP load/store forms (`ldr`/`str` with pre- or post-index) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the advanced SIMD structure load/store forms (`ld1`-`ld4`, `st1`-`st4`, `ld1r`-`ld4r`, `ldap1`/`stl1`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
@@ -2644,6 +2645,35 @@ Done (elevated, 2026-12-05):
   forbidden=140 leaves=6 skipped=3 mismatched=0** (146 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins the class
   mask and the nine fixture names.
+- **L4 (the SME2 multi-vector loads/stores and the `0xA0`/`0xA1` outer
+  products are decoded, 2026-12-19):** a sample of 60,000 words in the
+  `0xA0`/`0xA1` top-byte space disassembles only to two groups: with bit 23
+  clear, the SME2 multi-vector loads and stores (`ld1b`/`ld1h`/`ld1w`/`ld1d`,
+  `st1*`, `ldnt1*`, `stnt1*` with a `pn8`-`pn15` predicate-as-counter and a
+  list or range of `z` registers), fixed mask `word & 0xFEC0_0000 ==
+  0xA040_0000` with bit 21 selecting a store; with bit 23 set, the SME outer
+  products (`fmopa`/`fmops`, `smopa`/`umopa`/`sumopa`/`usmopa` and their `*s`
+  forms, plus the SME2 four-way outer products), fixed mask `word & 0xFE80_0000
+  == 0xA080_0000`. The multi-vector forms were undecoded (the existing SME
+  clause matched only top bytes `0x80`/`0x81` and `0xC0`/`0xC1`), so `effect`
+  had no effect for them and their stores did not drop a tracked spill; the
+  `0xA0`/`0xA1` outer products also matched nothing and stayed unclassified.
+  The multi-vector forms write vector registers and no general-purpose
+  register, have no write-back form, and the store half returns `store: true`
+  so the tracked spill slots drop; the outer products write ZA or ZT0 and no
+  general-purpose register, so a copy stays live across them. The fixtures
+  `branch-through-a-copy-after-an-sme2-outer-product`,
+  `branch-through-a-copy-after-an-sme2-multi-vector-load` and
+  `branch-through-a-copy-after-an-sme2-multi-vector-store` are refused, while
+  `branch-through-a-copy-after-an-sme2-multi-vector-store-clears-the-spill`
+  is admitted. `a_copy_survives_an_unrelated_load_or_store` adds ten surviving
+  encodings (the `0xA0` outer-product forms `smopa`/`umopa`/`sumopa`/`smops`,
+  `ld1d` range and list forms, `st1d`, `ldnt1d` and `stnt1d`).
+  `lfi-verify --selftest` holds **211 cases (58 admitted, 153 refused)**, and
+  `scripts/lfi-aarch64-crosscheck` reads **compared=208 clean=59
+  forbidden=143 leaves=6 skipped=3 mismatched=0** (149 fixtures blinded) with
+  the four aarch64 real cells still clean. The L4 shape check pins both masks
+  and the four new fixture names.
 Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
