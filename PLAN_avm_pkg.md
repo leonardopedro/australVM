@@ -42,7 +42,10 @@
     `$ORIGIN` `DT_RUNPATH`), `Manifest` `FORMAT_V5` (`prefix_profile`/
     `prefix_mode`), the Android/Suzuri profiles and isolated layout, and the
     chain prefix reporting. `scripts/pkg-chain-report-check` also refuses two
-    same-profile logs that name different prefixes.
+    same-profile logs that name different prefixes. Gate 11.9 measured
+    2026-12-19 with `make chain-pair` (both roots name
+    `target/pkg-prefix`, all four stages hermetic, same digests as §9.14; see
+    §11.7).
   - **`../graft` `GAVMPK02` sync landed (2026-12-19):** the local
     `../graft` checkout is synced past `ac50446` (with
     `crates/graft-avm`) and its pack codec is now `GAVMPK02` with
@@ -3397,10 +3400,15 @@ Each Android rule is a refusal, not a warning:
 - `avm-cas/src/pack_repo.rs` — unauthenticated static HTTPS `Range` reads for
   public Cloudflare R2 buckets alongside `s3://` SigV4 writes.
 - `plan.json` — an optional top-level `"prefix"`; `--for`/`--drv` unchanged.
-- `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root, but the
-  sysroot and the four stages are projected under `<work>/prefix`, so the chain
-  exercises the layout instead of a flat directory; the report gains
-  `prefix=` beside `work_root=`.
+- `scripts/pkg-bootstrap-chain` — `--work` stays the scratch root (stages under
+  `<work>/stages/<name>`). The chain resolves **one** writable prefix (§11.1's
+  precedence; today `target/pkg-prefix`, because the profile default
+  `/usr/local` is not writable for an unprivileged user) and `init`s it; it is
+  the same path for both roots because a same-profile pair must name one
+  prefix (§11.5). The report gains `prefix` and `prefix_source` beside
+  `work_root=`. The chain builds and hydrates cells in the store and never
+  installs, so projection into the prefix is measured by gates 11.4/11.5, not
+  by 11.9.
 - `scripts/pkg-chain-report-check` — one more refusal: two logs produced with
   the same profile must name the same `prefix`.
 
@@ -3416,7 +3424,7 @@ Each Android rule is a refusal, not a warning:
 | 11.6 | Placeholder rewrite | a recipe emitting `#!@PREFIX@/bin/sh` is projected with the resolved prefix while the stored bytes still say `@PREFIX@` |
 | 11.7 | Android audit | a host binary relabelled `android-aarch64` is refused for its `PT_INTERP`; a `linker64` binary is accepted; `p_align` 0x4000 is required on arm64 |
 | 11.8 | No baked prefix | a recursive search of a projected store for the resolved prefix finds it only in `etc/avm/installed.toml` and symlink targets |
-| 11.9 | Chain under the layout | the four-stage chain builds and runs with `--profile posix-generic --prefix <work>/prefix`, and the report's `prefix=` is the one passed |
+| 11.9 | Chain under the layout | the four-stage chain builds and runs with `--profile posix-generic --prefix <dir>` (one resolved prefix the two roots share, §11.5), the report's `prefix`/`prefix_source` name the one passed, and the pair checker holds both roots to it |
 
 ### §11.7 Sprint 10 — the prefix and the Android profile
 
@@ -3433,10 +3441,25 @@ Each Android rule is a refusal, not a warning:
   audit of §11.4, and `--layout=isolated` over `s/<26-b32>-<name>/` + `profile/`,
   exercised end-to-end via [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)
   (Sprints 1–6). Gate 11.7.
-- **Task 10.4 (chain and CI).** `scripts/pkg-bootstrap-chain` projects under
-  `<work>/prefix`, the chain report carries `prefix=`, and
-  `scripts/pkg-chain-report-check` refuses two logs that disagree. Gate 11.9,
-  plus the scheduled `pkg-chain.yml` run.
+- **Task 10.4 (chain and CI).** `scripts/pkg-bootstrap-chain` runs with one
+  resolved `--prefix` (shared by both roots) and its report carries `prefix`
+  and `prefix_source`; `scripts/pkg-chain-report-check` refuses two logs of the
+  same profile that disagree. Gate 11.9, plus the scheduled `pkg-chain.yml`
+  run.
+
+**Gate 11.9 measured (2026-12-19, this x86_64 host).** First rebuilt the
+release `avm-pkg` (`cargo build --release -p avm-cli`: the old binary predated
+`avm-cli/src/main.rs`). Then `make chain-pair CHAIN_WORK_ROOT=target/pkg-chain-119`
+(exit 0): root A built all four stages `cached:false`, root B hydrated all four
+`cached:true`, all eight entries `hermetic:true`, and the digests are the §9.14
+table's (`musl` tree `58b407af…`, `hello` tree `ddc6ae34…`). Both reports name
+`"prefix":"/…/target/pkg-prefix"`, `"prefix_source":"flag"`,
+`"profile":"posix-generic"` — the prefix the script passed — and
+`scripts/pkg-chain-report-check` accepted the pair with
+`--non-reference-host`. A single-root run (`--work target/avm-build-chain-g119`)
+also printed `prefix=/…/target/pkg-prefix` and exited 0. Not claimed: the
+chain never installs a package into the prefix; `init` only creates the §11.2
+layout, and 11.4/11.5 cover projection.
 
 Not claimed here: a run on a device. This host has no Android runtime, so 11.7
 is measured on the ELF the profile ships — the same substitution
