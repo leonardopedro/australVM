@@ -1,0 +1,8 @@
+; EX4b: AST-level certified rewrite canonicalization for LiquidConstraints
+; goals. Links `austral_liquid` and `austral_core`; reads the committed rule
+; file through an explicit path, so the test does not depend on the cwd.
+(tests
+ (names LiquidCanonTest)
+ (modules LiquidCanonTest)
+ (libraries austral_liquid austral_core ounit2 zarith)
+ (deps ../../stdlib/egison/rules/certified_rewrites.egison))
