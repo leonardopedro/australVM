@@ -187,6 +187,33 @@ jobs:
       - name: build logos (kernel gate binary)
         run: cargo build --release --manifest-path ../unfer/Cargo.toml -p logos
 
+      # `extended.md` EX4 / `PLAN_egison.md` E7.1 claim that the certified
+      # rewritten mode and the plain mode agree on every conformance case. That
+      # was measured by hand, because the plain run above happens before
+      # `logos` exists and the rewritten run needs it to prove each rule. Here
+      # the binary is built, so the claim is measured on every push: the same
+      # oracle cases run again with the certified literals applied to a scratch
+      # copy of the runner, and any case that moves fails the step.
+      - name: Egison conformance (certified-rewritten mode)
+        timeout-minutes: 15
+        run: |
+          set +e
+          out=$(nix develop -c bash -c '
+            export LD_LIBRARY_PATH=$PWD/safestos/cranelift/target/release
+            export UNFER_LOGOS_BIN=$PWD/../unfer/target/release/logos
+            export EGISON_CERTIFIED_REWRITES=1
+            python3 scripts/egison-conformance
+          ' 2>&1)
+          status=$?
+          printf '%s\n' "$out"
+          if [ $status -ne 0 ]; then
+            fails=$(printf '%s\n' "$out" | grep -E '^FAIL|conformance failure|certified-rewrites' | tail -n 20)
+            reason=$(printf '%s\n' "$fails" | sed 's/%/%25/g' |
+              awk '{printf "%s%s", (NR>1?"%0A":""), $0}')
+            echo "::error title=Egison conformance (rewritten mode) failed (exit $status)::$reason"
+          fi
+          exit $status
+
       # The parity goldens are `prob_kernel`'s figures, not this repository's:
       # `lib/liquid/dune` generates `Tent2mGolden` and `CrtGolden` from
       # `lib/liquid/golden/{tent2m,crt}-goals.txt`, and `LiquidVCTest` compares

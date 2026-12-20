@@ -1,6 +1,6 @@
 # Native Egison pattern matching for AustralVM
 
-**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 in progress (2026-12-20: E7.1 and E7.2 started; E7.1 gained a module-level admission gate; E7.3 planned).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
+**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 in progress (2026-12-20: E7.1 and E7.2 started; E7.1 gained a module-level admission gate and a push-gated rewritten-mode run; E7.3 met by audit).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
 
 - **Shipped core (`E1`–`E4`):** `E1` to `E4` are implemented and green (`scripts/egison-bench --check` reproduces all 34 frozen checksums, `scripts/egison-conformance` agrees with its oracle and its pinned counts, `scripts/mathed-replay` replays the five editor goldens).
 - **Performance parity (`E5` met, 2026-12-15, tree `f3beda47d`):** `E5` is met on tree `f3beda47d` with `scripts/egison-reference` pinning both sides to CPU 0 as the plan's "one pinned reference CPU" requires (`docs/data/egison/2026-12-15-reference-4.tsv`, 20 paired samples): overall **0.27x** (95% [0.27, 0.28]), inside the 1.25 target, and **25 of 25** measured cases within the 2.0x per-case bound — worst `first_hit_end`/`no_hit` 1.66x, `set_stream_prefix_50` 1.50x and `perm2_200` 1.10x, with `fock_normal_order` 0.83x. Earlier unpinned runs on this host (`2026-12-15-reference.tsv` 0.52x, `-2.tsv` 0.41x, `-3.tsv` 0.44x) put the two small cases over the bound because the JIT client/server pipe round trip alternated between a ~6 µs same-core switch and a ~35 µs cross-core wake-up; the harness now pins, and the transport stays inside the timer. The Fock normal ordering's own work fell from 25.4 to 6.7 µs (`examples/egison/README.md` keeps the per-change record). `## Optimizer work the measurements justify` replaces a general list of GHC-style passes with the ones this tree can actually carry.
@@ -185,6 +185,26 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   `examples/egison/FockOrderRunner.aum does not declare \`fock_not_found_literal\``,
   the declared site applying 3 occurrences, and `EGISON_CERTIFIED_REWRITES=1`
   conformance exit 0 with 117 `ok` after the change.
+  **The rule is held to its site (2026-12-20):** `scripts/egison-certified-rewrites
+  check` now refuses a rule whose `site` no longer carries `pragma
+  Certified_Rewrite(<rule>)` (a certified rule no module asks for) and a rule
+  whose `lhs` no longer appears at that site (a rule with no site left), so the
+  gate line that proves the rules also measures the tree. Measured on this
+  host: `check` exit 0; with the pragma removed from
+  `examples/egison/FockOrderRunner.aum`, exit 1 naming the missing declaration;
+  with `0 - 1` edited to `0 - 2`, exit 1 naming the rule; tree restored and
+  `check` exit 0 again (`git diff` empty for the file). `selftest` drives both
+  refusals over a scratch site and prints three `[ok]` lines, one per half.
+  **Both modes are a push gate (2026-12-20):** the claim that the plain and the
+  certified-rewritten run agree was measured by hand, because the plain
+  conformance step in `.github/workflows/build-and-test.yml` runs before
+  `logos` exists. That job now builds `logos` and then runs
+  `EGISON_CERTIFIED_REWRITES=1 python3 scripts/egison-conformance` as its own
+  step, with the same failure annotation, so a case that moves under the
+  rewrite is red on the push that moves it. Measured on this host (dev shell,
+  `UNFER_LOGOS_BIN=../unfer/target/release/logos`): plain 3m7s and rewritten
+  3m7s, each `117 ok` and 0 `FAIL`, both exit 0.
+  Logs: `/tmp/conf-plain2.log`, `/tmp/conf-rw3.log`.
 - **E7.2 — LFI `.avm` v3 Cell Packaging & L6 Bump-Arena Cursor Reuse:**
   **Started (2026-12-19):** `scripts/egison-cell` bundles `Egison.Core`, `Egison.Producer`, one generated `Egison.Rules.*` module and a scratch entry through `--emit-cps-only --emit-cps-bundle`, builds a signed ML-DSA-65 `.avm` cell with `cps2cell` + `avm-pkg build`, admits it through `lfi-verify` (`LFI-4003`) with `--lfi-sandbox`/`AVM_LFI_PINNED_REG=1`, refuses a tampered cell by signature, and runs the entry inside `cps_worker --image`; each cell's `x0` must equal the CPS/JIT reference for the same entry. `scripts/egison-cell all` covers all 17 generated rule modules (target, unordered, user-pair, stream and a `ListPairs` entry that reuses one cursor across two scans through `rewind`), and the default `Egison.Rules.MultisetHead` slice is pinned to `x0=217`. It also compiles each bundle with `--egison-specialize` and requires the `__sandbox_load`/`__sandbox_store` counts to stay unchanged (L3/L5 non-elision); `make egison-cell` runs the full sweep.
   Measured 2026-12-19 on both slices: `MultisetHead` (23 611 B, 32 functions,
@@ -207,6 +227,36 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   - **L3/L5 Non-Elision Invariant:** `--egison-specialize` and Liquid bounds proofs must **never** elide `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (`plan_lfi.md` L3) or bypass `LFI-5001` on untrusted/hosted cells.
 - **E7.3 — Hard Stop & Anti-Bloat Discipline:**
   Keep the E5/E6 bar intact: add no speculative GHC-style optimizer passes without a named-probe measurement; keep `multiset join`, `set join`, runtime matcher values, and non-`Int64` elements parked in `docs/data/egison/collection-join-candidates.tsv` outside v1 unless a concrete consumer requires them.
+  **Met (2026-12-20), audited rather than changed.** The rule has two halves and
+  both already have an enforcement path, so E7.3 adds no code and no new gate
+  check (the census stays at its measured counts).
+  *Parked vocabulary stays refused.* `scripts/egison-gen --selftest` is the
+  refusal, and `scripts/egison-conformance` runs it on every invocation
+  (`scripts/egison-conformance:1074`), so it is inside the gate chain and not a
+  one-time note. Measured on this host (exit 0, `python3 scripts/egison-gen
+  --selftest`): `ok   egison-gen selftest multiset-join-beyond-v1 refused` and
+  `ok   egison-gen selftest set-join-beyond-v1 refused`, so the two joins are
+  still named as beyond v1 rather than half-built. The record they point at is
+  itself checked: `ok   join-candidates: 7 recorded rows hold their join law`
+  in both conformance modes (plain and `EGISON_CERTIFIED_REWRITES=1`).
+  *No speculative pass exists.* The compiler carries exactly one Egison
+  optimizer flag, `--egison-specialize` (`lib/CliParser.ml`, `lib/CliEngine.ml`,
+  `lib/EgisonSpecialize.ml`), and it is the E6 pass with a measured named probe
+  (`fo_bench_order_batch`, 6.53 to 6.42 µs minimum). A search of `lib/*.ml` for
+  optimize/pass flags finds no second Egison rewriting pass, and the rows left
+  in `## Optimizer work the measurements justify` stay unbuilt, each gated on
+  the probe it must move. A future pass is admitted by the same bar, not by
+  this note.
+  *What would reopen it.* A concrete consumer that needs one of the parked
+  rows: a rule naming `multiset_join`/`set_join`, a matcher value built at
+  runtime, or a non-`Int64` element. Until then the refusal is the answer, and
+  its message names `docs/data/egison/collection-join-candidates.tsv`.
+  *Gate measurement.* The whole gate was run after this record and the site
+  check landed, under `nix develop git+file://$PWD#ocaml`: `315 passed, 21
+  explained gap(s), 0 failed`, exit 0. An earlier run in a plain
+  `nix-shell -p python3` failed one U25 selftest because `cargo` is not on that
+  PATH; it is a shell artefact, not a tree finding — the same run passed every
+  other U25 line and the devshell run is green.
 
 ## Cross-plan compatibility (2026-12-19)
 

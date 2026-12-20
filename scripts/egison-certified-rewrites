@@ -13,10 +13,10 @@ certificate is anchored by the `egison.certified_rewrites` edge in
 `mm0/trusted_edges.json`.
 
 Modes:
-  check                     prove every rule, verify the trusted edge
+  check                     prove every rule, verify its site and the trusted edge
   frozen                    run scripts/egison-bench --check (all 34 frozen checksums)
   apply SRC OUT             write SRC with the certified substitutions applied
-  selftest                  require a drifted rule (and a missing witness) to be refused
+  selftest                  require a drifted rule, an undeclared site and a dead rule to be refused
 
 Exit: 0 ok, 1 a rule refused or an edge is missing, 2 logos not found (gap).
 """
@@ -28,6 +28,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RULES = ROOT / "stdlib" / "egison" / "rules" / "certified_rewrites.egison"
@@ -176,6 +177,37 @@ def declared_rules(text: str) -> list[str]:
     return names
 
 
+def check_sites(rules: list[dict], root: pathlib.Path = ROOT) -> None:
+    """Every rule still has a live site that asks for it.
+
+    `apply` checks the declaration at rewrite time, but nothing ran that check
+    for the tree as it stands: a site could drop its `pragma
+    Certified_Rewrite(...)` and the rule would stay certified while no module
+    ever asked for it — a dead rule that still reads as evidence. The same goes
+    the other way: a rule whose `lhs` no longer appears at its site describes a
+    rewrite the tree does not make. Both are refusals here, so `check` measures
+    the tree and not only the proof. `root` is a parameter so `selftest` can
+    drive this over a scratch site.
+    """
+    for rule in rules:
+        site = root / rule["site"]
+        if not site.is_file():
+            raise Refused(f"{rule['name']}: site {rule['site']!r} is not in the tree")
+        text = site.read_text(encoding="utf-8")
+        if rule["name"] not in declared_rules(text):
+            raise Refused(
+                f"{rule['site']} does not declare `{rule['name']}`: the rule is "
+                "certified but no module asks for it, so add the pragma or "
+                "remove the rule"
+            )
+        if rule["lhs"] not in text:
+            raise Refused(
+                f"{rule['name']}: `{rule['lhs']}` is not present in "
+                f"{rule['site']}, so the rule has no site left; remove it from "
+                "the rule file rather than keeping a rewrite the tree cannot make"
+            )
+
+
 def apply_rules(rules: list[dict], text: str, rel: str) -> tuple[str, int]:
     """Apply this module's declared rules to its text; `(text, count)`.
 
@@ -231,8 +263,31 @@ def selftest(logos: str) -> int:
         pass
     else:
         raise Refused("selftest: an undeclared rewrite was applied")
+    # The site check runs on the tree and on a scratch copy that drops the
+    # pragma and one that drops the `lhs`, so both refusals are exercised.
+    check_sites(rules)
+    with tempfile.TemporaryDirectory(prefix="egison-certified-rewrites-") as scratch:
+        root = pathlib.Path(scratch)
+        site = root / rules[0]["site"]
+        site.parent.mkdir(parents=True, exist_ok=True)
+        site.write_text(site_text, encoding="utf-8")
+        check_sites([rules[0]], root)
+        for label, text in (
+            ("undeclared site", undeclared),
+            ("site without the lhs", "\n".join(
+                line for line in site_text.splitlines() if rules[0]["lhs"] not in line
+            )),
+        ):
+            site.write_text(text, encoding="utf-8")
+            try:
+                check_sites([rules[0]], root)
+            except Refused:
+                pass
+            else:
+                raise Refused(f"selftest: a {label} was accepted")
     print("[ok] egison-certified-rewrites selftest: equivalent rule accepted, drift refused")
     print("[ok] egison-certified-rewrites selftest: an undeclared rewrite is refused")
+    print("[ok] egison-certified-rewrites selftest: a dead rule (no declaring site, or no lhs) is refused")
     return 0
 
 
@@ -247,6 +302,7 @@ def main(argv: list[str]) -> int:
             return selftest(logos)
         if mode == "check":
             rules = verify_rules(logos)
+            check_sites(rules)
             check_edge(rules)
             print(f"[ok] egison-certified-rewrites: {len(rules)} rule(s) certified, edge `{EDGE_ID}` present")
             return 0
