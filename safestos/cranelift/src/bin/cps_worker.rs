@@ -81,6 +81,19 @@
 //! `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1` (`isolation::call_exec`). The explicit
 //! flag refuses to run unconfined when the host grants no user namespace.
 //!
+//! ## Optional VM sandbox
+//!
+//! `--vm-sandbox WRAPPER` re-execs the worker through an operator-supplied
+//! hypervisor launcher command as `<WRAPPER> <worker-exe> [worker args...]`,
+//! with `AVM_VM_SANDBOX_ACTIVE=1`. The wrapper must run that command inside the
+//! VM guest and preserve descriptors 0..5, so the image/CPS/arena/result
+//! handoff is unchanged. The flag strips its own pair from the forwarded args;
+//! a launch failure or a non-zero guest exit refuses with `LFI-7007`, never an
+//! unconfined fallback. L7's parent enables it with
+//! `AUSTRALVM_CPS_WORKER_VM_WRAPPER` (`isolation::call_exec`). No VMM launcher
+//! ships in this tree (cloud-hypervisor needs a guest image and KVM), so this
+//! is the host-side extension point, not a claim that a VM is present.
+//!
 //! `--cap-name TEXT` (repeatable) allocates `TEXT` on the host and passes
 //! `(pointer, length)` to the entry after the root indices. It exists for a
 //! caller that has no `.rodata` of its own; a cell that carries a data region
@@ -168,6 +181,12 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--vm-sandbox")
+        && std::env::var("AVM_VM_SANDBOX_ACTIVE").ok().as_deref() != Some("1")
+    {
+        let wrapper = flag(&args, "vm-sandbox")?;
+        return run_vm_sandboxed(&args, &wrapper);
+    }
     if args.iter().any(|a| a == "--os-sandbox")
         && std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() != Some("1")
     {
@@ -322,6 +341,40 @@ fn os_sandbox_profile(
         readable_dirs: readable,
         memory_max_bytes: None,
     })
+}
+
+/// Re-exec this worker through the operator's hypervisor wrapper, removing the
+/// `--vm-sandbox WRAPPER` pair from the forwarded arguments and marking the
+/// child as VM-confined so it does not wrap itself again.
+fn run_vm_sandboxed(args: &[String], wrapper: &str) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("LFI-7007: --vm-sandbox cannot resolve the worker path: {e}"))?;
+    let mut command = std::process::Command::new(wrapper);
+    command.arg(&exe);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--vm-sandbox" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    command.env("AVM_VM_SANDBOX_ACTIVE", "1");
+    let status = command.status().map_err(|e| {
+        format!("LFI-7007: --vm-sandbox cannot start the hypervisor wrapper '{wrapper}': {e}")
+    })?;
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(70) => Err("LFI-7004: the VM-wrapped worker refused the arena mapping".into()),
+        Some(code) => Err(format!(
+            "LFI-7007: the VM-wrapped worker exited with status {code}"
+        )),
+        None => Err(format!(
+            "LFI-7007: the VM-wrapped worker was killed by signal {}",
+            status.signal().unwrap_or(0)
+        )),
+    }
 }
 
 /// Re-exec this worker under `sandbox.rs`'s user/net/IPC namespace, seccomp and
@@ -691,11 +744,9 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
             || net_client_cert.is_some()
             || net_client_key.is_some())
     {
-        return Err(
-            "LFI-7003: --cap-net-range/--cap-net-timeout/--cap-net-ca/\
+        return Err("LFI-7003: --cap-net-range/--cap-net-timeout/--cap-net-ca/\
              --cap-net-client-cert/--cap-net-client-key need --cap-net-endpoint"
-                .to_string(),
-        );
+            .to_string());
     }
     if !net_endpoints.is_empty() && roots.is_empty() {
         return Err("LFI-7003: --cap-net-endpoint needs at least one --cap-root".to_string());
@@ -717,25 +768,26 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     };
     // mTLS client identity: a certificate chain and its PKCS#8 key, read and
     // parsed here; `NetPolicy` refuses an identity without a trust anchor.
-    let net_client = match (&net_client_cert, &net_client_key) {
-        (Some(cert_path), Some(key_path)) => {
-            let cert = std::fs::read(cert_path)
-                .map_err(|e| format!("LFI-7003: cannot read --cap-net-client-cert {cert_path:?}: {e}"))?;
-            let key = std::fs::read(key_path)
-                .map_err(|e| format!("LFI-7003: cannot read --cap-net-client-key {key_path:?}: {e}"))?;
-            Some(
-                austral_cranelift_bridge::netstd_mod::ClientIdentity::from_bytes(&cert, &key)
-                    .map_err(|e| format!("LFI-7003: --cap-net-client-*: {e}"))?,
-            )
-        }
-        (None, None) => None,
-        _ => {
-            return Err(
+    let net_client =
+        match (&net_client_cert, &net_client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert = std::fs::read(cert_path).map_err(|e| {
+                    format!("LFI-7003: cannot read --cap-net-client-cert {cert_path:?}: {e}")
+                })?;
+                let key = std::fs::read(key_path).map_err(|e| {
+                    format!("LFI-7003: cannot read --cap-net-client-key {key_path:?}: {e}")
+                })?;
+                Some(
+                    austral_cranelift_bridge::netstd_mod::ClientIdentity::from_bytes(&cert, &key)
+                        .map_err(|e| format!("LFI-7003: --cap-net-client-*: {e}"))?,
+                )
+            }
+            (None, None) => None,
+            _ => return Err(
                 "LFI-7003: --cap-net-client-cert and --cap-net-client-key must be given together"
                     .to_string(),
-            )
-        }
-    };
+            ),
+        };
     for (index, path) in roots.iter().enumerate() {
         let rights = match rights_args.get(index) {
             Some(text) => {
@@ -770,7 +822,11 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     }
     if let Some(raw) = optional_flag(args, "cap-write") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_write_dispatch as *const () as usize, "--cap-write")?;
+        install_thunk(
+            addr,
+            cap_write_dispatch as *const () as usize,
+            "--cap-write",
+        )?;
     }
     if let Some(raw) = optional_flag(args, "cap-list") {
         let addr = hex_addr(&raw)?;
@@ -782,18 +838,35 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     }
     if let Some(raw) = optional_flag(args, "cap-delete") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_delete_dispatch as *const () as usize, "--cap-delete")?;
+        install_thunk(
+            addr,
+            cap_delete_dispatch as *const () as usize,
+            "--cap-delete",
+        )?;
     }
     if let Some(raw) = optional_flag(args, "cap-rename") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_rename_dispatch as *const () as usize, "--cap-rename")?;
+        install_thunk(
+            addr,
+            cap_rename_dispatch as *const () as usize,
+            "--cap-rename",
+        )?;
     }
     for (flag_name, target) in [
         ("cap-net-dial", cap_net_dial_dispatch as *const () as usize),
         ("cap-net-read", cap_net_read_dispatch as *const () as usize),
-        ("cap-net-write", cap_net_write_dispatch as *const () as usize),
-        ("cap-net-shutdown", cap_net_shutdown_dispatch as *const () as usize),
-        ("cap-net-unsupported", cap_net_unsupported_dispatch as *const () as usize),
+        (
+            "cap-net-write",
+            cap_net_write_dispatch as *const () as usize,
+        ),
+        (
+            "cap-net-shutdown",
+            cap_net_shutdown_dispatch as *const () as usize,
+        ),
+        (
+            "cap-net-unsupported",
+            cap_net_unsupported_dispatch as *const () as usize,
+        ),
     ] {
         if let Some(raw) = optional_flag(args, flag_name) {
             let addr = hex_addr(&raw)?;
@@ -878,11 +951,13 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         }
     };
     let bti_state = if page_has_bti(entry) { "on" } else { "off" };
-    let sandbox_state = if std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
-        " sandbox=os"
-    } else {
-        ""
-    };
+    let mut sandbox_state = String::new();
+    if std::env::var("AVM_VM_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
+        sandbox_state.push_str(" sandbox=vm");
+    }
+    if std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
+        sandbox_state.push_str(" sandbox=os");
+    }
     println!(
         "entry={} x0={result} f64_bits={:#018x} bti={bti_state}{}{sandbox_state}",
         entry_name,
@@ -1088,13 +1163,7 @@ extern "C" fn cap_write_dispatch(
 /// a buffer too small for the whole listing is refused rather than truncated.
 /// The output buffer must be a host allocation (`--alloc`), never the read-only
 /// image.
-extern "C" fn cap_list_dispatch(
-    handle: i64,
-    name: u64,
-    len: i64,
-    out: u64,
-    out_cap: i64,
-) -> i64 {
+extern "C" fn cap_list_dispatch(handle: i64, name: u64, len: i64, out: u64, out_cap: i64) -> i64 {
     const MAX_LIST: i64 = 1 << 20;
     if !(0..=MAX_LIST).contains(&out_cap) || !host_range_ok(out, out_cap as u64) {
         return -1;
@@ -1151,11 +1220,7 @@ extern "C" fn cap_stat_dispatch(handle: i64, name: u64, len: i64, out: u64) -> i
         // SAFETY: the output range was checked against a host allocation and
         // the copy stays inside it.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                words.as_ptr().cast::<u8>(),
-                out as *mut u8,
-                STAT_WORDS,
-            );
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), out as *mut u8, STAT_WORDS);
         }
         0
     })
@@ -1215,10 +1280,7 @@ extern "C" fn cap_rename_dispatch(
 /// Run `f` with the root capability named by `handle` and its `Net` handle,
 /// opening the network handle on first use. A root without a policy, or an
 /// index the host never issued, refuses with `None`.
-fn with_net<T>(
-    handle: i64,
-    f: impl FnOnce(&RootCapability, u64) -> T,
-) -> Option<T> {
+fn with_net<T>(handle: i64, f: impl FnOnce(&RootCapability, u64) -> T) -> Option<T> {
     if handle < 0 {
         return None;
     }
@@ -1264,10 +1326,7 @@ extern "C" fn cap_net_dial_dispatch(
         return -1;
     };
     with_net(handle, |root, net| {
-        match root
-            .caps
-            .dial(net, "cell", &name, port as u16, tls != 0)
-        {
+        match root.caps.dial(net, "cell", &name, port as u16, tls != 0) {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -1286,9 +1345,11 @@ extern "C" fn cap_net_write_dispatch(handle: i64, data: u64, data_len: i64) -> i
     // SAFETY: the data range was checked against the mapped image or a host
     // allocation, and it lives for the whole call.
     let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, data_len as usize) };
-    with_net(handle, |root, net| match root.caps.net_write(net, "cell", bytes) {
-        Ok(written) => written as i64,
-        Err(_) => -1,
+    with_net(handle, |root, net| {
+        match root.caps.net_write(net, "cell", bytes) {
+            Ok(written) => written as i64,
+            Err(_) => -1,
+        }
     })
     .unwrap_or(-1)
 }
@@ -1327,9 +1388,11 @@ extern "C" fn cap_net_read_dispatch(handle: i64, out: u64, out_cap: i64) -> i64 
 /// The `--cap-net-shutdown ADDR` host function: `(handle) -> 0`. Half-closes
 /// the write side of a dialed connection; a refusal is -1.
 extern "C" fn cap_net_shutdown_dispatch(handle: i64) -> i64 {
-    with_net(handle, |root, net| match root.caps.net_shutdown(net, "cell") {
-        Ok(()) => 0,
-        Err(_) => -1,
+    with_net(handle, |root, net| {
+        match root.caps.net_shutdown(net, "cell") {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     })
     .unwrap_or(-1)
 }

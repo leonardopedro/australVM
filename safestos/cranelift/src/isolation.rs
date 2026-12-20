@@ -229,8 +229,19 @@ pub fn call_exec(
     // netns / seccomp / Landlock profile before compiling the CPS. Off by
     // default because the parent's `isolate = "process"` already gives a fresh
     // address space, and an older kernel may not grant the extra layers.
-    if std::env::var("AUSTRALVM_CPS_WORKER_OS_SANDBOX").ok().as_deref() == Some("1") {
+    if std::env::var("AUSTRALVM_CPS_WORKER_OS_SANDBOX")
+        .ok()
+        .as_deref()
+        == Some("1")
+    {
         command.arg("--os-sandbox");
+    }
+    // Optional VM/hypervisor defense-in-depth: the worker runs through the
+    // operator's launcher command, which must preserve descriptors 0..5.
+    if let Ok(wrapper) = std::env::var("AUSTRALVM_CPS_WORKER_VM_WRAPPER") {
+        if !wrapper.is_empty() {
+            command.arg("--vm-sandbox").arg(wrapper);
+        }
     }
     for arg in args {
         command.arg("--arg").arg(arg.to_string());

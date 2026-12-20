@@ -287,15 +287,17 @@ NIGHTLY = {
         # been red on a stale pin rather than on a failing test. Measured 235
         # passed on 2026-12-16 with `--no-default-features --lib`: the pin was
         # 8 behind the tree plus the new shared generation-identity formatter
-        # test in `worker.rs` (U23).
-        "passed": 235,
+        # test in `worker.rs` (U23). Measured 237 on 2026-12-20 with the same
+        # command after the U25 doctor test additions landed (the weekly lane
+        # went red on the stale 235 pin; `--list` reported 237 tests).
+        "passed": 237,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {
         "manifest": os.path.join(ROOT, "umbrella", "Cargo.toml"),
         "miri": False,
         "args": ["--no-default-features", "--test", "worker_ipc"],
-        "passed": 20,
+        "passed": 22,
         "asan_options": "detect_leaks=1:verbosity=1:handle_segv=0",
     },
 }
@@ -586,7 +588,7 @@ SUITES = {
     "SUITE_UMBRELLA_WORKER_IPC": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "worker_ipc"],
-        20,
+        22,
         False,
     ),
     # U23 driver wiring: the real `umbrella` binary runs a plain module's entry

@@ -4910,7 +4910,18 @@ check "LFI: an isolated module runs in its own address space (L7)" \
         && grep -q 'fn run_guest_in_arena' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'fn a_fault_in_the_module_does_not_reach_the_host' '$repo_root/safestos/cranelift/tests/isolation.rs' \
         && grep -q 'fn a_neighbour_arena_is_unmapped_in_the_child' '$repo_root/safestos/cranelift/tests/isolation.rs' \
-        && grep -q 'fn an_exec_worker_runs_in_a_fresh_image' '$repo_root/safestos/cranelift/tests/isolation.rs'"
+        && grep -q 'fn an_exec_worker_runs_in_a_fresh_image' '$repo_root/safestos/cranelift/tests/isolation.rs' \
+        && grep -q -- '--os-sandbox' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn os_sandbox_profile' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn the_os_sandbox_option_runs_the_image_confined' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q -- '--vm-sandbox' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn run_vm_sandboxed' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'LFI-7007' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'AVM_VM_SANDBOX_ACTIVE' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'AUSTRALVM_CPS_WORKER_VM_WRAPPER' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'fn the_vm_sandbox_option_refuses_when_the_wrapper_is_missing' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q 'fn the_vm_sandbox_option_runs_the_worker_through_the_wrapper' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q 'fn an_exec_worker_can_run_through_the_vm_wrapper' '$repo_root/safestos/cranelift/tests/isolation.rs'"
 
 # L9 (transport half): the two modes exist in one place, and the properties
 # the plan's acceptance gates name are measured by `tests/ipc.rs` rather than

@@ -196,12 +196,12 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   in `scripts/egison-conformance` scans six cells under breadth-first order,
   rewinds the same cursor and scans again, and must return the oracle
   checksum 948 499 900; a `rewind` at count 5 returns `-1` instead, so the case
-  bites (measured 2026-12-19). All 17 slices pass when built one invocation at a
-  time (17/17 `[ok]`, the `ListPairs` rewind cell among them, `x0` equal to its
-  JIT reference); one `all` invocation reaches 10 of 17 on this host and then
-  stops with `E6001 … Disk quota exceeded`, because each rule keeps its
-  hardware certificate under the work dir (2.8 GB after 10), so the `/tmp` size
-  is the limit and not the slice.
+  bites (measured 2026-12-19). All 17 slices pass, both one invocation at a time
+  and in one `all` invocation (17/17 `[ok]`, the `ListPairs` rewind cell among
+  them, `x0` equal to its JIT reference). The work directory lives under
+  `$AVM_EGISON_CELL_WORK` (default `target/egison-cell`) with its own `tmp`
+  exported as `TMPDIR`, and each rule's hardware certificate is written under
+  `$dir/hwjit` (about 2.8 GB per 10 rules).
   Package `stdlib/egison/` and generated `Egison.Rules.*` modules as signed `.avm` **v3** cells (`avm-manifest` `FORMAT_V4`/`FORMAT_V5` ML-DSA-65, `cps2cell` → `avm-exec` `linker.rs`) admitted by `lfi-verify` (`LFI-4003`), `load_with_bti` (`LFI-4002`), and `audit_sandbox_addresses` (`LFI-5001`), and runnable inside `cps_worker --image`.
   - **L6 bump-arena invariant:** because [`plan_lfi.md`](plan_lfi.md) L6's `PROT_NONE`-guarded bump arena treats `au_free` as a no-op (`LFI-6001` on exhaustion), E5's borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` reuse is mandatory for bounded-memory iterative matching/rewriting inside LFI cells.
   - **L3/L5 Non-Elision Invariant:** `--egison-specialize` and Liquid bounds proofs must **never** elide `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (`plan_lfi.md` L3) or bypass `LFI-5001` on untrusted/hosted cells.

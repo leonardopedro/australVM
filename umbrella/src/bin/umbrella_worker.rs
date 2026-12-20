@@ -43,6 +43,9 @@ struct Options {
     /// The admitted provider library. The exports to bind come from the project
     /// document's grants, not from a caller-supplied list.
     provider: Option<String>,
+    /// Optional hypervisor launcher: re-exec this worker through it before
+    /// mapping or compiling anything (`--vm-sandbox WRAPPER`).
+    vm_sandbox: Option<String>,
 }
 
 fn parse_options() -> Result<Options, String> {
@@ -54,6 +57,7 @@ fn parse_options() -> Result<Options, String> {
     let mut manifest = None;
     let mut project = None;
     let mut provider = None;
+    let mut vm_sandbox = None;
     while let Some(arg) = args.next() {
         let mut take = |what: &str| args.next().ok_or(format!("{what} needs a value"));
         match arg.as_str() {
@@ -91,6 +95,7 @@ fn parse_options() -> Result<Options, String> {
             "--manifest" => manifest = Some(take("--manifest")?),
             "--project" => project = Some(take("--project")?),
             "--provider" => provider = Some(take("--provider")?),
+            "--vm-sandbox" => vm_sandbox = Some(take("--vm-sandbox")?),
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
@@ -98,7 +103,7 @@ fn parse_options() -> Result<Options, String> {
         "usage: umbrella_worker --instance <u64> [--manifest <file>] \
          [--project <document> [--provider <cdylib>]] \
          [--adapter <cdylib> [--adapter-exports <a,b,…>]]… \
-         [--cps <file> --entry <name>]"
+         [--cps <file> --entry <name>] [--vm-sandbox <launcher>]"
             .to_string()
     })?;
     match (&cps, &entry) {
@@ -113,7 +118,44 @@ fn parse_options() -> Result<Options, String> {
         manifest,
         project,
         provider,
+        vm_sandbox,
     })
+}
+
+/// Re-exec this worker through the operator-supplied hypervisor launcher,
+/// removing the `--vm-sandbox WRAPPER` pair from the forwarded arguments and
+/// marking the child as VM-confined so it does not wrap itself again. The
+/// launcher receives `<WRAPPER> <worker-exe> [worker args...]` with descriptors
+/// 0..2 preserved; a missing or failing launcher is an error, never an
+/// unconfined fallback.
+fn run_vm_sandboxed(wrapper: &str) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("--vm-sandbox cannot resolve the worker path: {e}"))?;
+    let mut command = std::process::Command::new(wrapper);
+    command.arg(&exe);
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--vm-sandbox" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    command.env("AVM_VM_SANDBOX_ACTIVE", "1");
+    let status = command.status().map_err(|e| {
+        format!("--vm-sandbox cannot start the hypervisor wrapper '{wrapper}': {e}")
+    })?;
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!(
+            "--vm-sandbox: the wrapped worker exited with status {code}"
+        )),
+        None => Err(format!(
+            "--vm-sandbox: the wrapped worker was killed by signal {}",
+            status.signal().unwrap_or(0)
+        )),
+    }
 }
 
 /// Install the driver's grant document in this process, before any generation
@@ -216,6 +258,17 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Confinement before anything else: a worker asked to run in a VM must
+    // re-exec through the launcher before it maps or compiles any native code.
+    if let Some(wrapper) = &options.vm_sandbox {
+        if std::env::var("AVM_VM_SANDBOX_ACTIVE").ok().as_deref() != Some("1") {
+            if let Err(e) = run_vm_sandboxed(wrapper) {
+                eprintln!("umbrella_worker: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     // Authority first: a manifest that cannot be installed is a failure before
     // anything is mapped or compiled.
     let manifest_engine = match &options.manifest {

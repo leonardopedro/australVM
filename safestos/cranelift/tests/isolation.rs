@@ -173,7 +173,9 @@ fn an_exec_worker_runs_in_a_fresh_image() {
 fn an_exec_worker_can_run_through_the_os_sandbox() {
     let _guard = serial();
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     std::env::set_var("AUSTRALVM_CPS_WORKER", env!("CARGO_BIN_EXE_cps_worker"));
@@ -198,6 +200,42 @@ fn an_exec_worker_can_run_through_the_os_sandbox() {
     assert_eq!(reached, used, "this entry allocates nothing");
     std::env::remove_var("AUSTRALVM_CPS_WORKER");
     std::env::remove_var("AUSTRALVM_CPS_WORKER_OS_SANDBOX");
+}
+
+/// The optional VM/hypervisor wrapper is additive to L7: `call_exec` passes
+/// `--vm-sandbox WRAPPER` and the worker runs through the wrapper while the
+/// shared arena memfd, CPS memfd and result pipe survive the handoff.
+#[test]
+fn an_exec_worker_can_run_through_the_vm_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = serial();
+    let wrapper = std::env::temp_dir().join(format!("avm-vm-wrap-{}.sh", std::process::id()));
+    std::fs::write(&wrapper, "#!/bin/sh\nexec \"$@\"\n").expect("write wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod wrapper");
+    std::env::set_var("AUSTRALVM_CPS_WORKER", env!("CARGO_BIN_EXE_cps_worker"));
+    std::env::set_var("AUSTRALVM_CPS_WORKER_VM_WRAPPER", &wrapper);
+    let base = cps::install_shared_arena(64 * 1024).expect("install a shared arena");
+    let (base, len, used) = cps::arena_state(base).expect("installed");
+    let cps = cps_return_const(78);
+    let (result, reached) = isolation::call_exec(
+        isolation::WorkerImage {
+            cps: &cps,
+            entry: "run",
+        },
+        base,
+        len,
+        used,
+        &[],
+        10_000,
+        Duration::from_secs(20),
+    )
+    .unwrap_or_else(|e| panic!("the VM-wrapped worker must return a result: {e}"));
+    assert_eq!(result, 78);
+    assert_eq!(reached, used, "this entry allocates nothing");
+    std::env::remove_var("AUSTRALVM_CPS_WORKER");
+    std::env::remove_var("AUSTRALVM_CPS_WORKER_VM_WRAPPER");
+    let _ = std::fs::remove_file(&wrapper);
 }
 
 /// Without a worker binary the isolated mode refuses instead of quietly running

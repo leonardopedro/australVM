@@ -1762,12 +1762,7 @@ pub mod caps {
         /// size are reported without following a symbolic link; a symlink is
         /// refused as an escape. Metadata needs `read` for a file or `list` for
         /// a directory, so a handle that carries neither cannot probe the tree.
-        pub fn stat(
-            &self,
-            handle: u64,
-            caller: &str,
-            relative: &str,
-        ) -> Result<FileStat, FsError> {
+        pub fn stat(&self, handle: u64, caller: &str, relative: &str) -> Result<FileStat, FsError> {
             self.with_fs_handle(handle, caller, FsRights::NONE, |root, rights| {
                 if !rights.contains(FsRights::READ) && !rights.contains(FsRights::LIST) {
                     return Err(FsError::Denied(format!(

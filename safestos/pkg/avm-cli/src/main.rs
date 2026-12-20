@@ -3918,6 +3918,82 @@ fn absolute_work(path: &str) -> Result<PathBuf, String> {
 /// them. Folding them into each derivation's hash is what keeps a cached
 /// output from outliving a stricter helper: otherwise editing a check would
 /// leave a stored "success" for a build that check never ran on.
+/// Clone one recipe's `git+` source at the branch the plan names, flatten the
+/// checkout (and its submodules) into a deterministic tar archive with one top
+/// directory, then ingest it so the stage reads it by content address.
+fn hydrate_git_source(
+    store: &avm_cas::ChunkStore,
+    name: &str,
+    version: &str,
+    url: &str,
+    branch: &str,
+) -> Result<String, String> {
+    let repo = url.strip_prefix("git+").unwrap_or(url);
+    let temp = tempfile::Builder::new()
+        .prefix("avm-git-source-")
+        .tempdir()
+        .map_err(|e| format!("source {url}: {e}"))?;
+    let checkout = temp.path().join("source");
+    let clone = Command::new("git")
+        .args(["clone", "--depth", "1", "--branch", branch, "--", repo])
+        .arg(&checkout)
+        .output()
+        .map_err(|e| format!("source {url}: git clone: {e}"))?;
+    if !clone.status.success() {
+        return Err(format!(
+            "source {url}: git clone of branch `{branch}` failed: {}",
+            String::from_utf8_lossy(&clone.stderr).trim()
+        ));
+    }
+    let submodules = Command::new("git")
+        .arg("-C")
+        .arg(&checkout)
+        .args(["submodule", "update", "--init", "--recursive", "--depth", "1"])
+        .output()
+        .map_err(|e| format!("source {url}: git submodule: {e}"))?;
+    if !submodules.status.success() {
+        return Err(format!(
+            "source {url}: git submodule update failed: {}",
+            String::from_utf8_lossy(&submodules.stderr).trim()
+        ));
+    }
+    // Pack the checkout itself rather than `git archive` so initialized
+    // submodule content is included. GNU tar normalizes order, mtimes and
+    // ownership so the same revision produces the same source digest.
+    let archive = Command::new("tar")
+        .args([
+            "--sort=name",
+            "--mtime=@0",
+            "--owner=0",
+            "--group=0",
+            "--numeric-owner",
+            "--exclude=.git",
+            "-cf",
+            "-",
+            "-C",
+        ])
+        .arg(temp.path())
+        .arg("source")
+        .output()
+        .map_err(|e| format!("source {url}: tar: {e}"))?;
+    if !archive.status.success() {
+        return Err(format!(
+            "source {url}: packing checkout failed: {}",
+            String::from_utf8_lossy(&archive.stderr).trim()
+        ));
+    }
+    let (manifest, _) = store
+        .put_reader(
+            name,
+            version,
+            std::io::Cursor::new(&archive.stdout[..]),
+            None,
+            None,
+        )
+        .map_err(|e| format!("source {url}: {e}"))?;
+    Ok(hex(&manifest.identity_digest()))
+}
+
 /// Download one recipe source, refuse it unless it hashes to the plan's
 /// sha256, then ingest it so the stage can read it by content address.
 fn hydrate_source(
@@ -3928,8 +4004,11 @@ fn hydrate_source(
     want: &str,
 ) -> Result<String, String> {
     use sha2::Digest;
+    // Some recipe hosts (kernel.org) reject a request with no User-Agent, and
+    // fossies.org rejects generic agents but accepts curl's, which Termux uses.
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
+        .user_agent("curl/8.5.0")
         .build()
         .map_err(|e| format!("source {url}: {e}"))?;
     let response = client
@@ -4165,22 +4244,43 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
                     .get("url")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| format!("`{name}`: source_urls needs a `url`"))?;
-                let sha256 = entry
-                    .get("sha256")
+                let version = value
+                    .get("version")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| format!("`{name}`: source_urls needs a `sha256`"))?;
-                let digest = match hydrated.get(sha256) {
-                    Some(digest) => digest.clone(),
-                    None => {
-                        let version = value
-                            .get("version")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("0");
-                        let digest =
-                            hydrate_source(&store, name, version, url, sha256)?;
-                        hydrated.insert(sha256.to_string(), digest.clone());
-                        hydrated_here += 1;
-                        digest
+                    .unwrap_or("0");
+                let digest = if url.starts_with("git+") {
+                    let branch = entry
+                        .get("git_branch")
+                        .and_then(|v| v.as_str())
+                        .filter(|branch| !branch.is_empty())
+                        .ok_or_else(|| {
+                            format!("`{name}`: git source_urls needs a `git_branch`")
+                        })?;
+                    let key = format!("git:{url}@{branch}");
+                    match hydrated.get(&key) {
+                        Some(digest) => digest.clone(),
+                        None => {
+                            let digest =
+                                hydrate_git_source(&store, name, version, url, branch)?;
+                            hydrated.insert(key, digest.clone());
+                            hydrated_here += 1;
+                            digest
+                        }
+                    }
+                } else {
+                    let sha256 = entry
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| format!("`{name}`: source_urls needs a `sha256`"))?;
+                    match hydrated.get(sha256) {
+                        Some(digest) => digest.clone(),
+                        None => {
+                            let digest =
+                                hydrate_source(&store, name, version, url, sha256)?;
+                            hydrated.insert(sha256.to_string(), digest.clone());
+                            hydrated_here += 1;
+                            digest
+                        }
                     }
                 };
                 spec.sources.push(digest);
@@ -4254,13 +4354,13 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
             merge_dependency_sysroot(&dest, &outs)?;
             Some(dest)
         };
-        let wrapper_dir = if dep_outputs.is_empty() {
-            None
-        } else {
+        let stage_dir = work.join("stages").join(name);
+        let wrapper_dir = {
             let dir = work.join("wrappers").join(name);
             write_dependency_wrappers(
                 &dir,
                 merged_sysroot.as_deref(),
+                &stage_dir.join("out"),
                 &dep_outputs,
                 &toolchain.path,
             )?;
@@ -4332,7 +4432,6 @@ fn cmd_build_chain(ctx: &Ctx, args: &[String]) -> Result<String, String> {
         // output is materialized at the path it was built at, and a tool that
         // bakes its own prefix into generated files (musl-gcc's specs) then
         // still resolves through the dependency's `out`.
-        let stage_dir = work.join("stages").join(name);
         let stage_root = stage_dir.display().to_string();
         let guest_stage_root = guest_work_root.as_ref().map(|_| {
             avm_exec::hermetic_path(&work, &stage_dir)
@@ -4486,6 +4585,7 @@ fn merge_tree(src: &Path, dest: &Path) -> Result<(), String> {
 fn write_dependency_wrappers(
     dir: &Path,
     sysroot: Option<&Path>,
+    self_out: &Path,
     deps: &[(String, PathBuf)],
     toolchain_path: &[PathBuf],
 ) -> Result<(), String> {
@@ -4501,44 +4601,175 @@ fn write_dependency_wrappers(
     for slot in slots {
         rpath.push_str(&format!(":$ORIGIN/../../{slot}/lib"));
     }
-    let sysroot_flags = match sysroot {
-        Some(path) => format!(
-            "-isystem '{}' -L'{}'",
-            path.join("include").display(),
-            path.join("lib").display()
-        ),
+    let compile_search = match sysroot {
+        Some(path) => {
+            let include = path.join("include");
+            let mut flags = format!("-isystem '{}'", include.display());
+            // Some Termux recipes install headers under `include/<name>/` and
+            // tell consumers to add `-I$TERMUX_PREFIX/include/<name>`. Adding
+            // the merged sysroot's own include subdirectories keeps those
+            // `#include <name/...>` probes working while dependencies live in
+            // the isolated sysroot instead of the shared prefix.
+            let mut dirs: Vec<PathBuf> = std::fs::read_dir(&include)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|entry| entry.is_dir())
+                .collect();
+            dirs.sort();
+            for dir in dirs {
+                flags.push_str(&format!(" -isystem '{}'", dir.display()));
+            }
+            flags
+        }
         None => String::new(),
     };
-    let compile_flags = format!(
-        "{sysroot_flags} -Wl,--enable-new-dtags -Wl,-z,max-page-size=16384 \
-         -Wl,-rpath,'{rpath}'"
-    );
     let link_search = match sysroot {
         Some(path) => format!("-L'{}' ", path.join("lib").display()),
         None => String::new(),
     };
+    let compile_flags = format!(
+        "{compile_search} {link_search}-Wl,--enable-new-dtags -Wl,-z,max-page-size=16384 \
+         -Wl,-rpath,'{rpath}'"
+    );
     let link_flags = format!(
         "{link_search}--enable-new-dtags -z max-page-size=16384 -rpath '{rpath}'"
     );
-    let preamble = "#!/bin/sh\n\
+    let mut rpath_cases = String::new();
+    rpath_cases.push_str(&format!(
+        "          '{}') _rpath_entry='$ORIGIN/../lib' ;;\n",
+        shell_single_quote(&self_out.join("lib").display().to_string())
+    ));
+    for (slot, out) in deps {
+        rpath_cases.push_str(&format!(
+            "          '{}') _rpath_entry='$ORIGIN/../../{slot}/lib' ;;\n",
+            shell_single_quote(&out.join("lib").display().to_string())
+        ));
+    }
+    let preamble = format!(
+        "#!/bin/sh\n\
          # generated by `avm-pkg build-chain` (PLAN_termux_avm_pkg.md §3.2)\n\
          self=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
          oldifs=$IFS\n\
          IFS=:\n\
          rest=\n\
          for d in $PATH; do\n\
-         \x20   [ \"$d\" = \"$self\" ] || rest=\"${rest:+$rest:}$d\"\n\
+         \x20   [ \"$d\" = \"$self\" ] || rest=\"${{rest:+$rest:}}$d\"\n\
          done\n\
          IFS=$oldifs\n\
          PATH=$rest\n\
          export PATH\n\
-         ";
+         rewrite_rpath() {{\n\
+         \x20   _rpath_value=$1\n\
+         \x20   _rpath_out=\n\
+         \x20   _old_ifs=$IFS\n\
+         \x20   IFS=:\n\
+         \x20   set -f\n\
+         \x20   for _rpath_entry in $_rpath_value; do\n\
+         \x20       case \"$_rpath_entry\" in\n\
+         \x20           '') ;;\n\
+         \x20           /*)\n\
+         \x20               case \"$_rpath_entry\" in\n\
+         {rpath_cases}\
+\
+         \x20                   *) _rpath_entry= ;;\n\
+         \x20               esac\n\
+         \x20               ;;\n\
+         \x20       esac\n\
+         \x20       if [ -n \"$_rpath_entry\" ]; then\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then\n\
+         \x20               _rpath_out=\"$_rpath_out:$_rpath_entry\"\n\
+         \x20           else\n\
+         \x20               _rpath_out=$_rpath_entry\n\
+         \x20           fi\n\
+         \x20       fi\n\
+         \x20   done\n\
+         \x20   IFS=$_old_ifs\n\
+         \x20   set +f\n\
+         }}\n\
+         compile_only=\n\
+         for arg in \"$@\"; do\n\
+         \x20   case \"$arg\" in\n\
+         \x20       -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dumpversion|-dumpmachine|-print-*)\n\
+         \x20           compile_only=1 ;;\n\
+         \x20   esac\n\
+         done\n\
+         n=$#\n\
+         while [ \"$n\" -gt 0 ]; do\n\
+         \x20   arg=$1\n\
+         \x20   shift\n\
+         \x20   n=$((n - 1))\n\
+         \x20   case \"$arg\" in\n\
+         \x20       -Wl,-rpath,*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,-rpath,}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,-rpath,$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,-rpath=*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,-rpath=}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,-rpath=$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,--rpath,*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,--rpath,}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,--rpath,$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,--rpath=*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,--rpath=}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,--rpath=$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,-R,*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,-R,}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,-R,$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,-R=*)\n\
+         \x20           rewrite_rpath \"${{arg#-Wl,-R=}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-Wl,-R=$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -rpath=*)\n\
+         \x20           rewrite_rpath \"${{arg#-rpath=}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-rpath=$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       --rpath=*)\n\
+         \x20           rewrite_rpath \"${{arg#--rpath=}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"--rpath=$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -R?*)\n\
+         \x20           rewrite_rpath \"${{arg#-R}}\"\n\
+         \x20           if [ -n \"$_rpath_out\" ]; then set -- \"$@\" \"-R$_rpath_out\"; fi\n\
+         \x20           ;;\n\
+         \x20       -Wl,-rpath|-Wl,--rpath|-Wl,-R|-rpath|--rpath|-R)\n\
+         \x20           if [ \"$n\" -gt 0 ]; then\n\
+         \x20               next=$1\n\
+         \x20               shift\n\
+         \x20               n=$((n - 1))\n\
+         \x20               case \"$next\" in\n\
+         \x20                   -Wl,*) next_prefix='-Wl,'; next_value=${{next#-Wl,}} ;;\n\
+         \x20                   *) next_prefix=; next_value=$next ;;\n\
+         \x20               esac\n\
+         \x20               rewrite_rpath \"$next_value\"\n\
+         \x20               if [ -n \"$_rpath_out\" ]; then\n\
+         \x20                   set -- \"$@\" \"$arg\" \"$next_prefix$_rpath_out\"\n\
+         \x20               fi\n\
+         \x20           fi\n\
+         \x20           ;;\n\
+         \x20       *)\n\
+         \x20           set -- \"$@\" \"$arg\"\n\
+         \x20           ;;\n\
+         \x20   esac\n\
+         done\n\
+         "
+    );
     let (compilers, linkers) = dependency_tool_names(toolchain_path);
     for tool in compilers {
         write_wrapper(
             dir,
             &tool,
-            &format!("{preamble}exec {tool} {compile_flags} \"$@\"\n"),
+            &format!(
+                "{preamble}if [ -n \"$compile_only\" ]; then\n\
+                 \x20   exec {tool} {compile_search} \"$@\"\n\
+                 fi\n\
+                 exec {tool} {compile_flags} \"$@\"\n"
+            ),
         )?;
     }
     for tool in linkers {
@@ -4549,6 +4780,10 @@ fn write_dependency_wrappers(
         )?;
     }
     Ok(())
+}
+
+fn shell_single_quote(value: &str) -> String {
+    value.replace('\'', "'\\''")
 }
 
 /// The compiler and linker names a build can invoke. A cross toolchain suffixes
@@ -10593,8 +10828,8 @@ cp '{plan}' "$PLAN"
 
         let wrappers = root.path().join("wrappers");
         let deps = vec![
-            ("aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo".to_string(), lib),
-            ("bbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_string(), tool),
+            ("aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo".to_string(), lib.clone()),
+            ("bbbbbbbbbbbbbbbbbbbbbbbbbb-tool".to_string(), tool.clone()),
         ];
         let toolbin = root.path().join("toolbin");
         std::fs::create_dir_all(&toolbin).unwrap();
@@ -10603,7 +10838,19 @@ cp '{plan}' "$PLAN"
             b"#!/bin/sh\n",
         )
         .unwrap();
-        write_dependency_wrappers(&wrappers, Some(&sysroot), &deps, &[toolbin]).unwrap();
+        std::fs::write(toolbin.join("cc"), b"#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                toolbin.join("cc"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let self_out = root.path().join("selfout");
+        write_dependency_wrappers(&wrappers, Some(&sysroot), &self_out, &deps, &[toolbin.clone()])
+            .unwrap();
         let cc = std::fs::read_to_string(wrappers.join("cc")).unwrap();
         assert!(
             cc.contains(&format!("-isystem '{}'", sysroot.join("include").display())),
@@ -10631,12 +10878,56 @@ cp '{plan}' "$PLAN"
         );
         let ld = std::fs::read_to_string(wrappers.join("ld")).unwrap();
         assert!(ld.contains("-rpath '$ORIGIN/../lib"), "{ld}");
-        assert!(!ld.contains("-Wl,"), "the linker wrapper passes ld flags directly: {ld}");
+        let ld_exec = ld.lines().last().unwrap();
+        assert!(
+            ld_exec.starts_with("exec ld ") && !ld_exec.contains("-Wl,"),
+            "the linker wrapper passes ld flags directly: {ld_exec}"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(wrappers.join("cc")).unwrap().permissions().mode();
             assert_eq!(mode & 0o111, 0o111, "a wrapper must be executable");
         }
+        let output = Command::new(wrappers.join("cc"))
+            .args([
+                format!("-Wl,-rpath,{}/lib", self_out.display()),
+                format!("-Wl,-rpath,{}/lib", lib.display()),
+                "-Wl,-rpath,/elsewhere".to_string(),
+            ])
+            .arg("keep")
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", toolbin.display()),
+            )
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let args: Vec<&str> = printed.lines().collect();
+        assert!(
+            args.contains(&"-Wl,-rpath,$ORIGIN/../lib"),
+            "the stage's own libdir becomes a relative entry: {printed}"
+        );
+        assert!(
+            args.contains(&"-Wl,-rpath,$ORIGIN/../../aaaaaaaaaaaaaaaaaaaaaaaaaa-libfoo/lib"),
+            "a dependency libdir becomes its relative slot: {printed}"
+        );
+        assert!(!printed.contains("/elsewhere"), "{printed}");
+        assert!(args.contains(&"keep"), "{printed}");
+
+        let compile_only = Command::new(wrappers.join("cc"))
+            .args(["-c", "unit.c", "-o", "unit.o"])
+            .env("PATH", format!("{}:/usr/bin:/bin", toolbin.display()))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&compile_only.stdout);
+        assert!(
+            printed.contains(&sysroot.join("include").display().to_string()),
+            "compile-only calls keep the include path: {printed}"
+        );
+        assert!(
+            !printed.contains("-Wl,") && !printed.contains("-L"),
+            "compile-only calls must not get linker flags: {printed}"
+        );
     }
 }

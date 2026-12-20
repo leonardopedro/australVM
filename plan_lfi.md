@@ -101,9 +101,14 @@ device), and reconciled with
     `au_cap_write`, `au_cap_list`, `au_cap_stat`, `au_cap_delete`,
     `au_cap_rename`, `au_cap_net_*` + optional mTLS client identity flags
     `--cap-net-client-cert`/`--cap-net-client-key`) and the opt-in
-    `cps_worker --os-sandbox` OS profile **landed 2026-12-18/19**; remaining =
-    optional VM/hypervisor wrapping on host, and on-device Android `cps_worker`
-    / termux-app run on hardware (hardware-blocked).
+    `cps_worker --os-sandbox` OS profile **landed 2026-12-18/19**; the optional
+    VM/hypervisor wrapping **extension point** (`cps_worker --vm-sandbox
+    WRAPPER`, `AUSTRALVM_CPS_WORKER_VM_WRAPPER`, `LFI-7007` on a missing
+    wrapper, `sandbox=vm`) landed 2026-12-19 and `umbrella_worker --vm-sandbox
+    WRAPPER` landed 2026-12-20 for the trusted-native worker — no VMM launcher
+    ships in this tree (no KVM/guest image here), so a real VM launch stays a
+    host input and an explained gap; on-device Android `cps_worker` / termux-app run on
+    hardware remains hardware-blocked.
   - **L10 / L11 / L12:** L10 stage C Android renderer (host repo), L11 on-device
     scaling measurements (hardware-blocked), L12 C.3(3) vendor-triggered GPU
     device loss (hardware-blocked). Do NOT synthesize CPU-only L4 opcode
