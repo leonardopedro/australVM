@@ -19,4 +19,11 @@ module Egison.MathedAdapter is
     `RESULT` line after the payload.
     """
     function render(op: Int64, cells: Target, count: Index): Int64;
+
+    """
+    Run one editor rule over a pre-sliced body and return a checksum of the
+    result cells (no host printing), so a sealed cell with no print thunk can
+    be verified by its return value. `op` codes match `render`.
+    """
+    function renderChecksum(op: Int64, cells: Target, count: Index): Int64;
 end module.

@@ -27,6 +27,7 @@
 import Egison.Core (
     Target,
     allocate,
+    allocateExact,
     put,
     get,
     release
@@ -296,5 +297,44 @@ module body Egison.MathedAdapter is
         printCells(result, total);
         release(work);
         return 0;
+    end;
+
+    function renderChecksum(op: Int64, cells: Target, count: Index): Int64 is
+        var work: Target := allocateExact((count * 3) + 16);
+        var i: Index := 0;
+        while i < count do
+            put(work, i, get(cells, i));
+            i := i + 1;
+        end while;
+        var total: Index := count;
+        var selected: Target := allocateExact((count / 3) + 2);
+        var result: Target := work;
+        if op = 1 then
+            total := rewriteAll(work, total);
+        else if op = 2 then
+            total := assocAll(work, total);
+        else if op = 3 then
+            total := distribAll(work, total);
+        else if op = 4 then
+            total := selectAll(work, total, 1, selected);
+            result := selected;
+        else if op = 5 then
+            total := selectAll(work, total, 2, selected);
+            result := selected;
+        else
+            total := 0 : Index;
+        end if;
+        var checksum: Int64 := @embed(Int64, "$1", total);
+        var k: Index := 0;
+        while k < total do
+            let cell: Int64 := get(result, k);
+            checksum := checksum * 131;
+            checksum := checksum - ((checksum / 1000000007) * 1000000007);
+            checksum := checksum + (cell + 16);
+            checksum := checksum - ((checksum / 1000000007) * 1000000007);
+            k := k + 1;
+        end while;
+        release(work);
+        return checksum;
     end;
 end module body.

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # extended.md EX5: optional out-of-process ANTT_CORE_BIN recheck.
+# This is solely the EX5 no-linkage/subprocess seam for australVM; it is not
+# `../unfer/scripts/check-ultrafinitist-usmk`, the UL0–UL8 MM0/Rust/Why3/LRAT
+# gate. The two check different things and share only a name (EX5b).
 #
 # `../rattle/antt` is an unmaintained, unaudited research preview. It is never
 # linked into `safestos/cranelift`, `safestos/adapter-rt`, or `safestos/pkg`.
@@ -22,11 +25,14 @@ check_linkage() {
         "$base/safestos/cranelift/Cargo.toml"
         "$base/safestos/adapter-rt/Cargo.toml"
         "$base/safestos/pkg/Cargo.toml"
+        "$base/umbrella/Cargo.toml"
     )
     local locks=(
         "$base/safestos/cranelift/Cargo.lock"
         "$base/safestos/adapter-rt/Cargo.lock"
         "$base/safestos/pkg/Cargo.lock"
+        "$base/umbrella/Cargo.lock"
+        "$base/../suzuri/Cargo.lock"
     )
     for f in "${crates[@]}" "${locks[@]}"; do
         [ -f "$f" ] || continue

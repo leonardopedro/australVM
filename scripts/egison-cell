@@ -395,6 +395,147 @@ PY
   fi
   echo "  [ok] JIT reference returns $expected"
 
+  if [ "$RULE" = ListPairs ]; then
+    echo "== $RULE: L6 fixed-arena control (modhost, arena_bytes = 16384)"
+    local adir="$WORK/ListPairs-arena"
+    mkdir -p "$adir/tight" "$adir/exhaust"
+    local abs_core="$ROOT/stdlib/egison/Core.aui,$ROOT/stdlib/egison/Core.aum"
+    # A fixed-arena rewind control: one Target is scanned twice by resetting
+    # the indices in place (the `rewind` shape). A second program allocates a
+    # new Target on every pass instead; in the same 16384-byte arena that
+    # must stop with LFI-6001. The sources stay single-module on Egison.Core:
+    # the multi-module hosted bundle currently trips a CPS verifier failure in
+    # `ListPairs.advanceRow` that is unrelated to the L6 arena.
+    cat > "$adir/tight/ArenaEntry.aum" <<'EOF'
+import Egison.Core (
+    Target,
+    allocate,
+    put,
+    get
+);
+module body EgisonRulesArena is
+    function result(): Int64 is
+        let target: Target := allocate(3);
+        put(target, 0, 7);
+        put(target, 1, 8);
+        put(target, 2, 9);
+        var total: Int64 := 0;
+        var pass: Index := 0;
+        while pass < 2 do
+            var i: Index := 0;
+            while i < 2 do
+                var j: Index := i + 1;
+                while j < 3 do
+                    let left: Int64 := get(target, i);
+                    let right: Int64 := get(target, j);
+                    total := total * 131;
+                    total := total - ((total / 1000000007) * 1000000007);
+                    total := total + ((left * 31) + right);
+                    total := total - ((total / 1000000007) * 1000000007);
+                    j := j + 1;
+                end while;
+                i := i + 1;
+            end while;
+            pass := pass + 1;
+        end while;
+        return total;
+    end;
+end module body.
+EOF
+    cat > "$adir/exhaust/ListPairsExhaust.aum" <<'EOF'
+import Egison.Core (
+    Target,
+    allocate,
+    put,
+    get
+);
+module body ListPairsExhaust is
+    function run(): Int64 is
+        var total: Int64 := 0;
+        var pass: Index := 0;
+        while pass < 4096 do
+            let target: Target := allocate(3);
+            put(target, 0, 7);
+            put(target, 1, 8);
+            put(target, 2, 9);
+            total := total + get(target, 0);
+            pass := pass + 1;
+        end while;
+        return total;
+    end;
+end module body.
+EOF
+    local manifest_file="$adir/tight/module.toml"
+    cat > "$manifest_file" <<'EOF'
+[module]
+name = "list_pairs_arena"
+version = "0.1.0"
+archetypes = ["austral_cps"]
+archetype = "austral_cps"
+entry = "main"
+
+[limits]
+fuel = 100000000
+arena_bytes = 16384
+
+[grants]
+kernel = []
+EOF
+    cp "$manifest_file" "$adir/exhaust/module.toml"
+    local modhost
+    modhost=$(pick modhost \
+      "$ROOT/modhost" \
+      "$ROOT/safestos/cranelift/target/release/modhost" \
+      "$ROOT/safestos/cranelift/target/debug/modhost") || return 2
+    export AVM_SANDBOX_BASE=0 AVM_SANDBOX_LIMIT=9223372036854775807
+    (
+      cd "$adir/tight" &&
+        "$AUSTRAL" compile "$abs_core" "$adir/tight/ArenaEntry.aum" \
+          --no-entrypoint --use-cps-jit --target-type=c \
+          --emit-cps-only --emit-cps-bundle --emit-cps=module.cps \
+          --output=module.c --allow-all --lfi-sandbox
+    ) >"$adir/tight/compile.out" 2>"$adir/tight/compile.err"
+    [ -s "$adir/tight/module.cps" ] || {
+      echo "egison-cell: L6 tight-arena module did not compile" >&2
+      tail -20 "$adir/tight/compile.err" >&2
+      return 1
+    }
+    local tight_out tight_rc
+    set +e
+    tight_out=$("$modhost" host "$adir/tight" --call result 2>&1)
+    tight_rc=$?
+    set -e
+    printf '%s\n' "$tight_out" > "$adir/tight/run.log"
+    if [ "$tight_rc" -ne 0 ] || ! printf '%s\n' "$tight_out" | grep -Eq "^result: $expected$"; then
+      echo "egison-cell: L6 rewind loop did not complete in a 16384-byte arena (exit $tight_rc): $tight_out" >&2
+      return 1
+    fi
+    echo "  [ok] rewind loop completes in a fixed 16384-byte L6 arena (result: $expected)"
+    (
+      cd "$adir/exhaust" &&
+        "$AUSTRAL" compile "$abs_core" "$adir/exhaust/ListPairsExhaust.aum" \
+          --no-entrypoint --use-cps-jit --target-type=c \
+          --emit-cps-only --emit-cps-bundle --emit-cps=module.cps \
+          --output=module.c --allow-all --lfi-sandbox
+    ) >"$adir/exhaust/compile.out" 2>"$adir/exhaust/compile.err"
+    [ -s "$adir/exhaust/module.cps" ] || {
+      echo "egison-cell: L6 un-rewound control did not compile" >&2
+      tail -20 "$adir/exhaust/compile.err" >&2
+      return 1
+    }
+    local ex_out ex_rc
+    set +e
+    ex_out=$("$modhost" host "$adir/exhaust" --call run 2>&1)
+    ex_rc=$?
+    set -e
+    printf '%s\n' "$ex_out" > "$adir/exhaust/run.log"
+    if [ "$ex_rc" -eq 0 ] || ! printf '%s' "$ex_out" | grep -q 'LFI-6001: arena exhausted'; then
+      echo "egison-cell: L6 un-rewound loop did not trigger LFI-6001 (exit $ex_rc): $ex_out" >&2
+      return 1
+    fi
+    echo "  [ok] un-rewound loop triggers LFI-6001 in the same 16384-byte arena (exit $ex_rc)"
+  fi
+
   cat > "$dir/plan.json" <<EOF
 {"derivations":[
   {"name":"egison_rules_cell","version":"1.0.0","builder_symbol":"austral.translate",

@@ -307,6 +307,12 @@ let gate_hardware_bounds (prepared: prepared_module) : unit =
       ErrorText.Text "No module was emitted. A build is admitted only with a \
                       certificate; a tree without the bridge cannot produce one." ]
   | Some verdict when verdict.HardwareBoundsGate.v_admitted ->
+    (* EX2b: a contract-free module still gets a hardware-gate ledger; a
+       contracted module already wrote its Liquid ledger and this is a no-op. *)
+    LiquidWhy3.write_hardware_ledger ~module_name:verdict.HardwareBoundsGate.v_module
+      ~goals:verdict.HardwareBoundsGate.v_goals
+      ~lane:verdict.HardwareBoundsGate.v_lane
+      ~sha256:verdict.HardwareBoundsGate.v_sha256;
     if verdict.HardwareBoundsGate.v_goals > 0 then begin
       let certificate =
         match verdict.HardwareBoundsGate.v_sha256 with

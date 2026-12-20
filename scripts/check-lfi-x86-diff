@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# extended.md EX5: optional x86-model differential cross-check.
+# extended.md EX5: optional x86-model differential cross-check (EX5b: this
+# seam is distinct from `../unfer/scripts/check-ultrafinitist-usmk`).
 #
 # `../rattle/x86-model` is a read-only reference (Apache-2.0, Copyright 2026
 # Anthropic PBC). Its Lean runner is invoked strictly out-of-process, never
@@ -20,10 +21,14 @@ linkage_ok() {
     for f in "$base/safestos/cranelift/Cargo.toml" \
              "$base/safestos/cranelift/Cargo.lock" \
              "$base/safestos/adapter-rt/Cargo.toml" \
+             "$base/safestos/adapter-rt/Cargo.lock" \
              "$base/safestos/pkg/Cargo.toml" \
-             "$base/safestos/pkg/Cargo.lock"; do
+             "$base/safestos/pkg/Cargo.lock" \
+             "$base/umbrella/Cargo.toml" \
+             "$base/umbrella/Cargo.lock" \
+             "$base/../suzuri/Cargo.lock"; do
         [ -f "$f" ] || continue
-        if grep -Eqi 'rattle|antt[-_]core|antt_core' "$f"; then
+        if grep -Eqi 'rattle|antt[-_]core|antt_core|why3|name = "z3"|cvc5' "$f"; then
             echo "[FAIL] forbidden rattle/ANTT linkage in $f" >&2
             bad=1
         fi

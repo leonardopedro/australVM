@@ -94,7 +94,7 @@ let goals_in (mlw_path : string) : string list =
     normal shell. A missing config stays the structured `NoEngine`/`Unknown`
     path; supplying `-C` never claims a proof.
 *)
-let why3_config_arg () : string =
+let why3_config_path () : string option =
   let candidates =
     [ Sys.getenv_opt "WHY3_CONFIG";
       (match Sys.getenv_opt "XDG_CONFIG_HOME" with
@@ -104,8 +104,11 @@ let why3_config_arg () : string =
        | Some h -> Some (Filename.concat h ".why3.conf")
        | None -> None) ]
   in
-  match List.find_opt (fun p -> Sys.file_exists p)
-          (List.filter_map (fun p -> p) candidates) with
+  List.find_opt (fun p -> Sys.file_exists p)
+    (List.filter_map (fun p -> p) candidates)
+
+let why3_config_arg () : string =
+  match why3_config_path () with
   | Some p -> " -C " ^ Filename.quote p
   | None -> ""
 
@@ -121,10 +124,11 @@ let read_bytes (path : string) : string option =
     Some s
   with Sys_error _ -> None
 
-(** Hex digest used for every cache-key field. `Digest` (MD5) is only a
-    content address: a collision would be a cache hit, so every field's bytes
-    are also carried into the key text before the final digest. *)
-let hex_digest (s : string) : string = Digest.to_hex (Digest.string s)
+(** Hex digest used for every cache-key field (SHA-256, EX1b). Every field's
+    bytes are carried into the key text before the final digest, so a digest
+    collision alone cannot turn a different build into a cache hit. *)
+let hex_digest (s : string) : string =
+  Digestif.SHA256.(to_hex (digest_string s))
 
 (** A stable one-line spelling of a pragma, so the active
     `Liquid_Profile(<lane>)` / `Ultrafinitist` profile is part of the key. *)
@@ -190,29 +194,75 @@ let trusted_edges_digest () : string =
   | Some b -> hex_digest b
   | None -> "absent"
 
+(** EX1b: the resolved Why3 config and the certified-rewrite rule file are
+    inputs to a verdict, so they are hashed into the cache key too. *)
+let why3_config_digest () : string =
+  match why3_config_path () with
+  | Some p -> (
+      match read_bytes p with
+      | Some b -> hex_digest b
+      | None -> "absent")
+  | None -> "absent"
+
+let certified_rewrites_path () : string =
+  match Sys.getenv_opt "AUSTRALVM_CERTIFIED_REWRITES" with
+  | Some p when String.trim p <> "" -> String.trim p
+  | _ -> "stdlib/egison/rules/certified_rewrites.egison"
+
+let certified_rewrites_digest () : string =
+  match read_bytes (certified_rewrites_path ()) with
+  | Some b -> hex_digest b
+  | None -> "absent"
+
+let has_certified_rewrite () : bool =
+  List.exists
+    (function
+      | Common.LiquidPragma (k, _) ->
+         String.lowercase_ascii (String.trim k) = "certified_rewrite"
+      | _ -> false)
+    (Compiler_plugin.get_module_pragmas ())
+
+(** The edges a Liquid verdict actually relies on: the pass-emission edge
+    that produces `mm0/rows`, and the certified-rewrite edge only when the
+    module declares `pragma Certified_Rewrite(...)` (EX2b). Listing every
+    declared edge made the ledger a copy of the file, not a record of use. *)
+let relied_liquid_edges () : (string * string) list =
+  List.filter
+    (fun (id, _) ->
+      id = "ul5.pass_emission"
+      || (id = "egison.certified_rewrites" && has_certified_rewrite ()))
+    (trusted_edges_entries ())
+
 let cache_dir () : string option =
   match Sys.getenv_opt "AUSTRAL_LIQUID_CACHE" with
   | Some d when d <> "" -> Some d
   | _ -> None
 
-(** The cache key: content of the emitted obligations, active module pragmas
-    (including `Liquid_Profile`), trusted edges, and the prover/Why3 versions.
-    Every input that can change truth of a verdict is in the key, so a stale
-    entry cannot answer for a different build. *)
-let declaration_cache_key ~(mlw : string) : string =
+(** The common part of every cache key: active module pragmas (including
+    `Liquid_Profile`), trusted edges, resolved Why3 config, certified-rewrite
+    file, and the prover/Why3 versions (EX1b). *)
+let cache_common_fields () : string list =
   let pragmas =
     List.map pragma_line (Compiler_plugin.get_module_pragmas ())
     |> List.sort compare
   in
-  let fields =
-    [ "schema=liquid.decl-cache/1";
-      "mlw=" ^ hex_digest mlw;
-      "pragmas=" ^ hex_digest (String.concat "\n" pragmas);
-      "trusted_edges=" ^ trusted_edges_digest ();
-      "why3=" ^ tool_version (why3_cli ());
-      "prover=" ^ tool_version "alt-ergo" ]
-  in
-  hex_digest (String.concat "\n" fields)
+  [ "schema=liquid.decl-cache/2";
+    "pragmas=" ^ hex_digest (String.concat "\n" pragmas);
+    "trusted_edges=" ^ trusted_edges_digest ();
+    "why3_config=" ^ why3_config_digest ();
+    "certified_rewrites=" ^ certified_rewrites_digest ();
+    "why3=" ^ tool_version (why3_cli ());
+    "prover=" ^ tool_version "alt-ergo" ]
+
+(** EX1b: one key per obligation, not per module. The key text is the `.mlw`
+    Why3 would see for that obligation alone — its own body, assumptions and
+    symbols, plus the theory (callee contracts) and templates it stands on —
+    so editing one contract does not re-prove an unrelated declaration. *)
+let declaration_cache_key ~(c : LiquidConstraints.t)
+    ~(g : LiquidConstraints.goal) : string =
+  let view = { c with LiquidConstraints.goals = [ g ]; contracts = [] } in
+  let mlw = LiquidConstraints.to_mlw view in
+  hex_digest (String.concat "\n" (cache_common_fields () @ [ "mlw=" ^ hex_digest mlw ]))
 
 let escape_goal (g : string) : string =
   let b = Buffer.create (String.length g) in
@@ -278,31 +328,28 @@ let cache_parse (s : string) : outcome option =
      else Some (Refused goals)
   | _ -> None
 
-(** Look up, or run and store, one proof under [key]. A malformed entry is
-    ignored and recomputed; only a well-formed entry can answer. *)
-let cached_prove ~(key : string) ~(run : unit -> outcome) : outcome =
-  match cache_dir () with
-  | None -> run ()
-  | Some dir ->
-     let path = Filename.concat dir (key ^ ".cache") in
-     (match read_bytes path with
-      | Some text -> (
-          match cache_parse text with
-          | Some o -> o
-          | None -> run ())
-      | None ->
-         let o = run () in
-         (match cache_render o with
-          | None -> ()
-          | Some text ->
-             let tmp = path ^ ".tmp" in
-             (try
-                let oc = open_out_bin tmp in
-                output_string oc text;
-                close_out oc;
-                Sys.rename tmp path
-              with Sys_error _ -> ()));
-         o)
+(** Read one cached verdict. A malformed entry is ignored and recomputed;
+    only a well-formed entry can answer. *)
+let cache_lookup (dir : string) (key : string) : outcome option =
+  let path = Filename.concat dir (key ^ ".cache") in
+  match read_bytes path with
+  | Some text -> cache_parse text
+  | None -> None
+
+(** Write one cached verdict through a unique temp file and an atomic rename;
+    two concurrent compiler processes never write the same temp path (EX1b). *)
+let cache_store (dir : string) (key : string) (o : outcome) : unit =
+  match cache_render o with
+  | None -> ()
+  | Some text -> (
+      let path = Filename.concat dir (key ^ ".cache") in
+      try
+        let tmp = Filename.temp_file ~temp_dir:dir ("cache-" ^ key) ".tmp" in
+        let oc = open_out_bin tmp in
+        output_string oc text;
+        close_out oc;
+        Sys.rename tmp path
+      with Sys_error _ -> ())
 
 (** EX2: write `<module>.verdict.axioms` beside the `.mlw`. The file names
     every trusted edge and every admitted contract axiom this build relied on,
@@ -327,7 +374,7 @@ let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
     List.map pragma_line (Compiler_plugin.get_module_pragmas ())
     |> List.sort compare
   in
-  let edges = trusted_edges_entries () in
+  let edges = relied_liquid_edges () in
   let b = Buffer.create 512 in
   let line fmt = Printf.ksprintf (Buffer.add_string b) fmt in
   line "# australVM verdict axioms ledger (extended.md EX2)\n";
@@ -343,16 +390,65 @@ let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
   line "trusted_edges_count = %d\n" (List.length edges);
   line "profile = %s\n" (String.concat "; " pragmas);
   List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
-  List.iter
-    (fun (e : LiquidConstraints.contract_entry) ->
-      line "axiom = liquid.contract.%s.%s | origin=proved\n" e.cname
-        (LiquidTypes.string_of_contract_kind e.ckind))
-    c.LiquidConstraints.contracts;
+  (* EX2b: a contract is `origin=proved` only when the prover proved it. A
+     refused/unknown/no-engine outcome admits nothing. *)
+  (match o with
+   | Proved _ ->
+      List.iter
+        (fun (e : LiquidConstraints.contract_entry) ->
+          line "axiom = liquid.contract.%s.%s | origin=proved\n" e.cname
+            (LiquidTypes.string_of_contract_kind e.ckind))
+        c.LiquidConstraints.contracts
+   | Refused _ | Unknown _ | NoEngine _ -> ());
   (try
      let oc = open_out_bin path in
      output_string oc (Buffer.contents b);
      close_out oc
    with Sys_error _ -> ())
+
+(** EX2b: a contract-free module still passes the hardware build gate; that
+    admission gets its own ledger in the same `<module>.verdict.axioms` shape
+    so a build without Liquid contracts is not invisible to the ledger check.
+    Written beside the `.mlw` directory when `AUSTRAL_LIQUID_DUMP` is set (the
+    same place LiquidWhy3 puts the Liquid ledger). *)
+let write_hardware_ledger ~(module_name : string) ~(goals : int)
+    ~(lane : string) ~(sha256 : string option) : unit =
+  let dir =
+    match Sys.getenv_opt "AUSTRAL_LIQUID_DUMP" with
+    | Some d -> d
+    | None -> Filename.get_temp_dir_name ()
+  in
+  let path = Filename.concat dir (module_name ^ ".verdict.axioms") in
+  if Sys.file_exists path then ()
+  else begin
+    let edges =
+      List.filter
+        (fun (id, _) ->
+          id = "ul5.pass_emission" || id = "ul6.cpu_clif_isa"
+          || id = "ul6.gpu_mlir_target")
+        (trusted_edges_entries ())
+    in
+    let b = Buffer.create 512 in
+    let line fmt = Printf.ksprintf (Buffer.add_string b) fmt in
+    line "# australVM hardware-gate verdict ledger (extended.md EX2b)\n";
+    line "schema = 1\n";
+    line "module = %s\n" module_name;
+    line "outcome = admitted\n";
+    line "solver = hardware-gate\n";
+    line "hardware_gate = bounds\n";
+    line "lane = %s\n" (oneline lane);
+    line "hardware_goals = %d\n" goals;
+    line "certificate_sha256 = %s\n"
+      (match sha256 with Some s -> oneline s | None -> "none");
+    line "trusted_edges_digest = %s\n" (trusted_edges_digest ());
+    line "trusted_edges_count = %d\n" (List.length edges);
+    List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
+    (try
+       let oc = open_out_bin path in
+       output_string oc (Buffer.contents b);
+       close_out oc
+     with Sys_error _ -> ())
+  end
 
 (** Run `why3 prove` over an emitted `.mlw`.
 
@@ -555,8 +651,9 @@ let write_sidecar ~(mlw : string) (o : outcome) =
          in
          let oc = open_out (Filename.concat dir "liquid.ok") in
          Printf.fprintf oc
-           "sources_hash = %s\nmlw_hash = %s\nprover = %s\nprover_version = 0\nverdict = %s\ntrusted_contracts = 0\n"
-           sources mlw_hash (why3_cli ()) verdict;
+           "sources_hash = %s\nmlw_hash = %s\nprover = %s\nprover_version = %s\nverdict = %s\ntrusted_contracts = 0\n"
+           sources mlw_hash (why3_cli ()) (oneline (tool_version "alt-ergo"))
+           verdict;
          close_out oc)
 
 (** Verify one module end to end: emit, prove, verdict. Returns [None] when the
@@ -581,9 +678,69 @@ let verify (m : typed_module) : Compiler_plugin.verdict option =
      let outcome =
        match cache_dir () with
        | None -> prove path
-       | Some _ ->
-          cached_prove ~key:(declaration_cache_key ~mlw:mlw_text)
-            ~run:(fun () -> prove path)
+       | Some dir ->
+          (* EX1b: prove only the obligations whose own key missed, then
+             combine them with the cached verdicts of the rest. *)
+          let keyed =
+            List.map (fun g -> (g, declaration_cache_key ~c ~g)) c.LiquidConstraints.goals
+          in
+          let cached =
+            List.map (fun (g, k) -> (g, k, cache_lookup dir k)) keyed
+          in
+          let missing =
+            List.filter_map
+              (fun (g, k, o) ->
+                match o with Some _ -> None | None -> Some (g, k))
+              cached
+          in
+          let cached_refused =
+            List.filter_map
+              (fun (g, _, o) ->
+                match o with
+                | Some (Refused _) -> Some g.LiquidConstraints.gname
+                | _ -> None)
+              cached
+          in
+          if missing = [] then
+            if cached_refused = [] then Proved (List.length c.LiquidConstraints.goals)
+            else Refused cached_refused
+          else begin
+            let subset = List.map fst missing in
+            let all_missing =
+              List.length subset = List.length c.LiquidConstraints.goals
+            in
+            let subset_path, cleanup =
+              if all_missing then (path, false)
+              else
+                let p =
+                  Filename.concat (Filename.dirname path)
+                    (c.LiquidConstraints.module_name ^ ".pending.mlw")
+                in
+                let oc = open_out p in
+                output_string oc
+                  (LiquidConstraints.to_mlw { c with goals = subset });
+                close_out oc;
+                (p, true)
+            in
+            let fresh = prove subset_path in
+            if cleanup then (try Sys.remove subset_path with Sys_error _ -> ());
+            (match fresh with
+             | Proved _ ->
+                List.iter
+                  (fun (_, k) -> cache_store dir k (Proved 1))
+                  missing;
+                if cached_refused = [] then
+                  Proved (List.length c.LiquidConstraints.goals)
+                else Refused cached_refused
+             | Refused goals ->
+                if List.length missing = 1 then begin
+                  let (_, k) = List.hd missing in
+                  let g = List.hd subset in
+                  cache_store dir k (Refused [ g.LiquidConstraints.gname ])
+                end;
+                Refused (cached_refused @ goals)
+             | (Unknown _ | NoEngine _) as o -> o)
+          end
      in
      write_sidecar ~mlw:path outcome;
      write_verdict_axioms ~mlw_path:path c outcome;

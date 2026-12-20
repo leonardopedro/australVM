@@ -116,6 +116,17 @@ W2="$(make_fake_why3 v2)"
 TRUSTED="$ROOT/mm0/trusted_edges.json" compile "$W2"
 expect_calls 5 "prover/why3 version change invalidates the key"
 
+# EX1b: the resolved WHY3_CONFIG bytes and the certified-rewrite rule file
+# are part of the key, so editing either forces a new proof.
+printf 'provers = [\"alt-ergo\"]\n' >"$TMP/why3.conf"
+WHY3_CONFIG="$TMP/why3.conf" TRUSTED="$ROOT/mm0/trusted_edges.json" compile "$W2"
+expect_calls 6 "WHY3_CONFIG change invalidates the key"
+cp "$ROOT/stdlib/egison/rules/certified_rewrites.egison" "$TMP/rewrites.egison"
+printf '\n' >>"$TMP/rewrites.egison"
+AUSTRALVM_CERTIFIED_REWRITES="$TMP/rewrites.egison" \
+WHY3_CONFIG="$TMP/why3.conf" TRUSTED="$ROOT/mm0/trusted_edges.json" compile "$W2"
+expect_calls 7 "certified_rewrites.egison change invalidates the key"
+
 LEDGER="$OUT/CacheProbe.verdict.axioms"
 [ -f "$LEDGER" ] || fail "no verdict.axioms ledger written at $LEDGER"
 grep -q '^edge = ul5.pass_emission | pass_emission$' "$LEDGER" \

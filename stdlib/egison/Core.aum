@@ -104,6 +104,23 @@ module body Egison.Core is
         end case;
     end;
 
+    function allocateExact(count: Index): Target is
+        var cells: Index := count;
+        if count = 0 then
+            cells := cells + 1;
+        else
+            skip;
+        end if;
+        let bytes: Index := cells * 8;
+        let addr: Address[Int64] := @embed(Address[Int64], "au_calloc($1, $2)", bytes, 1 : Index);
+        case nullCheck(addr) of
+            when Some(value: Pointer[Int64]) do
+                return Target(base => addr);
+            when None do
+                abort("Egison.Core.allocateExact: allocation failed");
+        end case;
+    end;
+
     function addressOf(target: Target): Address[Int64] is
         let { base: Address[Int64] } := target;
         return base;
