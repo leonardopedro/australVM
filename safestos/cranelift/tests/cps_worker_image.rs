@@ -213,7 +213,9 @@ fn the_os_sandbox_option_runs_the_image_confined() {
         return;
     }
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     let path = scratch("cell-image-os-sandbox.json");
@@ -253,12 +255,18 @@ fn the_os_sandbox_option_reads_the_image_from_a_memfd() {
         return;
     }
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     let doc = image_document(false);
     let fd = unsafe { libc::memfd_create(c"avm-image".as_ptr(), 0) };
-    assert!(fd >= 0, "memfd_create failed: {}", std::io::Error::last_os_error());
+    assert!(
+        fd >= 0,
+        "memfd_create failed: {}",
+        std::io::Error::last_os_error()
+    );
     let bytes = doc.as_bytes();
     let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
     assert_eq!(written, bytes.len() as isize, "short memfd write");
@@ -293,7 +301,9 @@ fn the_os_sandbox_option_reads_the_image_from_a_memfd() {
 #[test]
 fn the_os_sandbox_option_keeps_a_granted_capability_read_working() {
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     let root = scratch("cap-os-sandbox-root");
@@ -683,14 +693,22 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
                 code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0xC3]); // add rsp, 8; ret
             } else {
+                // r12 holds the handle and r13 the out pointer: both are
+                // callee-saved, because the host calls clobber rcx (the old
+                // code kept the out pointer in rcx across CAP_STAT and read a
+                // clobbered pointer back on x86_64). Two pushes plus the
+                // extra 8-byte slot keep rsp 16-byte aligned at each call.
                 code.extend_from_slice(&[0x41, 0x54]); // push r12
+                code.extend_from_slice(&[0x41, 0x55]); // push r13
+                code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
                 code.extend_from_slice(&[0x49, 0x89, 0xFC]); // mov r12, rdi
                 code.extend_from_slice(&[0xBF]); // mov edi, imm32
                 code.extend_from_slice(&(out_cap as u32).to_le_bytes());
                 code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
                 code.extend_from_slice(&CAP_ALLOC.to_le_bytes());
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
-                code.extend_from_slice(&[0x48, 0x89, 0xC1]); // mov rcx, rax
+                code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+                code.extend_from_slice(&[0x4C, 0x89, 0xE9]); // mov rcx, r13
                 code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
                 code.extend_from_slice(&[0x48, 0xBE]); // mov rsi, imm64
                 code.extend_from_slice(&name_addr.to_le_bytes());
@@ -707,11 +725,13 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                 }
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
                 if verb == "stat" {
-                    code.extend_from_slice(&[0x48, 0x8B, 0x01]); // mov rax, [rcx]
-                    code.extend_from_slice(&[0x48, 0x8B, 0x51, 0x08]); // mov rdx, [rcx+8]
+                    code.extend_from_slice(&[0x49, 0x8B, 0x45, 0x00]); // mov rax, [r13]
+                    code.extend_from_slice(&[0x49, 0x8B, 0x55, 0x08]); // mov rdx, [r13+8]
                     code.extend_from_slice(&[0x48, 0xC1, 0xE2, 0x20]); // shl rdx, 32
                     code.extend_from_slice(&[0x48, 0x09, 0xD0]); // or rax, rdx
                 }
+                code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+                code.extend_from_slice(&[0x41, 0x5D]); // pop r13
                 code.extend_from_slice(&[0x41, 0x5C]); // pop r12
                 code.extend_from_slice(&[0xC3]); // ret
             }
@@ -740,11 +760,7 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-fn run_verb(
-    root: &std::path::Path,
-    args: &[&str],
-    image: &str,
-) -> (bool, String, String) {
+fn run_verb(root: &std::path::Path, args: &[&str], image: &str) -> (bool, String, String) {
     // Tests run in parallel, so each call writes its own image file rather
     // than racing over one shared name.
     static NEXT_IMAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -806,11 +822,8 @@ fn a_write_without_the_right_is_refused() {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the granted root");
     let image = cap_verb_image("write", b"out.txt", b"payload", 0);
-    let (ok, stdout, stderr) = run_verb(
-        &root,
-        &["--cap-write", &format!("{CAP_WRITE:#x}")],
-        &image,
-    );
+    let (ok, stdout, stderr) =
+        run_verb(&root, &["--cap-write", &format!("{CAP_WRITE:#x}")], &image);
     assert!(ok, "the worker itself must not fail: {stderr}");
     assert!(
         stdout.contains("x0=-1"),
@@ -873,11 +886,8 @@ fn a_guest_stats_a_file_through_the_host_capability() {
     );
 
     let dir_image = cap_verb_image("stat", b".", b"", 16);
-    let (ok, stdout, stderr) = run_verb(
-        &root,
-        &["--cap-stat", &stat, "--alloc", &alloc],
-        &dir_image,
-    );
+    let (ok, stdout, stderr) =
+        run_verb(&root, &["--cap-stat", &stat, "--alloc", &alloc], &dir_image);
     assert!(ok, "the directory stat failed: {stderr}");
     // kind 2 (directory): 2 << 32 = 8589934592.
     assert!(
@@ -959,7 +969,10 @@ fn a_guest_renames_a_file_through_the_host_capability() {
         stdout.contains("x0=0"),
         "the rename did not return 0: {stdout:?}"
     );
-    assert!(!root.join("from.txt").exists(), "the rename left the old name");
+    assert!(
+        !root.join("from.txt").exists(),
+        "the rename left the old name"
+    );
     assert_eq!(
         std::fs::read(root.join("to.txt")).expect("read the renamed file"),
         b"payload"
@@ -990,7 +1003,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             a64_word(&mut code, 0xA900_7BF3); // stp x19, x30, [sp]
             a64_word(&mut code, 0xF900_0BF4); // str x20, [sp, #16]
             a64_word(&mut code, 0xAA00_03F3); // mov x19, x0
-            // dial(handle, host, host_len, port, tls=0)
+                                              // dial(handle, host, host_len, port, tls=0)
             a64_word(&mut code, 0xAA13_03E0); // mov x0, x19
             a64_imm64(&mut code, 1, host_addr);
             a64_word(&mut code, a64_movz(2, host.len() as u16, 0));
@@ -998,7 +1011,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             a64_word(&mut code, a64_movz(4, tls as u16, 0));
             a64_imm64(&mut code, 9, CAP_NET_DIAL);
             a64_word(&mut code, 0xD63F_0120); // blr x9
-            // write(handle, payload, payload_len)
+                                              // write(handle, payload, payload_len)
             a64_word(&mut code, 0xAA13_03E0);
             a64_imm64(&mut code, 1, payload_addr);
             a64_word(&mut code, a64_movz(2, payload.len() as u16, 0));
@@ -1013,7 +1026,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             a64_imm64(&mut code, 9, CAP_ALLOC);
             a64_word(&mut code, 0xD63F_0120);
             a64_word(&mut code, 0xAA00_03F4); // mov x20, x0
-            // read(handle, buf, 16)
+                                              // read(handle, buf, 16)
             a64_word(&mut code, 0xAA13_03E0);
             a64_word(&mut code, 0xAA14_03E1); // mov x1, x20
             a64_word(&mut code, a64_movz(2, 16, 0));
@@ -1046,7 +1059,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             code.extend_from_slice(&[0x41, 0x55]); // push r13
             code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
             code.extend_from_slice(&[0x49, 0x89, 0xFC]); // mov r12, rdi
-            // dial(handle, host, host_len, port, tls=0)
+                                                         // dial(handle, host, host_len, port, tls=0)
             code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
             code.extend_from_slice(&[0x48, 0xBE]); // mov rsi, imm64
             code.extend_from_slice(&host_addr.to_le_bytes());
@@ -1058,7 +1071,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
             code.extend_from_slice(&CAP_NET_DIAL.to_le_bytes());
             code.extend_from_slice(&[0xFF, 0xD0]); // call rax
-            // write(handle, payload, payload_len)
+                                                   // write(handle, payload, payload_len)
             code.extend_from_slice(&[0x4C, 0x89, 0xE7]);
             code.extend_from_slice(&[0x48, 0xBE]);
             code.extend_from_slice(&payload_addr.to_le_bytes());
@@ -1079,7 +1092,7 @@ fn net_exchange_image(host: &[u8], payload: &[u8], port: u16, tls: bool) -> Stri
             code.extend_from_slice(&CAP_ALLOC.to_le_bytes());
             code.extend_from_slice(&[0xFF, 0xD0]);
             code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
-            // read(handle, buf, 16)
+                                                         // read(handle, buf, 16)
             code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
             code.extend_from_slice(&[0x4C, 0x89, 0xEE]); // mov rsi, r13
             code.extend_from_slice(&[0x48, 0xC7, 0xC2]); // mov rdx, imm32
@@ -1179,7 +1192,9 @@ fn run_network_exchange(root_name: &str, extra: &[&str]) -> (bool, String, Strin
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the granted root");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    listener.set_nonblocking(true).expect("nonblocking listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || -> Result<(), String> {
         use std::io::{Read, Write};
@@ -1264,14 +1279,13 @@ fn a_guest_dials_writes_and_reads_through_the_host_network_capability() {
 #[test]
 fn the_os_sandbox_option_keeps_a_granted_network_exchange_working() {
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     let (ok, stdout, stderr) = run_network_exchange("cap-net-os-sandbox-root", &["--os-sandbox"]);
-    assert!(
-        ok,
-        "the OS-sandboxed network exchange failed: {stderr}"
-    );
+    assert!(ok, "the OS-sandboxed network exchange failed: {stderr}");
     assert!(
         stdout.contains("x0=4") && stdout.contains("sandbox=os"),
         "the confined guest did not read the 4-byte reply: {stdout:?}"
@@ -1479,15 +1493,17 @@ fn a_guest_dials_with_a_client_identity_through_mtls() {
                 .cloned()
                 .map(rustls::pki_types::CertificateDer::from)
                 .collect(),
-            rustls::pki_types::PrivateKeyDer::Pkcs8(
-                rustls::pki_types::PrivatePkcs8KeyDer::from(server_key),
-            ),
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                server_key,
+            )),
         )
         .expect("server config");
     let config = Arc::new(config);
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-    listener.set_nonblocking(true).expect("nonblocking listener");
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || -> Result<(), String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1507,8 +1523,8 @@ fn a_guest_dials_with_a_client_identity_through_mtls() {
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(3)))
             .ok();
-        let conn = rustls::ServerConnection::new(config)
-            .map_err(|e| format!("server connection: {e}"))?;
+        let conn =
+            rustls::ServerConnection::new(config).map_err(|e| format!("server connection: {e}"))?;
         let mut tls = rustls::StreamOwned::new(conn, stream);
         // The guest half-closes with a TLS `close_notify`, so the request ends
         // at a clean end of stream.
@@ -1669,7 +1685,10 @@ fn client_identity_flags_without_an_endpoint_are_refused() {
         ],
         &image,
     );
-    assert!(!ok, "client identity flags without an endpoint were accepted");
+    assert!(
+        !ok,
+        "client identity flags without an endpoint were accepted"
+    );
     assert!(
         stderr.contains("need --cap-net-endpoint"),
         "the missing-endpoint refusal was not named: {stderr}"

@@ -6449,3 +6449,98 @@ Measured (2026-12-19, host aarch64):
 **Limit:** the non-elision measurement compares emitted CPS; the JIT
 `select_spectre_guard`/`csdb` lowering and `LFI-5001` audit are not separately
 instrumented in this run, and no hosted or `x86_64` result was measured.
+
+## U26/U30 — hosted-CI failures, sandbox probe, x86 stat codegen (2026-12-20)
+
+The hosted `CI` run `50528115191` on `5a1bf745d` and the `build-and-test-linux`
+and `jit-stack` jobs failed in four places that the local aarch64 host did not
+hit:
+
+- `a_guest_stats_a_file_through_the_host_capability` read the stat output
+  pointer from `rcx` after `CAP_STAT`. `rcx` is caller-saved in SysV, so the
+  host call clobbered it on x86_64. The emitted guest now saves the out pointer
+  in `r13`, with two pushes plus 8 bytes of padding keeping `rsp` 16-byte
+  aligned at each call. The emitted stat code was disassembled with `objdump`
+  to check the registers and stack adjustment.
+- Three `the_os_sandbox_option_*` tests failed on `ubuntu-latest`. Ubuntu 24.04
+  (kept by the GitHub runner) allows `unshare(CLONE_NEWUSER)` under its AppArmor
+  restriction but denies the capabilities inside the new user namespace, so
+  `unshare(CLONE_NEWNET|CLONE_NEWIPC)` failed after `sandbox::supported()` had
+  said yes. `supported()` now probes the whole sequence in a forked child with
+  async-signal-safe calls only (setgroups deny, uid/gid maps, net+ipc
+  namespaces, `no_new_privs`, and creating a Landlock ruleset with the handled
+  access bits). A restricted host is now an explained skip, and `--os-sandbox`
+  refuses with `LFI-7003`; the message names the namespace capabilities and
+  Landlock. `userns_ok`'s child uses no heap allocation or locks.
+- `residual unsafe inventory (U30)` named `umbrella/src/doctor.rs`;
+  `docs/umbrella/TROUBLESHOOTING.md` now lists its `libc::geteuid` ownership
+  site.
+- The avm-pkg census gate reported the log had 424 passed / 6 ignored / 0
+  failed over 22 binaries while the declared total was 417; the CI step name,
+  README banner and `PLAN_avm_pkg.md` §3 now say 424 passed / 6 ignored (measured
+  2026-12-19).
+
+`make lint` also found `clippy::collapsible_if` in `netstd_mod.rs` and
+formatting drift in `safestos/cranelift`; the nested check is collapsed and the
+workspace was formatted with the flake's `cargo fmt`.
+
+## U27 — hosted x86_64 lane result, arm64 bridge termination (observed 2026-12-20)
+
+The nightly `umbrella-fast-lanes` matrix in run `50525446713` (2026-12-19,
+commit `f31d8701b`) completed:
+
+- `ubuntu-latest` (x86_64): success. `make bridge` passed (step 8, 28m52s) and
+  the seven-lane step passed (step 9, 91m19s).
+- `ubuntu-24.04-arm` (aarch64): failure in `make bridge` (step 8, 30m47s,
+  `make[1]: *** [Makefile:154: bridge-build] Terminated` after the last crate's
+  warning), so the lane step was skipped. The job now sets `CARGO_JOBS=2` on the
+  arm64 runner so four bridge target crates are not linked at once; no hosted
+  run has confirmed that change yet.
+- The same job's seven-lane step includes `--lane isolated` (`ISO01`), and it
+  completed success on the `ubuntu-latest` leg (step 9), so the scheduled
+  isolated lane is observed green on hosted x86_64; the ARM leg stayed skipped.
+
+Measured locally (2026-12-20, host aarch64):
+
+- `cargo test --offline -j 2 --manifest-path safestos/cranelift/Cargo.toml
+  --test cps_worker_image` → **28 passed**, 0 failed; the sandbox tests still
+  run (the new probe returns true on this host).
+- `python3 scripts/check-umbrella-unsafe` → `[pass] ... all 9 file(s) ...`;
+  `--selftest` → **4 selftest check(s), all hold**.
+- `./scripts/avm-test-census declared` → **424 passed / 6 ignored / 0 failed**
+  across the three sites; exit 0.
+- `NIX_REMOTE=daemon make lint CARGO_JOBS=2` → clippy `-D warnings` and
+  `fmt --check` clean (`--- lint clean: ...`).
+- `cargo test --offline -j 2 --manifest-path umbrella/Cargo.toml --test
+  worker_ipc --test supervised` → `worker_ipc` **21 passed**, `supervised`
+  **30 passed**, 0 failed; both sandbox-wrapped worker tests still pass on this
+  host.
+- `qemu-x86_64` check of the x86_64 `stat` guest code (2026-12-20, Nix store
+  `qemu-11.1.2`): a no_std x86_64 harness mapped the exact bytes of
+  `cap_verb_image("stat", b"alpha.txt", b"", 16)` at `0x10000000` and stubs at
+  `CAP_ALLOC`/`CAP_STAT` that check argument registers and 16-byte stack
+  alignment, write size 10 / kind 2, and set `rcx = 0` after the call. The new
+  code returned `0x000000020000000a` with `r12`/`r13`/`rsp` intact (exit 0);
+  the old `rcx`-based image segfaulted (exit 139). This is emulated x86_64
+  codegen evidence, not a native x86_64 worker or full test-suite run.
+
+## avm-pkg workspace test count (measured 2026-12-20, host aarch64)
+
+`cargo test --offline -j 2 --manifest-path safestos/pkg/Cargo.toml --workspace
+--no-fail-fast` ran all 22 test binaries: **417 passed, 7 failed, 6 ignored**.
+The 7 failures are all hermetic-root tests (`avm-cli` 2, `avm-exec` 5) on this
+host: the hermetic root binds `/nix/store`, the program and `/bin/sh`, but this
+host's `/bin/sh` (`/usr/bin/bash`) and `/usr/bin/tar` need
+`/lib/ld-linux-aarch64.so.1`, so the child stops with "required file not found".
+The per-binary counts in `PLAN_avm_pkg.md` now read avm-cas 71, avm-cli 72,
+avm-exec 111, avm-manifest 46, avm-termux 9 (plus the unchanged 4/25/19/29/37/1)
+and sum to the CI total 424. This is a host limitation, not a change from this
+working tree; the CI run `50528115191` (Ubuntu runner) passed all 424.
+
+Re-measured the same workspace with the Nix store `bash` and `gnutar` bin
+directories first on `PATH` (so `host_shell()` resolves a store shell and
+tar inside `/nix/store`): **424 passed, 0 failed, 6 ignored**, exit 0, across
+the same 22 binaries. The earlier 7 failures came only from this host resolving
+`/usr/bin/sh` and `/usr/bin/tar`, whose loader `/lib/ld-linux-aarch64.so.1` is
+not bound in the hermetic root. The store-tool run matches the CI total and
+the per-binary counts in `PLAN_avm_pkg.md`.

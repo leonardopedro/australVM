@@ -104,24 +104,35 @@ fn deny_list() -> Vec<i64> {
     denied
 }
 
-/// Whether the kernel exposes the sandbox primitives (unprivileged user namespaces).
+/// Whether the host grants every primitive the sandbox needs: an unprivileged
+/// user namespace with a writable uid/gid map, network and IPC namespace
+/// creation with the capabilities that user namespace grants, `no_new_privs`,
+/// and Landlock.
+///
+/// `supported()` used to probe only `unshare(CLONE_NEWUSER)`. Ubuntu 24.04
+/// (including GitHub's `ubuntu-latest` runner) allows that call and then
+/// denies the capabilities inside the namespace through AppArmor, so the
+/// worker failed later at `unshare(CLONE_NEWNET)` while `supported()` still
+/// said yes. The probe now runs the same sequence as `setup_sandbox` and
+/// also checks that a Landlock ruleset can be created.
 pub fn supported() -> bool {
     userns_ok()
 }
 
-/// Probe unprivileged user-namespace support WITHOUT mutating the caller. `unshare(CLONE_NEWUSER)`
-/// puts the calling process into a fresh userns — calling it on a live process (e.g. a test
-/// binary) would strand the caller in an unmapped namespace. Probe inside a forked child instead:
-/// the child attempts the unshare and exits 0/1, the parent only reads the exit status. Only
-/// async-signal-safe calls are used between fork and _exit (unshare, _exit).
+/// Probe the sandbox primitives WITHOUT mutating the caller. A fresh user
+/// namespace and namespace creation would strand the calling process, so the
+/// probe runs in a forked child: the child attempts the full sequence and
+/// exits 0/1, and the parent only reads the exit status. Only
+/// async-signal-safe calls are used between fork and _exit (no allocation,
+/// no locking).
 fn userns_ok() -> bool {
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
     }
     if pid == 0 {
-        // Child: try the unshare and report via exit status.
-        let ok = unsafe { libc::unshare(libc::CLONE_NEWUSER) == 0 };
+        // Child: try the sequence and report via exit status.
+        let ok = unsafe { sandbox_primitives_ok() };
         unsafe { libc::_exit(if ok { 0 } else { 1 }) };
     }
     let mut status = 0;
@@ -129,6 +140,96 @@ fn userns_ok() -> bool {
         libc::waitpid(pid, &mut status, 0);
     }
     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
+/// The child half of [`userns_ok`]: after fork, no heap or locks.
+unsafe fn sandbox_primitives_ok() -> bool {
+    let uid = libc::getuid();
+    let gid = libc::getgid();
+    if libc::unshare(libc::CLONE_NEWUSER) != 0 {
+        return false;
+    }
+    let setgroups = b"/proc/self/setgroups\0";
+    let fd = libc::open(setgroups.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+    if fd >= 0 {
+        let deny = b"deny";
+        let _ = libc::write(fd, deny.as_ptr().cast(), deny.len());
+        libc::close(fd);
+    }
+    if !write_map_raw(b"/proc/self/uid_map\0", uid) {
+        return false;
+    }
+    if !write_map_raw(b"/proc/self/gid_map\0", gid) {
+        return false;
+    }
+    // Namespace creation uses CAP_SYS_ADMIN in the new user namespace. A host
+    // that allows the user namespace but denies its capabilities (Ubuntu's
+    // AppArmor restriction) fails here, which is the point of the probe.
+    if libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) != 0 {
+        return false;
+    }
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        return false;
+    }
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+    let mut attr = RulesetAttr {
+        handled_access_fs: LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_ALL_WRITE,
+    };
+    let ruleset = libc::syscall(
+        libc::SYS_landlock_create_ruleset,
+        &mut attr as *mut RulesetAttr,
+        std::mem::size_of::<RulesetAttr>(),
+        0,
+    );
+    if ruleset < 0 {
+        return false;
+    }
+    libc::close(ruleset as c_int);
+    true
+}
+
+/// Write `0 <id> 1\n` to a proc map file without allocating.
+unsafe fn write_map_raw(path: &[u8], id: u32) -> bool {
+    let mut buf = [0u8; 32];
+    let mut n = 0usize;
+    buf[n] = b'0';
+    n += 1;
+    buf[n] = b' ';
+    n += 1;
+    let mut digits = [0u8; 10];
+    let mut d = 0usize;
+    let mut v = id;
+    if v == 0 {
+        digits[0] = b'0';
+        d = 1;
+    } else {
+        while v > 0 {
+            digits[d] = b'0' + (v % 10) as u8;
+            v /= 10;
+            d += 1;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[n] = digits[d];
+        n += 1;
+    }
+    buf[n] = b' ';
+    n += 1;
+    buf[n] = b'1';
+    n += 1;
+    buf[n] = b'\n';
+    n += 1;
+    let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let written = libc::write(fd, buf.as_ptr().cast(), n);
+    libc::close(fd);
+    written == n as isize
 }
 /// Build a `Command` whose child runs `program` confined by `profile`, leaving the
 /// child's stdin/stdout/stderr inherited. The caller then spawns it as usual;

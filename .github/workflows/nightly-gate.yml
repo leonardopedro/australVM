@@ -543,6 +543,12 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    # The hosted arm64 runner terminated an earlier `-j 4` release bridge build
+    # in `bridge-build` (run 50525446713, 30m47s in, after the last crate's
+    # warning); cap its Cargo jobs at 2 so four target crates of the bridge
+    # are not linked at once. The x64 leg passed at 4.
+    env:
+      CARGO_JOBS: ${{ matrix.runner == 'ubuntu-24.04-arm' && '2' || '4' }}
 
     steps:
       - name: checkout

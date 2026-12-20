@@ -334,7 +334,7 @@ fn os_sandbox_profile(
 fn run_os_sandboxed(args: &[String]) -> Result<(), String> {
     if !austral_cranelift_bridge::sandbox::supported() {
         return Err(
-            "LFI-7003: --os-sandbox needs unprivileged user namespaces, which this host refuses"
+            "LFI-7003: --os-sandbox needs unprivileged user namespaces with their capabilities and Landlock, which this host refuses"
                 .into(),
         );
     }
@@ -696,11 +696,9 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
             || net_client_cert.is_some()
             || net_client_key.is_some())
     {
-        return Err(
-            "LFI-7003: --cap-net-range/--cap-net-timeout/--cap-net-ca/\
+        return Err("LFI-7003: --cap-net-range/--cap-net-timeout/--cap-net-ca/\
              --cap-net-client-cert/--cap-net-client-key need --cap-net-endpoint"
-                .to_string(),
-        );
+            .to_string());
     }
     if !net_endpoints.is_empty() && roots.is_empty() {
         return Err("LFI-7003: --cap-net-endpoint needs at least one --cap-root".to_string());
@@ -722,25 +720,26 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     };
     // mTLS client identity: a certificate chain and its PKCS#8 key, read and
     // parsed here; `NetPolicy` refuses an identity without a trust anchor.
-    let net_client = match (&net_client_cert, &net_client_key) {
-        (Some(cert_path), Some(key_path)) => {
-            let cert = std::fs::read(cert_path)
-                .map_err(|e| format!("LFI-7003: cannot read --cap-net-client-cert {cert_path:?}: {e}"))?;
-            let key = std::fs::read(key_path)
-                .map_err(|e| format!("LFI-7003: cannot read --cap-net-client-key {key_path:?}: {e}"))?;
-            Some(
-                austral_cranelift_bridge::netstd_mod::ClientIdentity::from_bytes(&cert, &key)
-                    .map_err(|e| format!("LFI-7003: --cap-net-client-*: {e}"))?,
-            )
-        }
-        (None, None) => None,
-        _ => {
-            return Err(
+    let net_client =
+        match (&net_client_cert, &net_client_key) {
+            (Some(cert_path), Some(key_path)) => {
+                let cert = std::fs::read(cert_path).map_err(|e| {
+                    format!("LFI-7003: cannot read --cap-net-client-cert {cert_path:?}: {e}")
+                })?;
+                let key = std::fs::read(key_path).map_err(|e| {
+                    format!("LFI-7003: cannot read --cap-net-client-key {key_path:?}: {e}")
+                })?;
+                Some(
+                    austral_cranelift_bridge::netstd_mod::ClientIdentity::from_bytes(&cert, &key)
+                        .map_err(|e| format!("LFI-7003: --cap-net-client-*: {e}"))?,
+                )
+            }
+            (None, None) => None,
+            _ => return Err(
                 "LFI-7003: --cap-net-client-cert and --cap-net-client-key must be given together"
                     .to_string(),
-            )
-        }
-    };
+            ),
+        };
     for (index, path) in roots.iter().enumerate() {
         let rights = match rights_args.get(index) {
             Some(text) => {
@@ -775,7 +774,11 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     }
     if let Some(raw) = optional_flag(args, "cap-write") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_write_dispatch as *const () as usize, "--cap-write")?;
+        install_thunk(
+            addr,
+            cap_write_dispatch as *const () as usize,
+            "--cap-write",
+        )?;
     }
     if let Some(raw) = optional_flag(args, "cap-list") {
         let addr = hex_addr(&raw)?;
@@ -787,18 +790,35 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
     }
     if let Some(raw) = optional_flag(args, "cap-delete") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_delete_dispatch as *const () as usize, "--cap-delete")?;
+        install_thunk(
+            addr,
+            cap_delete_dispatch as *const () as usize,
+            "--cap-delete",
+        )?;
     }
     if let Some(raw) = optional_flag(args, "cap-rename") {
         let addr = hex_addr(&raw)?;
-        install_thunk(addr, cap_rename_dispatch as *const () as usize, "--cap-rename")?;
+        install_thunk(
+            addr,
+            cap_rename_dispatch as *const () as usize,
+            "--cap-rename",
+        )?;
     }
     for (flag_name, target) in [
         ("cap-net-dial", cap_net_dial_dispatch as *const () as usize),
         ("cap-net-read", cap_net_read_dispatch as *const () as usize),
-        ("cap-net-write", cap_net_write_dispatch as *const () as usize),
-        ("cap-net-shutdown", cap_net_shutdown_dispatch as *const () as usize),
-        ("cap-net-unsupported", cap_net_unsupported_dispatch as *const () as usize),
+        (
+            "cap-net-write",
+            cap_net_write_dispatch as *const () as usize,
+        ),
+        (
+            "cap-net-shutdown",
+            cap_net_shutdown_dispatch as *const () as usize,
+        ),
+        (
+            "cap-net-unsupported",
+            cap_net_unsupported_dispatch as *const () as usize,
+        ),
     ] {
         if let Some(raw) = optional_flag(args, flag_name) {
             let addr = hex_addr(&raw)?;
@@ -1093,13 +1113,7 @@ extern "C" fn cap_write_dispatch(
 /// a buffer too small for the whole listing is refused rather than truncated.
 /// The output buffer must be a host allocation (`--alloc`), never the read-only
 /// image.
-extern "C" fn cap_list_dispatch(
-    handle: i64,
-    name: u64,
-    len: i64,
-    out: u64,
-    out_cap: i64,
-) -> i64 {
+extern "C" fn cap_list_dispatch(handle: i64, name: u64, len: i64, out: u64, out_cap: i64) -> i64 {
     const MAX_LIST: i64 = 1 << 20;
     if !(0..=MAX_LIST).contains(&out_cap) || !host_range_ok(out, out_cap as u64) {
         return -1;
@@ -1156,11 +1170,7 @@ extern "C" fn cap_stat_dispatch(handle: i64, name: u64, len: i64, out: u64) -> i
         // SAFETY: the output range was checked against a host allocation and
         // the copy stays inside it.
         unsafe {
-            std::ptr::copy_nonoverlapping(
-                words.as_ptr().cast::<u8>(),
-                out as *mut u8,
-                STAT_WORDS,
-            );
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), out as *mut u8, STAT_WORDS);
         }
         0
     })
@@ -1220,10 +1230,7 @@ extern "C" fn cap_rename_dispatch(
 /// Run `f` with the root capability named by `handle` and its `Net` handle,
 /// opening the network handle on first use. A root without a policy, or an
 /// index the host never issued, refuses with `None`.
-fn with_net<T>(
-    handle: i64,
-    f: impl FnOnce(&RootCapability, u64) -> T,
-) -> Option<T> {
+fn with_net<T>(handle: i64, f: impl FnOnce(&RootCapability, u64) -> T) -> Option<T> {
     if handle < 0 {
         return None;
     }
@@ -1269,10 +1276,7 @@ extern "C" fn cap_net_dial_dispatch(
         return -1;
     };
     with_net(handle, |root, net| {
-        match root
-            .caps
-            .dial(net, "cell", &name, port as u16, tls != 0)
-        {
+        match root.caps.dial(net, "cell", &name, port as u16, tls != 0) {
             Ok(_) => 0,
             Err(_) => -1,
         }
@@ -1291,9 +1295,11 @@ extern "C" fn cap_net_write_dispatch(handle: i64, data: u64, data_len: i64) -> i
     // SAFETY: the data range was checked against the mapped image or a host
     // allocation, and it lives for the whole call.
     let bytes = unsafe { std::slice::from_raw_parts(data as *const u8, data_len as usize) };
-    with_net(handle, |root, net| match root.caps.net_write(net, "cell", bytes) {
-        Ok(written) => written as i64,
-        Err(_) => -1,
+    with_net(handle, |root, net| {
+        match root.caps.net_write(net, "cell", bytes) {
+            Ok(written) => written as i64,
+            Err(_) => -1,
+        }
     })
     .unwrap_or(-1)
 }
@@ -1332,9 +1338,11 @@ extern "C" fn cap_net_read_dispatch(handle: i64, out: u64, out_cap: i64) -> i64 
 /// The `--cap-net-shutdown ADDR` host function: `(handle) -> 0`. Half-closes
 /// the write side of a dialed connection; a refusal is -1.
 extern "C" fn cap_net_shutdown_dispatch(handle: i64) -> i64 {
-    with_net(handle, |root, net| match root.caps.net_shutdown(net, "cell") {
-        Ok(()) => 0,
-        Err(_) => -1,
+    with_net(handle, |root, net| {
+        match root.caps.net_shutdown(net, "cell") {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
     })
     .unwrap_or(-1)
 }

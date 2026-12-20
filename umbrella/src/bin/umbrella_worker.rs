@@ -272,7 +272,8 @@ fn os_sandbox_profile(
 fn run_os_sandboxed(args: &[String]) -> Result<(), String> {
     if !austral_cranelift_bridge::sandbox::supported() {
         return Err(
-            "--os-sandbox needs unprivileged user namespaces, which this host refuses".into(),
+            "--os-sandbox needs unprivileged user namespaces with their capabilities and Landlock, which this host refuses"
+                .into(),
         );
     }
     let exe = std::env::current_exe()

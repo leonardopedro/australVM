@@ -318,14 +318,12 @@ impl NetPolicy {
                 nets.push(net);
             }
         }
-        if ca_der.is_empty() {
-            if client.is_some() {
-                return Err(
-                    "a TLS client identity was given without a trust anchor; refusing rather than \
-                     presenting a certificate to an unverified server"
-                        .to_string(),
-                );
-            }
+        if ca_der.is_empty() && client.is_some() {
+            return Err(
+                "a TLS client identity was given without a trust anchor; refusing rather than \
+                 presenting a certificate to an unverified server"
+                    .to_string(),
+            );
         }
         let tls = if ca_der.is_empty() {
             None
