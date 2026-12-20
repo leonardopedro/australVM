@@ -1,6 +1,6 @@
 # Native Egison pattern matching for AustralVM
 
-**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 planned (certified symbolic rewriting & cross-plan cell integration).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
+**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 in progress (2026-12-20: E7.1 and E7.2 started; E7.1 gained a module-level admission gate; E7.3 planned).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
 
 - **Shipped core (`E1`–`E4`):** `E1` to `E4` are implemented and green (`scripts/egison-bench --check` reproduces all 34 frozen checksums, `scripts/egison-conformance` agrees with its oracle and its pinned counts, `scripts/mathed-replay` replays the five editor goldens).
 - **Performance parity (`E5` met, 2026-12-15, tree `f3beda47d`):** `E5` is met on tree `f3beda47d` with `scripts/egison-reference` pinning both sides to CPU 0 as the plan's "one pinned reference CPU" requires (`docs/data/egison/2026-12-15-reference-4.tsv`, 20 paired samples): overall **0.27x** (95% [0.27, 0.28]), inside the 1.25 target, and **25 of 25** measured cases within the 2.0x per-case bound — worst `first_hit_end`/`no_hit` 1.66x, `set_stream_prefix_50` 1.50x and `perm2_200` 1.10x, with `fock_normal_order` 0.83x. Earlier unpinned runs on this host (`2026-12-15-reference.tsv` 0.52x, `-2.tsv` 0.41x, `-3.tsv` 0.44x) put the two small cases over the bound because the JIT client/server pipe round trip alternated between a ~6 µs same-core switch and a ~35 µs cross-core wake-up; the harness now pins, and the transport stays inside the timer. The Fock normal ordering's own work fell from 25.4 to 6.7 µs (`examples/egison/README.md` keeps the per-change record). `## Optimizer work the measurements justify` replaces a general list of GHC-style passes with the ones this tree can actually carry.
@@ -152,6 +152,39 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   copy of `FockOrderRunner.aum` and reproduces every conformance result
   (measured 2026-12-19: 3 occurrences, 117 `ok`, no `FAIL`), so the two modes
   agree case by case; `examples/egison/run.sh` runs both.
+  **Module-level admission (2026-12-20):** `pragma Certified_Rewrite(<rule>)`
+  parses (`lib/CstUtil.ml`) and carries only the claim; `lib/CertifiedRewrite.ml`
+  refuses the build (`E6041`) for a rule the committed rule file does not hold
+  and for a set whose anchoring edge `egison.certified_rewrites` the ledger no
+  longer declares, and (`E6042`) when either file cannot be read. There is no
+  second registry: the compiler reads the same
+  `stdlib/egison/rules/certified_rewrites.egison` that `scripts/egison-gen` and
+  `scripts/egison-certified-rewrites` prove. Measured on this host:
+  `scripts/egison-certified-rewrites check` certifies its one rule and finds the
+  edge (exit 0), its `selftest` refuses a drifted rule (exit 0), and
+  `test/certified_rewrite/CertifiedRewriteTest.ml` drives the real compiler for
+  7 cases, 7 OK (no-pragma module admitted; `fock_not_found_literal` admitted;
+  an unlisted name refused by name; a listed rule refused when the ledger drops
+  the edge; missing rule file, missing ledger and malformed pragma refused).
+  **Shipped site declares it (2026-12-20):** `examples/egison/FockOrderRunner.aum`
+  — the rule's only site — now carries `pragma Certified_Rewrite(fock_not_found_literal)`,
+  so a module in the tree exercises the admission gate instead of only fixtures.
+  Measured on this host after `make all`: `scripts/egison-conformance` passes in
+  both modes (exit 0, 117 `ok`, the four `fo_*` checksums unchanged) — the plain
+  mode compiles the declaring module, and `EGISON_CERTIFIED_REWRITES=1` compiles
+  the rewritten scratch copy, which keeps the pragma.
+  **The application reads the declaration (2026-12-20):**
+  `scripts/egison-certified-rewrites apply` now refuses a module that does not
+  carry `pragma Certified_Rewrite(<rule>)`, so the rule the compiler admits and
+  the rule the script applies cannot diverge; its `selftest` pins both halves
+  (the declared trivially site applies, an undeclared copy is refused with the
+  pragma named). Both halves run in `scripts/verify-invariants` as
+  `check_py_gap_ok` lines, so a host without `logos` reports an explained gap
+  instead of a pass. Measured here: `selftest` exit 0 (two `[ok]` lines), `check`
+  exit 0, the undeclared copy refused with
+  `examples/egison/FockOrderRunner.aum does not declare \`fock_not_found_literal\``,
+  the declared site applying 3 occurrences, and `EGISON_CERTIFIED_REWRITES=1`
+  conformance exit 0 with 117 `ok` after the change.
 - **E7.2 — LFI `.avm` v3 Cell Packaging & L6 Bump-Arena Cursor Reuse:**
   **Started (2026-12-19):** `scripts/egison-cell` bundles `Egison.Core`, `Egison.Producer`, one generated `Egison.Rules.*` module and a scratch entry through `--emit-cps-only --emit-cps-bundle`, builds a signed ML-DSA-65 `.avm` cell with `cps2cell` + `avm-pkg build`, admits it through `lfi-verify` (`LFI-4003`) with `--lfi-sandbox`/`AVM_LFI_PINNED_REG=1`, refuses a tampered cell by signature, and runs the entry inside `cps_worker --image`; each cell's `x0` must equal the CPS/JIT reference for the same entry. `scripts/egison-cell all` covers all 17 generated rule modules (target, unordered, user-pair, stream and a `ListPairs` entry that reuses one cursor across two scans through `rewind`), and the default `Egison.Rules.MultisetHead` slice is pinned to `x0=217`. It also compiles each bundle with `--egison-specialize` and requires the `__sandbox_load`/`__sandbox_store` counts to stay unchanged (L3/L5 non-elision); `make egison-cell` runs the full sweep.
   Measured 2026-12-19 on both slices: `MultisetHead` (23 611 B, 32 functions,

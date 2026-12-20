@@ -5920,6 +5920,17 @@ check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
 # is an explained gap (exit 2), never a pass.
 check_py_gap_ok "EX1: the Liquid proof cache keys every input and refuses a stale hit" \
     bash "$repo_root/scripts/check-liquid-cache"
+# EX4 (`extended.md`, `PLAN_egison.md` E7.1): the rule set the compiler admits
+# (`lib/CertifiedRewrite.ml`) is the one this script proves, so the gate checks
+# the proof half and the anchoring edge here. Both take `logos` from the sibling
+# `unfer` checkout and exit 2 without it, which `check_py_gap_ok` reports as an
+# explained gap rather than a pass.
+check_py_gap_ok "EX4: the certified rewrite set is proved and its edge is declared" \
+    python3 "$repo_root/scripts/egison-certified-rewrites" check
+# The declaration is what the compiler admits, so the application half is held
+# to it: a module that does not declare a rule is not rewritten with it.
+check_py_gap_ok "EX4: the rewrite application refuses a rule the module does not declare" \
+    python3 "$repo_root/scripts/egison-certified-rewrites" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do

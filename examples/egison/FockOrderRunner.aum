@@ -14,6 +14,13 @@
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 pragma Unsafe_Module;
+-- PLAN_egison.md E7.1 / extended.md EX4: this consumer is the rule's only
+-- site, so it declares the certified rewrite it may be read through. The
+-- declaration is a claim the build checks: `lib/CertifiedRewrite.ml` admits it
+-- only because `stdlib/egison/rules/certified_rewrites.egison` holds the rule
+-- and `mm0/trusted_edges.json` still declares the edge that anchors it. The
+-- rewrite itself stays opt-in (`EGISON_CERTIFIED_REWRITES=1`).
+pragma Certified_Rewrite(fock_not_found_literal);
 
 import Austral.Memory (
     Address,

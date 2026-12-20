@@ -153,20 +153,53 @@ def check_frozen() -> None:
         )
 
 
-def apply_rules(rules: list[dict], src: pathlib.Path, dst: pathlib.Path) -> int:
-    text = src.read_text(encoding="utf-8")
-    rel = src.resolve().relative_to(ROOT).as_posix()
+def declared_rules(text: str) -> list[str]:
+    """The rules a module admits with `pragma Certified_Rewrite(<rule>)`.
+
+    The compiler checks these names against the proved rule set
+    (`lib/CertifiedRewrite.ml`), so the same claim is what this script reads
+    before it rewrites: a module that does not declare a rule is not rewritten
+    with it, or the source and the build would disagree about what the module
+    is.
+    """
+    names = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("pragma Certified_Rewrite"):
+            continue
+        rest = stripped[len("pragma Certified_Rewrite"):].strip()
+        if not (rest.startswith("(") and rest.endswith(");")):
+            continue
+        name = rest[1:-2].strip().strip('"').strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def apply_rules(rules: list[dict], text: str, rel: str) -> tuple[str, int]:
+    """Apply this module's declared rules to its text; `(text, count)`.
+
+    The declaration is checked first: a rule whose site is this module must be
+    named by a `pragma Certified_Rewrite(...)` line in the same source, because
+    the compiler admits the pragma and would otherwise build a module that
+    never asked for the rewrite.
+    """
+    declared = declared_rules(text)
     applied = 0
     for rule in rules:
         if rule["site"] != rel:
             continue
+        if rule["name"] not in declared:
+            raise Refused(
+                f"{rel} does not declare `{rule['name']}`: add "
+                f"`pragma Certified_Rewrite({rule['name']});` before the rewrite is applied"
+            )
         lhs, rhs = rule["lhs"], rule["rhs"]
         if lhs not in text:
             raise Refused(f"{rule['name']}: `{lhs}` is not present in {rel}")
         applied += text.count(lhs)
         text = text.replace(lhs, rhs)
-    dst.write_text(text, encoding="utf-8")
-    return applied
+    return text, applied
 
 
 def selftest(logos: str) -> int:
@@ -180,7 +213,26 @@ def selftest(logos: str) -> int:
     bad = iso(logos, rules[0]["lhs"], rules[0]["rhs"] + " + 1")
     if bad.get("equivalent") or bad.get("witness") is not None:
         raise Refused("selftest: a drifted rewrite was accepted")
+    # The declaration and the application cannot diverge: the site's own text
+    # carries the pragma, so a copy without it is refused rather than rewritten.
+    site = ROOT / rules[0]["site"]
+    rel = rules[0]["site"]
+    site_text = site.read_text(encoding="utf-8")
+    _, count = apply_rules([rules[0]], site_text, rel)
+    if count == 0 or rules[0]["name"] not in declared_rules(site_text):
+        raise Refused("selftest: the declared site did not apply its own rule")
+    undeclared = "\n".join(
+        line for line in site_text.splitlines()
+        if not line.strip().startswith("pragma Certified_Rewrite")
+    )
+    try:
+        apply_rules([rules[0]], undeclared, rel)
+    except Refused:
+        pass
+    else:
+        raise Refused("selftest: an undeclared rewrite was applied")
     print("[ok] egison-certified-rewrites selftest: equivalent rule accepted, drift refused")
+    print("[ok] egison-certified-rewrites selftest: an undeclared rewrite is refused")
     return 0
 
 
@@ -209,9 +261,11 @@ def main(argv: list[str]) -> int:
             src, dst = pathlib.Path(argv[1]), pathlib.Path(argv[2])
             rules = verify_rules(logos)
             check_edge(rules)
-            n = apply_rules(rules, src, dst)
+            rel = src.resolve().relative_to(ROOT).as_posix()
+            text, n = apply_rules(rules, src.read_text(encoding="utf-8"), rel)
             if n == 0:
                 raise Refused(f"no certified rewrite applied to {src}")
+            dst.write_text(text, encoding="utf-8")
             print(f"[ok] egison-certified-rewrites: {n} occurrence(s) rewritten into {dst}")
             return 0
         print(f"egison-certified-rewrites: unknown mode {mode!r}", file=sys.stderr)
