@@ -1660,7 +1660,17 @@ fn replace_path_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec
     let mut at = 0;
     while at < haystack.len() {
         if haystack[at..].starts_with(needle) {
-            let before_ok = at == 0 || boundary(haystack[at - 1]);
+            // A build system writes a search path joined to its flag
+            // (`-L/prefix/lib`, `-isystem/prefix/include`). The letter before
+            // the path is an option prefix, not a path component, so allow
+            // it when the option starts with `-`.
+            let before_ok = at == 0 || boundary(haystack[at - 1]) || {
+                let mut start = at;
+                while start > 0 && haystack[start - 1].is_ascii_alphabetic() {
+                    start -= 1;
+                }
+                start > 0 && haystack[start - 1] == b'-'
+            };
             let end = at + needle.len();
             let after_ok = end >= haystack.len() || boundary(haystack[end]);
             if before_ok && after_ok {
@@ -2532,6 +2542,32 @@ mod tests {
         );
         assert!(!dest.path().parent().unwrap().join("escape").exists());
         assert!(safe_relative("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rewrite_text_paths_maps_joined_search_paths() {
+        let out = tempfile::tempdir().unwrap();
+        let prefix = out.path().join("out");
+        std::fs::create_dir_all(&prefix).unwrap();
+        let la = prefix.join("libdemo.la");
+        std::fs::write(
+            &la,
+            format!(
+                "dependency_libs=' -L{}/lib'\nlibdir='{}/lib'\nkeep=../out/lib\n",
+                prefix.display(),
+                prefix.display()
+            ),
+        )
+        .unwrap();
+        rewrite_text_paths(
+            &prefix,
+            &[(prefix.clone(), "@SELF@".to_string())],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&la).unwrap(),
+            "dependency_libs=' -L@SELF@/lib'\nlibdir='@SELF@/lib'\nkeep=../out/lib\n"
+        );
     }
 
     #[test]

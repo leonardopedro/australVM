@@ -25,13 +25,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// One archive the recipe downloads: a literal URL and the sha256 it must
-/// hash to. `build-chain` fetches and verifies these before the stage runs,
-/// so a recipe needs no manual checkout.
+/// One source the recipe downloads: a literal archive URL with the sha256 it
+/// must hash to, or a `git+` URL with the branch to clone. `build-chain`
+/// fetches and verifies these before the stage runs, so a recipe needs no
+/// manual checkout.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     pub url: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
 }
 
 /// One derivation the translator emits.
@@ -356,6 +360,15 @@ pub fn translate_all(roots: &[PathBuf]) -> Result<Translation, Error> {
             }
             if known.contains(&dep) {
                 deps.push(dep);
+            } else if let Some(parent) = dep
+                .strip_suffix("-static")
+                .filter(|parent| known.contains(*parent))
+            {
+                // Termux splits `*.a` files into an implicit `<name>-static`
+                // subpackage at package time. This build projects the parent
+                // tree whole, so a build dependency on that split resolves to
+                // the parent output instead of a package no recipe declares.
+                deps.push(parent.to_string());
             } else {
                 skipped.insert(dep);
             }
@@ -397,6 +410,11 @@ pub fn translate_all(roots: &[PathBuf]) -> Result<Translation, Error> {
         for dep in dependencies(&text) {
             if known.contains(&dep) {
                 deps.push(dep);
+            } else if let Some(parent) = dep
+                .strip_suffix("-static")
+                .filter(|parent| known.contains(*parent))
+            {
+                deps.push(parent.to_string());
             } else {
                 skipped.insert(dep);
             }
@@ -437,9 +455,12 @@ const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
     : "${TERMUX_PKG_BUILDER_SCRIPT:=$TERMUX_PKG_BUILDER_DIR/build.sh}"
     export TERMUX_PKG_BUILDER_SCRIPT
     : "${TERMUX_ON_DEVICE_BUILD:=false}"
-    : "${TERMUX_APP_PACKAGE:=com.termux}"
+    : "${AVM_TERMUX_APP_PACKAGE_NAME:=app.suzuri}"
+    : "${TERMUX_APP__PACKAGE_NAME:=$AVM_TERMUX_APP_PACKAGE_NAME}"
+    : "${TERMUX_APP_PACKAGE:=$TERMUX_APP__PACKAGE_NAME}"
+    export AVM_TERMUX_APP_PACKAGE_NAME TERMUX_APP__PACKAGE_NAME TERMUX_APP_PACKAGE
     : "${TERMUX_APP_PACKAGE_MANAGER:=apt}"
-    export TERMUX_ON_DEVICE_BUILD TERMUX_APP_PACKAGE TERMUX_APP_PACKAGE_MANAGER
+    export TERMUX_ON_DEVICE_BUILD TERMUX_APP_PACKAGE_MANAGER
     for lib in \
         scripts/build/termux_error_exit.sh \
         scripts/build/termux_download.sh \
@@ -454,6 +475,10 @@ const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
         scripts/build/termux_step_get_dependencies.sh \
         scripts/build/toolchain/termux_setup_toolchain_30.sh \
         scripts/build/termux_step_setup_toolchain.sh \
+        scripts/build/setup/termux_setup_cmake.sh \
+        scripts/build/setup/termux_setup_meson.sh \
+        scripts/build/setup/termux_setup_ninja.sh \
+        scripts/build/setup/termux_setup_pkg_config_wrapper.sh \
         scripts/build/configure/termux_step_configure_autotools.sh \
         scripts/build/configure/termux_step_configure_cmake.sh \
         scripts/build/configure/termux_step_configure_meson.sh \
@@ -470,12 +495,49 @@ const TERMUX_STEP_LIB: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
         fi
         . "$TERMUX_SCRIPTDIR/$lib"
     done
-    # `properties.sh` hardcodes the device prefix (`com.termux`). The stage
-    # writes to `$out`, so re-derive every path variable from it; the second
-    # argument skips validation because a build work root is not a device path.
+    # `properties.sh` hardcodes the upstream Termux app id (`com.termux`).
+    # Native `app.suzuri` packages must not name that app's private directory,
+    # so re-root the app data variables and the prefix variables.
+    if command -v termux_build_props__set_termux_prefix_dir_and_sub_variables >/dev/null 2>&1; then
+        app_package="${AVM_TERMUX_APP_PACKAGE_NAME:-app.suzuri}"
+        export TERMUX_APP__PACKAGE_NAME="$app_package"
+        export TERMUX_APP_PACKAGE="$app_package"
+        export TERMUX_APP__DATA_DIR="/data/data/$app_package"
+        export TERMUX__PROJECT_DIR="$TERMUX_APP__DATA_DIR/$TERMUX__PROJECT_SUBDIR"
+        export TERMUX__CORE_DIR="$TERMUX__PROJECT_DIR/$TERMUX__CORE_SUBDIR"
+        export TERMUX__APPS_DIR="$TERMUX__PROJECT_DIR/$TERMUX__APPS_SUBDIR"
+        export TERMUX__APPS_DIR_BY_IDENTIFIER="$TERMUX__APPS_DIR/$TERMUX__APPS_DIR_BY_IDENTIFIER_SUBDIR"
+        export TERMUX__APPS_DIR_BY_UID="$TERMUX__APPS_DIR/$TERMUX__APPS_DIR_BY_UID_SUBDIR"
+        export TERMUX__ROOTFS="$TERMUX_APP__DATA_DIR/$TERMUX__ROOTFS_SUBDIR"
+        export TERMUX_BASE_DIR="$TERMUX__ROOTFS"
+        export TERMUX_APPS_DIR="$TERMUX__ROOTFS/apps"
+        export TERMUX__HOME="$TERMUX__ROOTFS/$TERMUX__HOME_SUBDIR"
+        export TERMUX_ANDROID_HOME="$TERMUX__HOME"
+        export TERMUX__LEGACY_PROJECT_USER_CONFIG_DIR="$TERMUX__HOME/.termux"
+        export TERMUX__CACHE_DIR="$TERMUX_APP__DATA_DIR/$TERMUX__CACHE_SUBDIR"
+        export TERMUX_CACHE_DIR="$TERMUX__CACHE_DIR"
+        export TERMUX_APP__NAMESPACE="$app_package"
+        export TERMUX_APP__APP_DIR="$TERMUX__APPS_DIR_BY_IDENTIFIER/$TERMUX_APP__APP_IDENTIFIER"
+        export TERMUX_APP__CORE__APPS_INFO_ENV_FILE="$TERMUX_APP__APP_DIR/$TERMUX_CORE__APPS_INFO_ENV_SUBFILE"
+        export TERMUX_APP__CORE__APPS_INFO_JSON_FILE="$TERMUX_APP__APP_DIR/$TERMUX_CORE__APPS_INFO_JSON_SUBFILE"
+        export TERMUX_APP__AM_SOCKET__SERVER_SOCKET_FILE="$TERMUX_APP__APP_DIR/$TERMUX_AM_SOCKET__SERVER_SOCKET_SUBFILE"
+        export TERMUX_APP__SHELL_API__SHELL_API_ACTIVITY__CLASS_NAME="$TERMUX_APP__NAMESPACE.app.TermuxActivity"
+        export TERMUX_APP__SHELL_API__SHELL_API_SERVICE__CLASS_NAME="$TERMUX_APP__NAMESPACE.app.TermuxService"
+        export TERMUX_APP__RUN_COMMAND_API__RUN_COMMAND_API_SERVICE__CLASS_NAME="$TERMUX_APP__NAMESPACE.app.RunCommandService"
+        export TERMUX_APP__DATA_SENDER_API__DATA_SENDER_API_RECEIVER__CLASS_NAME="$TERMUX_APP__NAMESPACE.app.TermuxOpenReceiver"
+        export CGCT_DIR="$TERMUX_APP__DATA_DIR/cgct"
+    fi
+    # The stage writes to `$out`, so re-derive every path variable from it; the
+    # second argument skips validation because a build work root is not a device
+    # path. `TERMUX__PREFIX__TMP_DIR` and the variables after it are defined
+    # after the helper's setup call in `properties.sh`, so recompute them too.
     if [ -n "${out:-}" ] && command -v termux_build_props__set_termux_prefix_dir_and_sub_variables >/dev/null 2>&1; then
         termux_build_props__set_termux_prefix_dir_and_sub_variables "$out" true
         export TERMUX__PREFIX TERMUX_PREFIX
+        export TERMUX__PREFIX__TMP_DIR="$TERMUX__PREFIX/$TERMUX__PREFIX__TMP_SUBDIR"
+        export TERMUX__PREFIX__PROFILE_D_DIR="$TERMUX__PREFIX__ETC_DIR/profile.d"
+        export TERMUX__PROJECT_SYSTEM_CONFIG_DIR="$TERMUX__PREFIX__ETC_DIR/$TERMUX__INTERNAL_NAME"
+        export TERMUX__PREFIX_GLIBC="$TERMUX__PREFIX/$TERMUX__PREFIX_GLIBC_SUBDIR"
     fi
 fi
 "##;
@@ -511,6 +573,21 @@ const TERMUX_STEP_SETUP: &str = r##"if [ -n "${AVM_TERMUX_SCRIPTDIR:-}" ]; then
     else
         export TERMUX_PKG_BUILDDIR="$PWD"
     fi
+fi
+"##;
+
+/// The build-chain linker wrapper always writes its own `$ORIGIN` RUNPATH and
+/// drops CMake's build-tree RPATH. CMake's install step then tries to remove an
+/// RPATH that is not there and aborts, so CMake recipes must not manage RPATH.
+/// The condition mirrors `termux_step_configure`'s build-system selection.
+const TERMUX_STEP_CMAKE_RPATH: &str = r##"if [ "${TERMUX_PKG_METAPACKAGE:-false}" != "true" ] \
+    && ! ls "$TERMUX_PKG_SRCDIR"/*.cabal &>/dev/null \
+    && [ ! -f "$TERMUX_PKG_SRCDIR/cabal.project" ] \
+    && { [ "${TERMUX_PKG_FORCE_CMAKE:-false}" = "true" ] \
+        || { [ "${TERMUX_PKG_FORCE_CMAKE:-false}" = "false" ] \
+            && [ ! -f "$TERMUX_PKG_SRCDIR/configure" ] \
+            && [ -f "$TERMUX_PKG_SRCDIR/CMakeLists.txt" ]; }; }; then
+    TERMUX_PKG_EXTRA_CONFIGURE_ARGS="${TERMUX_PKG_EXTRA_CONFIGURE_ARGS:-} -DCMAKE_SKIP_RPATH=ON"
 fi
 "##;
 
@@ -584,6 +661,7 @@ fn package_script(
          set +a\n",
     );
     out.push_str(TERMUX_STEP_SETUP);
+    out.push_str(TERMUX_STEP_CMAKE_RPATH);
     out.push_str(TERMUX_STEP_RUN);
     out
 }
@@ -703,7 +781,30 @@ fn expand_inner(
         if i >= chars.len() {
             break;
         }
-        if chars[i] == '{' {
+        if chars[i] == '(' {
+            let start = i + 1;
+            let mut depth = 1usize;
+            i += 1;
+            while i < chars.len() && depth > 0 {
+                match chars[i] {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if depth != 0 {
+                return Err(unresolved(recipe, key, value));
+            }
+            let body: String = chars[start..i].iter().collect();
+            i += 1;
+            out.push_str(&resolve_recipe_substitution(&body, recipe, key, seen)?);
+        } else if chars[i] == '{' {
             let start = i + 1;
             let mut depth = 1usize;
             i += 1;
@@ -739,6 +840,68 @@ fn expand_inner(
         }
     }
     Ok(out)
+}
+
+/// Resolves the Termux pattern `$(. "$TERMUX_SCRIPTDIR/<dir>/build.sh";
+/// echo "$VAR")` by reading the named recipe and expanding `VAR` from its
+/// literal assignments. Anything else in `$(...)` stays unresolved: the
+/// translator never runs the shell.
+fn resolve_recipe_substitution(
+    body: &str,
+    recipe: &Path,
+    key: &str,
+    seen: &mut BTreeSet<String>,
+) -> Result<String, Error> {
+    let Some((source_part, echo_part)) = body.split_once(';') else {
+        return Err(unresolved(recipe, key, body));
+    };
+    let source_part = source_part.trim();
+    let path_token = source_part
+        .strip_prefix(". ")
+        .or_else(|| source_part.strip_prefix("source "))
+        .ok_or_else(|| unresolved(recipe, key, body))?
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    let relative = path_token
+        .strip_prefix("$TERMUX_SCRIPTDIR/")
+        .or_else(|| path_token.strip_prefix("${TERMUX_SCRIPTDIR}/"))
+        .ok_or_else(|| unresolved(recipe, key, body))?;
+    if !relative.ends_with(".sh") || relative.split('/').any(|part| part == "..") {
+        return Err(unresolved(recipe, key, body));
+    }
+    let echo_part = echo_part.trim();
+    let var_token = echo_part
+        .strip_prefix("echo ")
+        .ok_or_else(|| unresolved(recipe, key, body))?
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    let name = var_token
+        .strip_prefix("${")
+        .and_then(|value| value.strip_suffix('}'))
+        .or_else(|| var_token.strip_prefix('$'))
+        .ok_or_else(|| unresolved(recipe, key, body))?;
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(unresolved(recipe, key, body));
+    }
+    let package_dir = recipe.parent().ok_or_else(|| unresolved(recipe, key, body))?;
+    let parent = package_dir
+        .parent()
+        .ok_or_else(|| unresolved(recipe, key, body))?;
+    let root = match parent.file_name().and_then(|name| name.to_str()) {
+        Some("packages") | Some("x11-packages") => parent
+            .parent()
+            .ok_or_else(|| unresolved(recipe, key, body))?,
+        _ => parent,
+    };
+    let target = root.join(relative);
+    let target_text = std::fs::read_to_string(&target).map_err(|_| unresolved(recipe, key, body))?;
+    lookup(name, &target_text, &target, key, seen)
 }
 
 fn resolve_param(
@@ -916,14 +1079,66 @@ fn unresolved(recipe: &Path, key: &str, value: &str) -> Error {
     }
 }
 
-/// The recipe's hydratable `TERMUX_PKG_SRCURL`/`TERMUX_PKG_SHA256` pairs. A
-/// `git+` URL, a dynamic URL, or an entry with no literal sha256 is skipped:
-/// `build-chain` can only fetch and verify a plain archive with a sha256.
+/// The branch a `git+` source checks out: `TERMUX_PKG_GIT_BRANCH` when the
+/// recipe sets it, otherwise Termux's `v<version>` default (without an epoch).
+fn git_source_branch(text: &str, recipe: &Path) -> Result<String, Error> {
+    if let Some(raw) = field(text, "TERMUX_PKG_GIT_BRANCH") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return expand(raw, text, recipe, "TERMUX_PKG_GIT_BRANCH");
+        }
+    }
+    let raw = array_values(text, "TERMUX_PKG_VERSION")
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Field {
+            recipe: recipe.to_path_buf(),
+            field: "TERMUX_PKG_VERSION".into(),
+            message: "missing (a git source needs a branch to check out)".into(),
+        })?;
+    let version = expand(&raw, text, recipe, "TERMUX_PKG_VERSION")?;
+    let version = version
+        .split_once(':')
+        .map_or(version.as_str(), |(_, rest)| rest);
+    Ok(format!("v{version}"))
+}
+
+/// The recipe's hydratable `TERMUX_PKG_SRCURL` entries. Plain archives are
+/// paired with their literal sha256; `git+` URLs carry the branch to clone (or
+/// the recipe's `v<version>` default). A dynamic URL or an archive entry with
+/// no literal sha256 is skipped: `build-chain` can only fetch and verify a
+/// plain archive with a sha256, while a git source is cloned at its branch.
 fn source_specs(text: &str, recipe: &Path) -> Vec<Source> {
     let urls = array_values(text, "TERMUX_PKG_SRCURL");
     let hashes = array_values(text, "TERMUX_PKG_SHA256");
     let mut out = Vec::new();
     for (index, url) in urls.iter().enumerate() {
+        // Most recipes write the version into the URL as `${TERMUX_PKG_VERSION}`
+        // (or a parameter expansion of it). Expand only from literal
+        // assignments in the recipe; a command substitution or an unknown
+        // variable still leaves the URL unsourced, never guessed.
+        let Ok(url) = expand(url, text, recipe, "TERMUX_PKG_SRCURL") else {
+            continue;
+        };
+        if let Some(repo) = url.strip_prefix("git+") {
+            if !(repo.starts_with("http://") || repo.starts_with("https://"))
+                || url.contains('$')
+            {
+                continue;
+            }
+            let Ok(branch) = git_source_branch(text, recipe) else {
+                continue;
+            };
+            out.push(Source {
+                url,
+                sha256: String::new(),
+                git_branch: Some(branch),
+            });
+            continue;
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains('$') {
+            continue;
+        }
         let hash = hashes.get(index).or_else(|| {
             if hashes.len() == 1 {
                 hashes.first()
@@ -932,16 +1147,6 @@ fn source_specs(text: &str, recipe: &Path) -> Vec<Source> {
             }
         });
         let Some(hash) = hash else { continue };
-        // Most recipes write the version into the URL as `${TERMUX_PKG_VERSION}`
-        // (or a parameter expansion of it). Expand only from literal
-        // assignments in the recipe; a command substitution or an unknown
-        // variable still leaves the URL unsourced, never guessed.
-        let Ok(url) = expand(url, text, recipe, "TERMUX_PKG_SRCURL") else {
-            continue;
-        };
-        if !(url.starts_with("http://") || url.starts_with("https://")) || url.contains('$') {
-            continue;
-        }
         let hash = match expand(hash, text, recipe, "TERMUX_PKG_SHA256") {
             Ok(hash) => hash.to_ascii_lowercase(),
             Err(_) => continue,
@@ -952,6 +1157,7 @@ fn source_specs(text: &str, recipe: &Path) -> Vec<Source> {
         out.push(Source {
             url,
             sha256: hash,
+            git_branch: None,
         });
     }
     let mut seen = BTreeSet::new();
@@ -959,9 +1165,125 @@ fn source_specs(text: &str, recipe: &Path) -> Vec<Source> {
     out
 }
 
+/// Drop shell function bodies so metadata assignments inside helpers such as
+/// `termux_pkg_auto_update` cannot overwrite the top-level package fields.
+fn top_level_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_function = false;
+    let mut saw_open = false;
+    let mut depth = 0usize;
+    for line in text.lines() {
+        if !in_function && is_function_start(line.trim_start()) {
+            in_function = true;
+            saw_open = false;
+            depth = 0;
+        }
+        if in_function {
+            update_brace_depth(line, &mut saw_open, &mut depth);
+            if saw_open && depth == 0 {
+                in_function = false;
+            }
+            out.push('\n');
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn is_function_start(line: &str) -> bool {
+    if line.starts_with("function ") {
+        return true;
+    }
+    let Some(open) = line.find('(') else {
+        return false;
+    };
+    let name = line[..open].trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    {
+        return false;
+    }
+    let Some(rest) = line[open..].strip_prefix("()") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    rest.is_empty() || rest.starts_with('{')
+}
+
+fn update_brace_depth(line: &str, saw_open: &mut bool, depth: &mut usize) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => i += 2,
+            '\'' | '"' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '#' => break,
+            '$' if i + 1 < chars.len() && chars[i + 1] == '{' => {
+                let mut braces = 1usize;
+                i += 2;
+                while i < chars.len() && braces > 0 {
+                    match chars[i] {
+                        '{' => braces += 1,
+                        '}' => braces -= 1,
+                        '\\' => i += 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                let mut parens = 1usize;
+                i += 2;
+                while i < chars.len() && parens > 0 {
+                    match chars[i] {
+                        '(' => parens += 1,
+                        ')' => parens -= 1,
+                        '\\' => i += 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            '{' => {
+                *depth += 1;
+                *saw_open = true;
+                i += 1;
+            }
+            '}' => {
+                if *saw_open {
+                    *depth = depth.saturating_sub(1);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
 /// The value of an assignment, quotes and a `( ... )` list included, so a
 /// comma-separated list inside one quoted string is still visible.
 fn raw_value(text: &str, key: &str) -> Option<String> {
+    let text = top_level_text(text);
     let mut out = String::new();
     let mut collecting = false;
     for raw in text.lines() {
@@ -1041,6 +1363,7 @@ fn split_dependencies(raw: &str) -> Vec<String> {
 /// The raw value of an assignment, whether scalar or a `( ... )` array
 /// spread over lines. `+=` appends to the values collected so far.
 fn assignment(text: &str, key: &str) -> Option<Vec<String>> {
+    let text = top_level_text(text);
     let mut values: Vec<String> = Vec::new();
     let mut seen = false;
     let mut collecting: Option<(bool, String)> = None;
@@ -1054,14 +1377,14 @@ fn assignment(text: &str, key: &str) -> Option<Vec<String>> {
         let line = raw.trim();
         let line = line.strip_prefix("export ").unwrap_or(line);
         if let Some((append, mut current)) = collecting.take() {
-            if let Some(end) = line.find(')') {
-                current.push(' ');
-                current.push_str(&line[..end]);
-                apply(append, words(&current), &mut values);
+            current.push(' ');
+            current.push_str(line);
+            let chars: Vec<char> = current.chars().collect();
+            if let Some(end) = find_matching_paren(&chars, 0) {
+                let inside: String = chars[..end].iter().collect();
+                apply(append, words(&inside), &mut values);
                 seen = true;
             } else {
-                current.push(' ');
-                current.push_str(line);
                 collecting = Some((append, current));
             }
             continue;
@@ -1087,9 +1410,11 @@ fn assignment(text: &str, key: &str) -> Option<Vec<String>> {
         };
         let value = value.trim();
         if let Some(inner) = value.strip_prefix('(') {
-            match inner.split_once(')') {
-                Some((inner, _)) => {
-                    apply(append, words(inner), &mut values);
+            let chars: Vec<char> = inner.chars().collect();
+            match find_matching_paren(&chars, 0) {
+                Some(end) => {
+                    let inside: String = chars[..end].iter().collect();
+                    apply(append, words(&inside), &mut values);
                     seen = true;
                 }
                 None => collecting = Some((append, inner.to_string())),
@@ -1104,6 +1429,62 @@ fn assignment(text: &str, key: &str) -> Option<Vec<String>> {
         seen = true;
     }
     seen.then_some(values)
+}
+
+/// The char index of the `)` that closes a `(` just before `start`, skipping
+/// quoted text and nested `$(...)` command substitutions.
+fn find_matching_paren(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '\'' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 2;
+                    } else if chars[i] == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                        let end = find_matching_paren(chars, i + 2)?;
+                        i = end + 1;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if i >= chars.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            '$' if i + 1 < chars.len() && chars[i + 1] == '(' => {
+                let end = find_matching_paren(chars, i + 2)?;
+                i = end + 1;
+            }
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// The words of an array assignment, including a `( ... )` list spread over
@@ -1172,6 +1553,7 @@ fn dependencies(text: &str) -> Vec<String> {
     for key in [
         "TERMUX_PKG_DEPENDS",
         "TERMUX_PKG_BUILDDEP",
+        "TERMUX_PKG_BUILD_DEPENDS",
         "TERMUX_SUBPKG_DEPENDS",
     ] {
         // A Termux dependency is `name`, or `name (>= 1.2)` / `name (aarch64)`:
@@ -1285,6 +1667,21 @@ mod tests {
             "{}",
             app.script
         );
+        assert!(
+            app.script.contains("-DCMAKE_SKIP_RPATH=ON"),
+            "{}",
+            app.script
+        );
+        // The configure helpers call these setup functions (CMake, Meson,
+        // Ninja, the pkg-config wrapper), so they must be defined too.
+        for setup in [
+            "scripts/build/setup/termux_setup_cmake.sh",
+            "scripts/build/setup/termux_setup_meson.sh",
+            "scripts/build/setup/termux_setup_ninja.sh",
+            "scripts/build/setup/termux_setup_pkg_config_wrapper.sh",
+        ] {
+            assert!(app.script.contains(setup), "{setup} is not sourced: {}", app.script);
+        }
         // The definitions are not the layout: the setup steps must be called
         // after the recipe, or no TERMUX_HOST_PLATFORM exists to configure with.
         for call in [
@@ -1401,8 +1798,8 @@ mod tests {
         assert_eq!(entry["sources"], serde_json::json!([]));
         assert_eq!(entry["source_urls"].as_array().unwrap().len(), 2);
 
-        // A git source has no sha256 to verify, so it is named as unsourced
-        // rather than turned into a fetch the builder cannot check.
+        // A git source records its branch: an explicit one uses what the
+        // recipe names, and without one Termux's `v<version>` default applies.
         let git = tempfile::tempdir().unwrap();
         recipe(
             git.path(),
@@ -1410,8 +1807,29 @@ mod tests {
             "TERMUX_PKG_VERSION=1\nTERMUX_PKG_SRCURL=git+https://example.invalid/x.git\n",
         );
         let translation = translate(git.path()).unwrap();
-        assert!(translation.derivations[0].sources.is_empty());
-        assert_eq!(translation.unsourced_recipes.len(), 1);
+        assert_eq!(
+            translation.derivations[0].sources,
+            vec![Source {
+                url: "git+https://example.invalid/x.git".to_string(),
+                sha256: String::new(),
+                git_branch: Some("v1".to_string()),
+            }]
+        );
+        assert!(translation.unsourced_recipes.is_empty());
+
+        let branched = tempfile::tempdir().unwrap();
+        recipe(
+            branched.path(),
+            "branched",
+            "TERMUX_PKG_VERSION=14.0.0.11\n\
+             TERMUX_PKG_SRCURL=git+https://example.invalid/selinux\n\
+             TERMUX_PKG_GIT_BRANCH=\"android-${TERMUX_PKG_VERSION%.*}_r${TERMUX_PKG_VERSION##*.}\"\n",
+        );
+        let translation = translate(branched.path()).unwrap();
+        assert_eq!(
+            translation.derivations[0].sources[0].git_branch.as_deref(),
+            Some("android-14.0.0_r11")
+        );
     }
 
     #[test]
@@ -1434,6 +1852,7 @@ mod tests {
             vec![Source {
                 url: "https://example.invalid/app-1.2.tar.gz".to_string(),
                 sha256: hash.clone(),
+                git_branch: None,
             }]
         );
         assert!(translation.unsourced_recipes.is_empty());
@@ -1451,6 +1870,85 @@ mod tests {
         let translation = translate(dynamic.path()).unwrap();
         assert!(translation.derivations[0].sources.is_empty());
         assert_eq!(translation.unsourced_recipes.len(), 1);
+    }
+
+    #[test]
+    fn expands_recipe_substitutions_for_shared_versions_and_sources() {
+        let root = tempfile::tempdir().unwrap();
+        let kitty_hash = "c".repeat(64);
+        let rxvt_hash = "d".repeat(64);
+        recipe(
+            root.path(),
+            "x11-packages/kitty",
+            &format!(
+                "TERMUX_PKG_VERSION=0.44.0\n\
+                 TERMUX_PKG_SRCURL=https://example.invalid/kitty-$TERMUX_PKG_VERSION.tar.gz\n\
+                 TERMUX_PKG_SHA256={kitty_hash}\n"
+            ),
+        );
+        let ncurses_body = format!(
+            r#"TERMUX_PKG_VERSION=(6.5 9.31 "$(. "$TERMUX_SCRIPTDIR/x11-packages/kitty/build.sh"; echo "$TERMUX_PKG_VERSION")")
+TERMUX_PKG_SRCURL=(https://example.invalid/ncurses.tar.gz https://example.invalid/rxvt.tar.bz2 "$(. "$TERMUX_SCRIPTDIR/x11-packages/kitty/build.sh"; echo "$TERMUX_PKG_SRCURL")")
+TERMUX_PKG_SHA256=({rxvt_hash} {rxvt_hash} "$(. "$TERMUX_SCRIPTDIR/x11-packages/kitty/build.sh"; echo "$TERMUX_PKG_SHA256")")
+"#
+        );
+        recipe(root.path(), "ncurses", &ncurses_body);
+        let translation = translate(root.path()).unwrap();
+        let ncurses = translation
+            .derivations
+            .iter()
+            .find(|d| d.name == "ncurses")
+            .unwrap();
+        assert_eq!(ncurses.version, "6.5");
+        let urls: Vec<&str> = ncurses
+            .sources
+            .iter()
+            .map(|source| source.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.invalid/ncurses.tar.gz",
+                "https://example.invalid/rxvt.tar.bz2",
+                "https://example.invalid/kitty-0.44.0.tar.gz",
+            ]
+        );
+        assert_eq!(ncurses.sources[2].sha256, kitty_hash);
+    }
+
+    #[test]
+    fn ignores_metadata_assignments_inside_function_bodies() {
+        let root = tempfile::tempdir().unwrap();
+        let hash = "e".repeat(64);
+        recipe(
+            root.path(),
+            "less",
+            &format!(
+                r#"TERMUX_PKG_VERSION=710
+TERMUX_PKG_SRCURL="https://example.invalid/less-${{TERMUX_PKG_VERSION}}.tar.gz"
+TERMUX_PKG_SHA256={hash}
+termux_pkg_auto_update() {{
+    local latest_tags
+    latest_tags="$(
+        TERMUX_PKG_SRCURL="https://example.invalid/upstream-repo" \
+        termux_github_api_get_tag
+    )"
+    termux_pkg_upgrade_version "${{latest_tags}}"
+}}
+termux_step_pre_configure() {{ autoreconf -fi; }}
+"#
+            ),
+        );
+        let translation = translate(root.path()).unwrap();
+        let derived = &translation.derivations[0];
+        assert_eq!(
+            derived.sources,
+            vec![Source {
+                url: "https://example.invalid/less-710.tar.gz".to_string(),
+                sha256: hash,
+                git_branch: None,
+            }]
+        );
     }
 
     #[test]
@@ -1629,6 +2127,38 @@ mod tests {
             "https://example.invalid/w4.tar.gz"
         );
         assert!(translation.unsourced_recipes.is_empty());
+    }
+
+    #[test]
+    fn build_depends_and_implicit_static_splits_resolve_to_parent() {
+        let root = tempfile::tempdir().unwrap();
+        recipe(
+            root.path(),
+            "libbase",
+            "TERMUX_PKG_VERSION=1.0\nTERMUX_PKG_DEPENDS=\"\"\n",
+        );
+        recipe(
+            root.path(),
+            "libother",
+            "TERMUX_PKG_VERSION=2.0\nTERMUX_PKG_DEPENDS=\"\"\n",
+        );
+        recipe(
+            root.path(),
+            "consumer",
+            "TERMUX_PKG_VERSION=3.0\n\
+             TERMUX_PKG_BUILD_DEPENDS=\"libbase-static, libother\"\n",
+        );
+        let translation = translate(root.path()).unwrap();
+        let consumer = translation
+            .derivations
+            .iter()
+            .find(|derived| derived.name == "consumer")
+            .unwrap();
+        assert_eq!(
+            consumer.dependencies,
+            vec!["libbase".to_string(), "libother".to_string()]
+        );
+        assert!(translation.skipped_dependencies.is_empty());
     }
 
     #[test]

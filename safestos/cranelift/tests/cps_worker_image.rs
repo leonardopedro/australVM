@@ -337,6 +337,99 @@ fn the_os_sandbox_option_keeps_a_granted_capability_read_working() {
     );
 }
 
+/// `--vm-sandbox WRAPPER` refuses loudly when the hypervisor launcher cannot be
+/// started: no silent unconfined run.
+#[test]
+fn the_vm_sandbox_option_refuses_when_the_wrapper_is_missing() {
+    if returning_42().is_empty() {
+        eprintln!("SKIP (explained gap, not a pass): no synthesized function for this arch");
+        return;
+    }
+    let path = scratch("cell-image-vm-missing.json");
+    std::fs::write(&path, image_document(false)).expect("write the image");
+    let out = worker()
+        .arg("--image")
+        .arg(&path)
+        .arg("--vm-sandbox")
+        .arg("/nonexistent/hypervisor-wrap")
+        .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_VM_SANDBOX_ACTIVE")
+        .output()
+        .expect("run cps_worker");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a missing wrapper must refuse");
+    assert!(
+        stderr.contains("LFI-7007"),
+        "the refusal did not name LFI-7007: {stderr:?}"
+    );
+    assert!(
+        !stdout.contains("entry="),
+        "the worker ran unconfined despite the missing wrapper: {stdout:?}"
+    );
+}
+
+/// The wrapper receives `<worker-exe> [args...]` with the `--vm-sandbox` pair
+/// stripped, and the guest worker reports `sandbox=vm` on its run line.
+#[test]
+fn the_vm_sandbox_option_runs_the_worker_through_the_wrapper() {
+    use std::os::unix::fs::PermissionsExt;
+    if returning_42().is_empty() {
+        eprintln!("SKIP (explained gap, not a pass): no synthesized function for this arch");
+        return;
+    }
+    let dir = scratch("vm-wrap");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create wrapper dir");
+    let wrapper = dir.join("wrap.sh");
+    let log = dir.join("args.txt");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WRAP_LOG\"\nexec \"$@\"\n",
+    )
+    .expect("write wrapper");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod wrapper");
+    let path = scratch("cell-image-vm.json");
+    std::fs::write(&path, image_document(false)).expect("write the image");
+    let out = worker()
+        .arg("--image")
+        .arg(&path)
+        .arg("--vm-sandbox")
+        .arg(&wrapper)
+        .env("WRAP_LOG", &log)
+        .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_VM_SANDBOX_ACTIVE")
+        .output()
+        .expect("run cps_worker");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the VM-wrapped image run failed ({}): {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("entry=main x0=42") && stdout.contains("sandbox=vm"),
+        "the wrapped worker did not run and report sandbox=vm: {stdout:?}"
+    );
+    let logged = std::fs::read_to_string(&log).expect("read wrapper args");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some(env!("CARGO_BIN_EXE_cps_worker")),
+        "the wrapper's first argument must be the worker executable: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|a| *a == "--image"),
+        "the wrapper did not receive the worker args: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|a| *a == "--vm-sandbox"),
+        "the wrapper saw its own flag, which would recurse: {lines:?}"
+    );
+}
+
 #[test]
 fn a_provider_image_is_mapped_at_its_recorded_base() {
     if returning_42().is_empty() {
@@ -707,9 +800,9 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                 code.extend_from_slice(&[0x48, 0xB8]); // mov rax, imm64
                 code.extend_from_slice(&CAP_ALLOC.to_le_bytes());
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
-                code.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
-                code.extend_from_slice(&[0x4C, 0x89, 0xE9]); // mov rcx, r13
-                code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+                code.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12 (handle)
+                code.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax (out pointer; callee-saved)
+                code.extend_from_slice(&[0x4C, 0x89, 0xE1]); // mov rcx, r12
                 code.extend_from_slice(&[0x48, 0xBE]); // mov rsi, imm64
                 code.extend_from_slice(&name_addr.to_le_bytes());
                 code.extend_from_slice(&[0x48, 0xC7, 0xC2]); // mov rdx, imm32
@@ -725,8 +818,8 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                 }
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
                 if verb == "stat" {
-                    code.extend_from_slice(&[0x49, 0x8B, 0x45, 0x00]); // mov rax, [r13]
-                    code.extend_from_slice(&[0x49, 0x8B, 0x55, 0x08]); // mov rdx, [r13+8]
+                    code.extend_from_slice(&[0x49, 0x8B, 0x04, 0x24]); // mov rax, [r12]
+                    code.extend_from_slice(&[0x49, 0x8B, 0x54, 0x24, 0x08]); // mov rdx, [r12+8]
                     code.extend_from_slice(&[0x48, 0xC1, 0xE2, 0x20]); // shl rdx, 32
                     code.extend_from_slice(&[0x48, 0x09, 0xD0]); // or rax, rdx
                 }

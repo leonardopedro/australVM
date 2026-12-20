@@ -6347,8 +6347,10 @@ read still returns `x0=11` inside the sandbox); `cargo test --offline --test
 isolation` → **7 passed** (the new case runs the L7 handoff through
 `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`); `--lib -- sandbox::tests` → **3 passed**.
 **Limit:** the OS sandbox is opt-in; without a network grant its empty network
-namespace has no reachable endpoint; optional VM/hypervisor wrapping and
-wrapping legacy native workers remained open at that landing.
+namespace has no reachable endpoint. Legacy native worker OS wrapping landed
+below (2026-12-19); the separate VM extension point landed for `cps_worker`
+(2026-12-19) and `umbrella_worker` (2026-12-20), with no VMM launcher shipped
+in this tree.
 
 ## U26 — network grants inside the OS sandbox (2026-12-19)
 
@@ -6388,7 +6390,57 @@ umbrella/Cargo.toml --test worker_ipc --test supervised` → **30 passed** in
 a provider/capability project run under the sandbox) and **21 passed** in
 `worker_ipc` (including `the_os_sandbox_option_runs_the_worker_under_the_sandbox`).
 **Limit:** the wrapper is opt-in and needs unprivileged user namespaces; it
-was measured on this host only, and VM/hypervisor wrapping remains open.
+was measured on this host only. The separate `--vm-sandbox` extension point is
+described below; no VMM launcher ships in this tree.
+
+**Probe fix (2026-12-20).** `sandbox::supported()` probed only
+`unshare(CLONE_NEWUSER)`, so a host that allows the unshare but refuses the
+identity-map writes (this shell's container policy: `unshare -Ur true` fails
+with `write failed /proc/self/uid_map: Operation not permitted`) reported
+support and the three `cps_worker_image` OS-sandbox cases then failed with
+`LFI-7003 … Invalid argument (os error 22)`. The child probe now performs the
+same namespace setup as `setup_sandbox` steps 1–3 in its forked child — user
+namespace, `setgroups` deny, uid/gid map writes, net/IPC namespace unshare,
+`no_new_privs` — using only prebuilt buffers and syscalls after the fork.
+Measured on this host: `cargo test --offline -j 1 -p austral_cranelift_bridge
+--test cps_worker_image the_os_sandbox` → 3 passed (each prints the explained
+gap line), the VM wrapper cases → 2 passed, `--test isolation` → 8 passed
+(including `an_exec_worker_can_run_through_the_os_sandbox`), and the release
+bridge was rebuilt with `make bridge` (22m13s, exit 0) and staged to the root
+and `~/.local/lib/` copies. On a host with usable unprivileged user
+namespaces the probe still returns true and the cases run as before (the
+2026-12-19 27-passed measurement).
+
+**VM extension point (2026-12-19).** `cps_worker --vm-sandbox WRAPPER`
+re-execs through an operator-supplied hypervisor launcher as `<WRAPPER>
+<worker-exe> [worker args...]` with descriptors 0..5 preserved and
+`AVM_VM_SANDBOX_ACTIVE=1`. The flag pair is stripped before forwarding, the
+child reports `sandbox=vm`, and a missing or failing wrapper refuses `LFI-7007`
+rather than running unconfined. L7's `isolation::call_exec` passes it when
+`AUSTRALVM_CPS_WORKER_VM_WRAPPER` is set. No VMM launcher ships in this tree
+(no KVM or guest image here), so a real VM launch is a host input.
+
+Measured (2026-12-19, host aarch64; re-checked 2026-12-20): the two
+`cps_worker_image` VM cases (a missing wrapper is refused with `LFI-7007` and no
+`entry=` line; the wrapper receives `<worker-exe> [args...]` with the flag
+stripped and the run reports `entry=main x0=42 sandbox=vm`) and
+`isolation::an_exec_worker_can_run_through_the_vm_wrapper` pass.
+
+**Legacy worker VM wrapping (2026-12-20).** `umbrella_worker --vm-sandbox
+WRAPPER` carries the same extension point to the trusted-native worker: it
+re-execs as `<WRAPPER> <worker-exe> [worker args...]` with descriptors 0..2
+preserved and `AVM_VM_SANDBOX_ACTIVE=1`, strips the flag pair before
+forwarding, and exits 1 with a `--vm-sandbox` message when the launcher is
+missing or fails. The worker maps or compiles nothing before the re-exec.
+Measured on this host: `cargo test --offline -j 1 --manifest-path
+umbrella/Cargo.toml --test worker_ipc` → **23 passed** (the OS-sandbox case plus the two VM cases:
+`the_vm_sandbox_option_refuses_when_the_wrapper_is_missing` and
+`the_vm_sandbox_option_runs_the_worker_through_the_wrapper`, where the wrapper
+sees `AVM_VM_SANDBOX_ACTIVE=1`, `--instance`, and no `--vm-sandbox` while the
+worker still answers `status`). `scripts/test-umbrella`'s
+`SUITE_UMBRELLA_WORKER_IPC` and `ASAN_UMBRELLA_WORKER_IPC` pins moved 20 → 23.
+**Limit:** still no shipped VMM launcher or guest image; OS-sandbox wrapping of
+`umbrella_worker` is covered by the 2026-12-19 section above.
 
 ## U27 — native aarch64 runner in the nightly umbrella matrix (2026-12-19)
 
@@ -6459,8 +6511,8 @@ hit:
 - `a_guest_stats_a_file_through_the_host_capability` read the stat output
   pointer from `rcx` after `CAP_STAT`. `rcx` is caller-saved in SysV, so the
   host call clobbered it on x86_64. The emitted guest now saves the out pointer
-  in `r13`, with two pushes plus 8 bytes of padding keeping `rsp` 16-byte
-  aligned at each call. The emitted stat code was disassembled with `objdump`
+  in `r12`, a callee-saved register; the single push also leaves `rsp`
+  16-byte aligned at each call. The emitted stat code was disassembled with `objdump`
   to check the registers and stack adjustment.
 - Three `the_os_sandbox_option_*` tests failed on `ubuntu-latest`. Ubuntu 24.04
   (kept by the GitHub runner) allows `unshare(CLONE_NEWUSER)` under its AppArmor
@@ -6468,7 +6520,7 @@ hit:
   `unshare(CLONE_NEWNET|CLONE_NEWIPC)` failed after `sandbox::supported()` had
   said yes. `supported()` now probes the whole sequence in a forked child with
   async-signal-safe calls only (setgroups deny, uid/gid maps, net+ipc
-  namespaces, `no_new_privs`, and creating a Landlock ruleset with the handled
+  namespaces, `no_new_privs`, and creating and restricting with a Landlock ruleset with the handled
   access bits). A restricted host is now an explained skip, and `--os-sandbox`
   refuses with `LFI-7003`; the message names the namespace capabilities and
   Landlock. `userns_ok`'s child uses no heap allocation or locks.
@@ -6503,7 +6555,7 @@ commit `f31d8701b`) completed:
 Measured locally (2026-12-20, host aarch64):
 
 - `cargo test --offline -j 2 --manifest-path safestos/cranelift/Cargo.toml
-  --test cps_worker_image` → **28 passed**, 0 failed; the sandbox tests still
+  --test cps_worker_image` → **30 passed**, 0 failed; the sandbox tests still
   run (the new probe returns true on this host).
 - `python3 scripts/check-umbrella-unsafe` → `[pass] ... all 9 file(s) ...`;
   `--selftest` → **4 selftest check(s), all hold**.
@@ -6512,7 +6564,7 @@ Measured locally (2026-12-20, host aarch64):
 - `NIX_REMOTE=daemon make lint CARGO_JOBS=2` → clippy `-D warnings` and
   `fmt --check` clean (`--- lint clean: ...`).
 - `cargo test --offline -j 2 --manifest-path umbrella/Cargo.toml --test
-  worker_ipc --test supervised` → `worker_ipc` **21 passed**, `supervised`
+  worker_ipc --test supervised` → `worker_ipc` **23 passed**, `supervised`
   **30 passed**, 0 failed; both sandbox-wrapped worker tests still pass on this
   host.
 - `qemu-x86_64` check of the x86_64 `stat` guest code (2026-12-20, Nix store
@@ -6544,3 +6596,18 @@ the same 22 binaries. The earlier 7 failures came only from this host resolving
 `/usr/bin/sh` and `/usr/bin/tar`, whose loader `/lib/ld-linux-aarch64.so.1` is
 not bound in the hermetic root. The store-tool run matches the CI total and
 the per-binary counts in `PLAN_avm_pkg.md`.
+
+## Nightly lane pin repair after the U25 doctor tests (2026-12-20)
+
+The push of `7a612a8fa` touched the weekly lane's paths and the
+`Miri and AddressSanitizer lane` job failed on `ASAN_UMBRELLA_LIB`: the pin was
+235 while the tree now runs 237 library tests. The two tests arrived with commit
+`69fb88d2b`'s `umbrella/src/doctor.rs` additions after the 2026-12-16
+measurement, and the weekly path filter did not run for that commit. Measured
+with `cargo test --manifest-path umbrella/Cargo.toml --no-default-features --lib
+--offline --locked -- --list` → **237 tests, 0 benchmarks** (host aarch64); the
+other nightly lists are unchanged: `adapter-rt` 37 unit + 2 + 2 = 41,
+`umbrella --test worker_ipc` 20, `--test fuzz_frames` 3. The pin in
+`scripts/test-umbrella` moved 235 → 237. **Limit:** the Miri/ASan runs were not
+re-run on this host (no nightly toolchain); the count was measured from the
+test list, not from a new sanitizer run.

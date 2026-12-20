@@ -236,6 +236,13 @@ pub fn call_exec(
     {
         command.arg("--os-sandbox");
     }
+    // Optional VM/hypervisor defense-in-depth: the worker runs through the
+    // operator's launcher command, which must preserve descriptors 0..5.
+    if let Ok(wrapper) = std::env::var("AUSTRALVM_CPS_WORKER_VM_WRAPPER") {
+        if !wrapper.is_empty() {
+            command.arg("--vm-sandbox").arg(wrapper);
+        }
+    }
     for arg in args {
         command.arg("--arg").arg(arg.to_string());
     }

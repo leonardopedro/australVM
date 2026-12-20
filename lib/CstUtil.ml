@@ -240,6 +240,24 @@ let make_pragma name args =
           HandleOwnershipPragma
             (field "Object", field "Constructor", field "Destructor", params,
              List.assoc_opt "Use" fields, List.assoc_opt "Write" fields)
+        else if s = "Certified_Rewrite" then (
+          (* E7.1 / EX4: one positional argument, a rule name bare or quoted.
+             The *admission* is not decided here — `lib/CertifiedRewrite.ml`
+             checks the name against the committed
+             `stdlib/egison/rules/certified_rewrites.egison` and the proof edge
+             it cites, because that is the file the proof is recorded in.
+             Parsing only carries the claim. *)
+          let raise_err () =
+            Errors.pragma_argument_error
+              ~pragma_name:s
+              ~argument:(Some "Rule")
+          in
+          match args with
+          | ConcretePositionalArgs [ CVariable (_, rule) ] ->
+             LiquidPragma (s, ident_string rule)
+          | ConcretePositionalArgs [ CStringConstant (_, rule) ] ->
+             LiquidPragma (s, rule)
+          | _ -> raise_err ())
         else
         let liquid_kind = String.sub s 7 (String.length s - 7) in
         let is_liquid = String.length s > 7 && String.sub s 0 7 = "Liquid_" in

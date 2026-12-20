@@ -359,6 +359,11 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
       let (env, prepared) = prepare_module ~after_typing env source in
       let mono: mono_module = prepared.prepared_mono in
       (fun () ->
+          (* E7.1 / EX4: a declared rewrite is admitted only when the registry
+             holds the rule and a proof edge. This runs before the hardware
+             gate: a goal the build may not simplify is refused before this
+             process spends time certifying a lowering it will not use. *)
+          CertifiedRewrite.check prepared.prepared_pragmas;
           (* UL4b: no certificate, no emission. *)
           gate_hardware_bounds prepared;
           (* Phase 7: CPS JIT Integration Path *)

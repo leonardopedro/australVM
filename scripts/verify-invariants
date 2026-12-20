@@ -4910,7 +4910,18 @@ check "LFI: an isolated module runs in its own address space (L7)" \
         && grep -q 'fn run_guest_in_arena' '$repo_root/safestos/cranelift/src/module.rs' \
         && grep -q 'fn a_fault_in_the_module_does_not_reach_the_host' '$repo_root/safestos/cranelift/tests/isolation.rs' \
         && grep -q 'fn a_neighbour_arena_is_unmapped_in_the_child' '$repo_root/safestos/cranelift/tests/isolation.rs' \
-        && grep -q 'fn an_exec_worker_runs_in_a_fresh_image' '$repo_root/safestos/cranelift/tests/isolation.rs'"
+        && grep -q 'fn an_exec_worker_runs_in_a_fresh_image' '$repo_root/safestos/cranelift/tests/isolation.rs' \
+        && grep -q -- '--os-sandbox' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn os_sandbox_profile' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn the_os_sandbox_option_runs_the_image_confined' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q -- '--vm-sandbox' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'fn run_vm_sandboxed' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'LFI-7007' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'AVM_VM_SANDBOX_ACTIVE' '$repo_root/safestos/cranelift/src/bin/cps_worker.rs' \
+        && grep -q 'AUSTRALVM_CPS_WORKER_VM_WRAPPER' '$repo_root/safestos/cranelift/src/isolation.rs' \
+        && grep -q 'fn the_vm_sandbox_option_refuses_when_the_wrapper_is_missing' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q 'fn the_vm_sandbox_option_runs_the_worker_through_the_wrapper' '$repo_root/safestos/cranelift/tests/cps_worker_image.rs' \
+        && grep -q 'fn an_exec_worker_can_run_through_the_vm_wrapper' '$repo_root/safestos/cranelift/tests/isolation.rs'"
 
 # L9 (transport half): the two modes exist in one place, and the properties
 # the plan's acceptance gates name are measured by `tests/ipc.rs` rather than
@@ -5911,6 +5922,26 @@ check_py "UL5: trusted_edges.json names the pass-emission edge, paths present" \
     python3 "$repo_root/scripts/check-trusted-edges"
 check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
+# EX1 (`extended.md`) is a cache whose whole point is that a hit is safe, so the
+# claim that needs measuring is the *invalidation*: every input the key names has
+# to force a new prover call, and an unchanged declaration has to hit. The control
+# compiles six times with a fake prover and counts the invocations, then reads the
+# emitted `verdict.axioms` ledger back through `check-trusted-edges` — accepted as
+# written, refused when one edge is tampered. A host without a built `./austral`
+# is an explained gap (exit 2), never a pass.
+check_py_gap_ok "EX1: the Liquid proof cache keys every input and refuses a stale hit" \
+    bash "$repo_root/scripts/check-liquid-cache"
+# EX4 (`extended.md`, `PLAN_egison.md` E7.1): the rule set the compiler admits
+# (`lib/CertifiedRewrite.ml`) is the one this script proves, so the gate checks
+# the proof half and the anchoring edge here. Both take `logos` from the sibling
+# `unfer` checkout and exit 2 without it, which `check_py_gap_ok` reports as an
+# explained gap rather than a pass.
+check_py_gap_ok "EX4: the certified rewrite set is proved and its edge is declared" \
+    python3 "$repo_root/scripts/egison-certified-rewrites" check
+# The declaration is what the compiler admits, so the application half is held
+# to it: a module that does not declare a rule is not rewritten with it.
+check_py_gap_ok "EX4: the rewrite application refuses a rule the module does not declare" \
+    python3 "$repo_root/scripts/egison-certified-rewrites" selftest
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
