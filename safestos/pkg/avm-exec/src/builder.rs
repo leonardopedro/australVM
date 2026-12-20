@@ -229,6 +229,14 @@ pub struct BuildSpec {
     pub version: String,
     pub builder_symbol: String,
     pub sources: Vec<String>,
+    /// Dependency output digests. They are part of the derivation's input
+    /// hash, but they are not unpacked into the source tree: dependencies
+    /// reach a stage through their output directories and the merged sysroot.
+    pub dependency_outputs: Vec<String>,
+    /// Termux extraction semantics: strip the first source archive's top-level
+    /// directory so its contents land at the source root, keeping later
+    /// archives in subdirectories.
+    pub strip_first_source: bool,
     pub env_vars: Vec<(String, String)>,
     /// Run with `sh -c` in the unpacked source tree; `$out` names the output.
     pub script: String,
@@ -247,6 +255,8 @@ impl BuildSpec {
             version: version.to_string(),
             builder_symbol: STDENV_BUILD.to_string(),
             sources: Vec::new(),
+            dependency_outputs: Vec::new(),
+            strip_first_source: false,
             env_vars: Vec::new(),
             script,
             support_digest: None,
@@ -274,8 +284,9 @@ impl BuildSpec {
         field(&mut hasher, self.builder_symbol.as_bytes());
         field(&mut hasher, self.name.as_bytes());
         field(&mut hasher, self.version.as_bytes());
-        hasher.update(&(self.sources.len() as u64).to_le_bytes());
-        for source in &self.sources {
+        let total_sources = self.dependency_outputs.len() + self.sources.len();
+        hasher.update(&(total_sources as u64).to_le_bytes());
+        for source in self.dependency_outputs.iter().chain(self.sources.iter()) {
             field(&mut hasher, source.as_bytes());
         }
         hasher.update(&(self.env_vars.len() as u64).to_le_bytes());
@@ -305,18 +316,22 @@ impl BuildSpec {
                 .map(str::to_string)
                 .ok_or_else(|| BuildError::Spec(format!("missing string `{key}`")))
         };
-        let sources = match value.get("sources") {
-            None => Vec::new(),
-            Some(serde_json::Value::Array(items)) => items
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| BuildError::Spec("`sources` must be strings".into()))
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(BuildError::Spec("`sources` must be an array".into())),
+        let string_array = |key: &str| -> Result<Vec<String>, BuildError> {
+            match value.get(key) {
+                None => Ok(Vec::new()),
+                Some(serde_json::Value::Array(items)) => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| BuildError::Spec(format!("`{key}` must be strings")))
+                    })
+                    .collect(),
+                Some(_) => Err(BuildError::Spec(format!("`{key}` must be an array"))),
+            }
         };
+        let sources = string_array("sources")?;
+        let dependency_outputs = string_array("dependency_outputs")?;
         let env_vars = match value.get("env_vars") {
             None => Vec::new(),
             Some(serde_json::Value::Array(items)) => items
@@ -342,6 +357,8 @@ impl BuildSpec {
             version: string("version")?,
             builder_symbol: string("builder_symbol")?,
             sources,
+            dependency_outputs,
+            strip_first_source: false,
             env_vars,
             script,
             support_digest: None,
@@ -545,6 +562,30 @@ impl BuildRuntime {
     }
 }
 
+/// A stage script whose shebang names `bash` runs under that interpreter.
+/// Termux's framework scripts use bash arrays and `[[ ]]`, so the host's
+/// POSIX `/bin/sh` cannot run them; a `#!/bin/sh` script keeps the runtime
+/// shell the bootstrap chain supplied.
+fn stage_shell(script: &str, fallback: OsString) -> (OsString, Vec<OsString>) {
+    let Some(rest) = script.strip_prefix("#!") else {
+        return (fallback, Vec::new());
+    };
+    let line = rest.lines().next().unwrap_or("").trim();
+    let mut words = line.split_whitespace();
+    let Some(program) = words.next() else {
+        return (fallback, Vec::new());
+    };
+    let args: Vec<OsString> = words.map(OsString::from).collect();
+    let interpreter = args
+        .last()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string());
+    if interpreter.rsplit('/').next() == Some("bash") {
+        return (OsString::from(program), args);
+    }
+    (fallback, Vec::new())
+}
+
 /// The executor. It borrows a [`Runner`] (so a build is gated by the same
 /// Cedar policy as every other spawn) and a [`BuildStore`].
 pub struct Builder<'a> {
@@ -558,6 +599,10 @@ pub struct Builder<'a> {
     /// profile-agnostic, which a bootstrap stage that predates a userland
     /// needs.
     audit: Option<crate::elf_audit::Target>,
+    /// Paths to replace with store placeholders in the output's text files.
+    /// The stage's own `$out` becomes `@SELF@`; a dependency's output
+    /// becomes `@STORE_ROOT@/<slot>` — the path install projects it to.
+    placeholder_rewrites: Vec<(PathBuf, String)>,
     /// A caller-chosen work directory instead of a fresh tempdir, so a stage's
     /// output path is the same on every run. That matters for a tool that
     /// bakes its own prefix into generated files (musl-gcc writes its output
@@ -576,6 +621,7 @@ impl<'a> Builder<'a> {
             toolchain: None,
             runtime: BuildRuntime::default(),
             audit: None,
+            placeholder_rewrites: Vec::new(),
             fixed_work: None,
         }
     }
@@ -611,6 +657,13 @@ impl<'a> Builder<'a> {
         self
     }
 
+    /// Rewrite build-time paths in the output's text files to store
+    /// placeholders before the tree is archived and stored.
+    pub fn with_placeholder_rewrites(mut self, rewrites: Vec<(PathBuf, String)>) -> Self {
+        self.placeholder_rewrites = rewrites;
+        self
+    }
+
     pub fn build(&self, spec: &BuildSpec) -> Result<BuildOutcome, BuildError> {
         if spec.builder_symbol != STDENV_BUILD {
             return Err(BuildError::UnsupportedBuilder(spec.builder_symbol.clone()));
@@ -641,7 +694,8 @@ impl<'a> Builder<'a> {
 
         for (index, digest) in spec.sources.iter().enumerate() {
             let bytes = self.store.read_source(digest)?;
-            self.unpack(work, &inputs, &src, index, digest, &bytes)?;
+            let strip = spec.strip_first_source && index == 0;
+            self.unpack(work, &inputs, &src, index, digest, &bytes, strip)?;
         }
 
         let out_dir = work.join("out");
@@ -678,16 +732,32 @@ impl<'a> Builder<'a> {
             env.push(("HOME".to_string(), guest_src.clone()));
             env.push(("TMPDIR".to_string(), guest_src));
         }
+        let (program, mut arguments) = stage_shell(&spec.script, self.runtime.sh(&src));
+        arguments.push(OsString::from("-c"));
+        arguments.push(OsString::from(spec.script.clone()));
         let output = self.runner.run_in_with(
             "Execute",
-            self.runtime.sh(&src),
-            &[OsString::from("-c"), OsString::from(spec.script.clone())],
+            program,
+            &arguments,
             &src,
             &env,
             &binds,
         )?;
 
         if output.status.success() {
+            if !self.placeholder_rewrites.is_empty() {
+                let mut rewrites = Vec::new();
+                for (path, placeholder) in &self.placeholder_rewrites {
+                    rewrites.push((path.clone(), placeholder.clone()));
+                    if self.relocates() {
+                        let guest = self.guest(path);
+                        if guest != *path {
+                            rewrites.push((guest, placeholder.clone()));
+                        }
+                    }
+                }
+                rewrite_text_paths(&out_dir, &rewrites)?;
+            }
             if let Some(target) = self.audit {
                 self.audit_output(&out_dir, target)?;
             }
@@ -871,6 +941,7 @@ impl<'a> Builder<'a> {
         index: usize,
         digest: &str,
         bytes: &[u8],
+        strip_root: bool,
     ) -> Result<(), BuildError> {
         if !is_archive(bytes) {
             // A plain source keeps its bytes under a stable, digest-derived
@@ -906,26 +977,23 @@ impl<'a> Builder<'a> {
             Some((key, path)) => vec![(key, path)],
             None => Vec::new(),
         };
-        let output = self.runner.run_in_with(
-            "Execute",
-            tar,
-            &[
-                // `-o` (no-same-owner): the child is userns root, whose id
-                // map does not contain the tarball's uid/gid, so restoring
-                // ownership fails with EINVAL. Busybox tar spells the same
-                // option `-o`, which matters for the stage that unpacks with
-                // its own userland.
-                OsString::from("-x"),
-                OsString::from("-o"),
-                OsString::from("-f"),
-                archive_arg.into_os_string(),
-                OsString::from("-C"),
-                src_arg.into_os_string(),
-            ],
-            work,
-            &env,
-            &binds,
-        )?;
+        let mut args = vec![
+            // `-o` (no-same-owner): the child is userns root, whose id
+            // map does not contain the tarball's uid/gid, so restoring
+            // ownership fails with EINVAL. Busybox tar spells the same
+            // option `-o`, which matters for the stage that unpacks with
+            // its own userland.
+            OsString::from("-x"),
+            OsString::from("-o"),
+        ];
+        if strip_root {
+            args.push(OsString::from("--strip-components=1"));
+        }
+        args.push(OsString::from("-f"));
+        args.push(archive_arg.into_os_string());
+        args.push(OsString::from("-C"));
+        args.push(src_arg.into_os_string());
+        let output = self.runner.run_in_with("Execute", tar, &args, work, &env, &binds)?;
         if !output.status.success() {
             return Err(BuildError::Unpack {
                 source: digest.to_string(),
@@ -1520,6 +1588,91 @@ fn split_pax_record(text: &str) -> Option<(&str, &str)> {
     }
     let record = &text[space + 1..len];
     Some((record.trim_end_matches('\n'), &text[len..]))
+}
+
+/// Replace build-time path prefixes with placeholders in text files. ELF
+/// images and files with NUL bytes are left alone: changing bytes inside a
+/// binary can corrupt its layout, and a compiled image should never embed a
+/// staging prefix in the first place.
+fn rewrite_text_paths(
+    dest: &Path,
+    mappings: &[(PathBuf, String)],
+) -> Result<(), BuildError> {
+    let mut mapped: Vec<(Vec<u8>, Vec<u8>)> = mappings
+        .iter()
+        .filter(|(path, _)| !path.as_os_str().is_empty())
+        .map(|(path, placeholder)| {
+            (
+                path.to_string_lossy().as_bytes().to_vec(),
+                placeholder.as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    // A dependency's path can share a prefix with the stage's own `out`.
+    mapped.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut stack = vec![dest.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.starts_with(b"\x7fELF") || bytes.contains(&0) {
+                continue;
+            }
+            let mut out = bytes.clone();
+            let mut changed = false;
+            for (needle, replacement) in &mapped {
+                let replaced = replace_path_bytes(&out, needle, replacement);
+                if replaced != out {
+                    out = replaced;
+                    changed = true;
+                }
+            }
+            if changed {
+                std::fs::write(&path, out)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace `needle` where it stands as a whole path prefix: the next byte must
+/// not continue a path component (`/` is fine, it separates components).
+fn replace_path_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    let boundary = |byte: u8| {
+        !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    };
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut at = 0;
+    while at < haystack.len() {
+        if haystack[at..].starts_with(needle) {
+            let before_ok = at == 0 || boundary(haystack[at - 1]);
+            let end = at + needle.len();
+            let after_ok = end >= haystack.len() || boundary(haystack[end]);
+            if before_ok && after_ok {
+                out.extend_from_slice(replacement);
+                at = end;
+                continue;
+            }
+        }
+        out.push(haystack[at]);
+        at += 1;
+    }
+    out
 }
 
 /// Rewrites `@STORE_ROOT@` and `@SELF@` in every extracted file that names

@@ -57,7 +57,7 @@ rule multiset_eql_pairs
 # remainder is a list, so the row reports the remainder by its order-sensitive
 # checksum (`acc * 131 + (value + 1)` over the remaining cells, target order,
 # mod 1000000007). `$x : _` is the same cons with the remainder wildcarded:
-# the fast path reads no remainder cell and reports how many cells follow.
+# the fast path reads no remainder cell and reports the remainder's length.
 rule multiset_cons
   target: multiset
   pattern: $x : $xs
@@ -169,3 +169,13 @@ rule user_pair_filter_first
   pattern: ($a @ #2, $b)
   strategy: dfs
   module: UserPairFilterFirst
+
+# E7.1 certified rewrite hooks: opt-in canonicalizations, each proved once by
+# `../unfer/logos` (`iso`, UNF/TED equivalence) before the generator admits it.
+# `scripts/egison-gen` refuses a rule whose two sides are not certified
+# equivalent and refuses a site the left-hand side does not occur in. The
+# conformance rewritten mode applies the same substitution to a scratch copy.
+@certified_rewrite fock_not_found_literal
+  lhs: 0 - 1
+  rhs: -1
+  site: examples/egison/FockOrderRunner.aum

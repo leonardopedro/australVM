@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# extended.md EX5: optional x86-model differential cross-check.
+#
+# `../rattle/x86-model` is a read-only reference (Apache-2.0, Copyright 2026
+# Anthropic PBC). Its Lean runner is invoked strictly out-of-process, never
+# linked into the bridge or runtime. This script mirrors the gap discipline of
+# `scripts/lfi-aarch64-crosscheck`: when the runner is absent it reports a
+# `[gap]` (exit 2), never a pass. It also checks that no runtime/bridge crate
+# depends on `rattle`/AnTT.
+#
+# Exit: 0 the differential probe ran; 1 a linkage/probe failure; 2 the runner
+# is not built or X86_MODEL_FIXTURE is unset (explained gap).
+set -u
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+mode="${1:-check}"
+
+linkage_ok() {
+    local base="$1" bad=0
+    for f in "$base/safestos/cranelift/Cargo.toml" \
+             "$base/safestos/cranelift/Cargo.lock" \
+             "$base/safestos/adapter-rt/Cargo.toml" \
+             "$base/safestos/pkg/Cargo.toml" \
+             "$base/safestos/pkg/Cargo.lock"; do
+        [ -f "$f" ] || continue
+        if grep -Eqi 'rattle|antt[-_]core|antt_core' "$f"; then
+            echo "[FAIL] forbidden rattle/ANTT linkage in $f" >&2
+            bad=1
+        fi
+    done
+    return "$bad"
+}
+
+selftest() {
+    local tmp rc=0
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' RETURN
+    mkdir -p "$tmp/safestos/cranelift"
+    printf '[[package]]\nname = "safestos-cranelift"\n' >"$tmp/safestos/cranelift/Cargo.lock"
+    if ! linkage_ok "$tmp" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: a clean lockfile was refused" >&2
+        rc=1
+    fi
+    printf '[[package]]\nname = "antt-core"\n' >>"$tmp/safestos/cranelift/Cargo.lock"
+    if linkage_ok "$tmp" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: a linked antt-core was accepted" >&2
+        rc=1
+    fi
+    if [ "$rc" = 0 ]; then
+        echo "[ok] check-lfi-x86-diff selftest: clean accepted, loose linkage refused"
+    fi
+    return "$rc"
+}
+
+if [ "$mode" = "--selftest" ] || [ "$mode" = "selftest" ]; then
+    selftest
+    exit $?
+fi
+
+linkage_ok "$root" || exit 1
+
+runner="${X86_MODEL_RUN:-}"
+if [ -z "$runner" ]; then
+    for candidate in \
+        "$root/../rattle/x86-model/x86-run/.lake/build/bin/x86-run" \
+        "$root/../rattle/rattle/x86-model/x86-run/.lake/build/bin/x86-run"; do
+        if [ -x "$candidate" ]; then runner="$candidate"; break; fi
+    done
+fi
+if [ -z "$runner" ] || [ ! -x "$runner" ]; then
+    echo "[gap] check-lfi-x86-diff: x86-run is not built (set X86_MODEL_RUN); no differential probe ran. Linkage check passed." >&2
+    exit 2
+fi
+
+fixture="${X86_MODEL_FIXTURE:-}"
+if [ -z "$fixture" ] || [ ! -f "$fixture" ]; then
+    echo "[gap] check-lfi-x86-diff: runner present but X86_MODEL_FIXTURE is unset; no differential probe ran. Linkage check passed." >&2
+    exit 2
+fi
+out="$(timeout 120 "$runner" "$fixture" 2>&1)"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "[FAIL] $runner $fixture exited $rc: $out" >&2
+    exit 1
+fi
+echo "[ok] check-lfi-x86-diff: out-of-process x86-model run completed; no forbidden linkage"
+exit 0

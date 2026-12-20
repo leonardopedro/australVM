@@ -1,6 +1,20 @@
 # Adapted Verification, Proof-Caching & Cross-Plan Roadmap (`extended.md`)
 
-**Status (2026-12-19): `EX1` and `EX2` implemented; `EX3` controls already present; `EX4` and `EX5` still planned.**
+**Status (2026-12-19): `EX1`–`EX5` implemented; `EX3` controls already present.**
+`EX4` adds `stdlib/egison/rules/certified_rewrites.egison`, certified by
+`../unfer/logos iso` through `scripts/egison-certified-rewrites`, and the opt-in
+`EGISON_CERTIFIED_REWRITES=1` mode of `scripts/egison-conformance` (both modes
+agree on all conformance cases and all 34 frozen checksums). `EX5` adds
+`scripts/check-ultrafinitist-usmk` and `scripts/check-lfi-x86-diff` (out-of-process
+`ANTT_CORE_BIN`/`x86-run`, zero forbidden linkage; `[gap]` when the tool is absent).
+`EX4` packaging adds `scripts/egison-cell`: an `Egison.Rules.*` slice builds a signed
+`.avm` cell, passes `lfi-verify`, refuses a tampered signature, and runs inside
+`cps_worker --image` with `x0` equal to the CPS/JIT reference (`x0=217` for the
+default `MultisetHead` slice). `scripts/egison-cell all` packages all 17 generated
+rule modules, including a `ListPairs` cell that reuses one cursor across two scans
+through `rewind`; it also checks that `--egison-specialize` keeps the
+`__sandbox_load`/`__sandbox_store` counts unchanged. `make egison-cell` runs the
+sweep.
 `EX1` lives in `lib/liquid/LiquidWhy3.ml` (`AUSTRAL_LIQUID_CACHE`, keyed by the
 emitted obligations, active pragmas/`Liquid_Profile`, `mm0/trusted_edges.json`
 digest and Why3/alt-ergo versions); `EX2` emits `<module>.verdict.axioms` and

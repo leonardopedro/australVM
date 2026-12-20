@@ -90,7 +90,7 @@ module body Example.EgisonMultisetConsRunner is
     --- The first two rows of `[7, 8, 9]`, then the cursor is finished: the
     --- resumed rows must carry on at the occurrence where the walk stopped.
     function mc_resume(): Int64 is
-        let target: Target := Encode(3, 3 + (8 * 3) + (7 * 9));
+        let target: Target := Encode(3, 5);
         var cursor: Cursor := start(target, 3);
         var total: Int64 := 0;
         var steps: Index := 0;
@@ -113,7 +113,7 @@ module body Example.EgisonMultisetConsRunner is
 
     --- The first occurrence of `[7, 8, 9]`: `7` with the remainder `[8, 9]`.
     function mc_first(): Int64 is
-        let target: Target := Encode(3, 3 + (8 * 3) + (7 * 9));
+        let target: Target := Encode(3, 5);
         let found: Option[Pair] := firstRow(target, 3);
         case found of
             when Some(value: Pair) do

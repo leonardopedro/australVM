@@ -78,7 +78,7 @@ module body Egison.Rules.MultisetHead is
             else
                 let head: Int64 := get(cursor->target, i);
                 cursor->left := head;
-                cursor->right := @embed(Int64, "$1", cursor->count - i - 1);
+                cursor->right := @embed(Int64, "$1", cursor->count - 1);
                 found := true;
                 cursor->position := i + 1;
                 searching := false;

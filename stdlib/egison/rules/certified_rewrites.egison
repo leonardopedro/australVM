@@ -1,0 +1,15 @@
+# PLAN_egison.md E7.1 / extended.md EX4: certified symbolic rewrite rules.
+#
+# Each rule is a pure integer-algebra identity. `scripts/egison-certified-rewrites`
+# proves every rule once with `../unfer/logos`'s `iso` subcommand (UNF/TED
+# equivalence on the integer carrier) and refuses a rule with no witness. The
+# rewritten mode of `scripts/egison-conformance` applies the same literal
+# substitution to a scratch copy so both modes must agree on every frozen
+# checksum.
+#
+# `lhs` and `rhs` are Austral expressions in the A1 no-wrap integer fragment.
+# `site` is the source file the opt-in mode rewrites.
+@certified_rewrite fock_not_found_literal
+  lhs: 0 - 1
+  rhs: -1
+  site: examples/egison/FockOrderRunner.aum

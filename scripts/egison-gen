@@ -89,13 +89,24 @@ set keeps repeated values as one element, so a cell that repeats an earlier
 value is skipped (a strictly increasing series has no repeats and needs no
 scan).
 
+A `@certified_rewrite` block (E7.1) is not a matcher rule: it declares one
+opt-in symbolic rewrite, `lhs:`, `rhs:` and `site:`. The generator proves the
+two sides equivalent with `../unfer/logos`'s `iso` subcommand (UNF/TED, one
+witness per rule) and refuses the build when a rule is not certified, when
+its site does not hold the left-hand side, or when the declarations disagree
+with `certified_rewrites.egison`. An absent `logos` is a reported gap, not a
+proof: the generator prints it and continues, so a checkout without the
+sibling tool still builds the rule modules.
+
 Run with `--check` in CI: it regenerates into a scratch directory and fails
 if the committed files differ, so the generator and the tree cannot drift.
 """
 
 import argparse
+import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -951,10 +962,12 @@ MULTISET_CONS_BODY = """                let head: Int64 := get(cursor->target, i
 
 # The wildcard fast path: the same cons with `_` for the remainder. Nothing of
 # the remainder is read — only the target's count, which the cursor already
-# carries — so the row is the element and how many cells follow the occurrence.
+# carries — so the row is the element and the remainder's length (one cell was
+# removed). The length is what the general path's remainder has too, so the two
+# rows are comparable without a checksum.
 MULTISET_HEAD_BODY = """                let head: Int64 := get(cursor->target, i);
                 cursor->left := head;
-                cursor->right := @embed(Int64, "$1", cursor->count - i - 1);
+                cursor->right := @embed(Int64, "$1", cursor->count - 1);
                 found := true;
                 cursor->position := i + 1;
                 searching := false;"""
@@ -1897,10 +1910,21 @@ def die(message):
     sys.exit(1)
 
 
-def parse_rules(path):
+CERTIFIED_FIELDS = ("lhs", "rhs", "site")
+
+
+def parse_rules(path, require_rules=True):
+    """Parse `rule` and `@certified_rewrite` blocks into two lists."""
     rules = []
+    rewrites = []
     current = None
-    field = None
+    kind = None
+
+    def flush():
+        if current is None:
+            return
+        (rules if kind == "rule" else rewrites).append(current)
+
     with open(path, encoding="utf-8") as handle:
         for number, raw in enumerate(handle, 1):
             line = raw.rstrip("\n")
@@ -1909,10 +1933,17 @@ def parse_rules(path):
                 continue
             match = re.match(r"^rule\s+([A-Za-z0-9_]+)$", stripped)
             if match:
-                if current is not None:
-                    rules.append(current)
+                flush()
                 current = {"name": match.group(1), "line": number}
-                field = None
+                kind = "rule"
+                continue
+            match = re.match(
+                r"^(?:@certified_rewrite|rewrite)\s+([A-Za-z0-9_]+)$", stripped
+            )
+            if match:
+                flush()
+                current = {"name": match.group(1), "line": number}
+                kind = "rewrite"
                 continue
             if current is None:
                 die("%s:%d: field outside a rule block" % (path, number))
@@ -1920,6 +1951,16 @@ def parse_rules(path):
             if not match:
                 die("%s:%d: expected `key: value`" % (path, number))
             key, value = match.group(1), match.group(2).strip()
+            if kind == "rewrite":
+                if key not in CERTIFIED_FIELDS:
+                    die(
+                        "%s:%d: unknown certified rewrite field `%s`"
+                        % (path, number, key)
+                    )
+                if not value:
+                    die("%s:%d: certified rewrite `%s` is empty" % (path, number, key))
+                current[key] = value
+                continue
             if key not in (
                 "target",
                 "pattern",
@@ -1932,12 +1973,108 @@ def parse_rules(path):
             ):
                 die("%s:%d: unknown rule field `%s`" % (path, number, key))
             current[key] = value
-            field = key
-    if current is not None:
-        rules.append(current)
-    if not rules:
+    flush()
+    for rewrite in rewrites:
+        for key in CERTIFIED_FIELDS:
+            if key not in rewrite:
+                die(
+                    "%s: certified rewrite `%s` has no `%s`"
+                    % (path, rewrite["name"], key)
+                )
+    if require_rules and not rules:
         die("%s: no rule blocks" % path)
-    return rules
+    return rules, rewrites
+
+
+def find_logos():
+    """Locate the sibling `logos` binary; None means the proof cannot run here."""
+    candidates = [os.environ.get("UNFER_LOGOS_BIN")]
+    for profile in ("release", "debug"):
+        candidates.append(
+            os.path.join(os.path.dirname(ROOT), "unfer", "target", profile, "logos")
+        )
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return shutil.which("logos")
+
+
+def prove_rewrite(logos, rewrite):
+    """Require one equivalent verdict with a witness, or refuse the rule."""
+    result = subprocess.run(
+        [logos, "iso", rewrite["lhs"], rewrite["rhs"], "--json"],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        data = json.loads(result.stdout)
+    except ValueError:
+        data = None
+    witness = data.get("witness") if isinstance(data, dict) else None
+    if (
+        result.returncode != 0
+        or not isinstance(data, dict)
+        or data.get("equivalent") is not True
+        or not isinstance(witness, list)
+        or not witness
+    ):
+        die(
+            "certified rewrite `%s` is not proved: logos iso reports `%s` = `%s` "
+            "without an equivalence witness%s"
+            % (
+                rewrite["name"],
+                rewrite["lhs"],
+                rewrite["rhs"],
+                (": " + result.stderr.strip()) if result.stderr.strip() else "",
+            )
+        )
+
+
+def check_certified_rewrites(rewrites, rules_path):
+    """Prove each E7.1 rewrite and keep its declarations in one place."""
+    if not rewrites:
+        return
+    for rewrite in rewrites:
+        site = os.path.join(ROOT, rewrite["site"])
+        if not os.path.isfile(site):
+            die(
+                "certified rewrite `%s`: site %s is not in the tree"
+                % (rewrite["name"], rewrite["site"])
+            )
+        with open(site, encoding="utf-8") as handle:
+            if rewrite["lhs"] not in handle.read():
+                die(
+                    "certified rewrite `%s`: `%s` does not occur in %s"
+                    % (rewrite["name"], rewrite["lhs"], rewrite["site"])
+                )
+    sibling = os.path.join(
+        ROOT, "stdlib", "egison", "rules", "certified_rewrites.egison"
+    )
+    if (
+        os.path.isfile(sibling)
+        and os.path.abspath(rules_path) == os.path.abspath(DEFAULT_RULES)
+    ):
+        _, other = parse_rules(sibling, require_rules=False)
+        declared = sorted(
+            (r["name"], r["lhs"], r["rhs"], r["site"]) for r in rewrites
+        )
+        recorded = sorted((r["name"], r["lhs"], r["rhs"], r["site"]) for r in other)
+        if declared != recorded:
+            die(
+                "certified rewrites disagree with certified_rewrites.egison: "
+                "declared %s, recorded %s" % (declared, recorded)
+            )
+    logos = find_logos()
+    if logos is None:
+        print(
+            "egison-gen: [gap] %d certified rewrite(s) unproved: logos not found "
+            "(set UNFER_LOGOS_BIN or build ../unfer)" % len(rewrites),
+            file=sys.stderr,
+        )
+        return
+    for rewrite in rewrites:
+        prove_rewrite(logos, rewrite)
 
 
 PREDICATES = {
@@ -2629,8 +2766,8 @@ def render(rule):
         "releases it in `finish`."
         if template == "multiset_cons" and not params.get("wildcard")
         else "The multiset cons with the remainder wildcarded: the fast path "
-        "reads no remainder cell, so a row is the element and how many cells "
-        "follow the occurrence. The cursor owns the target and releases it in "
+        "reads no remainder cell, so a row is the element and the remainder's "
+        "length. The cursor owns the target and releases it in "
         "`finish`."
         if template == "multiset_cons" and params.get("wildcard")
         else "A nonlinear multiset pattern repeats one binder name, so the two "
@@ -3283,6 +3420,11 @@ NEGATIVE_FIXTURES = (
         ("value pattern for the entire list tail", "not an Int64"),
     ),
     (
+        "multiset-cons-repeated-remainder-binder",
+        "rule cons_repeat\n  target: multiset\n  pattern: $x : $x\n  strategy: dfs\n",
+        ("names the remainder", "distinct binder"),
+    ),
+    (
         "unbound-set-value-pattern",
         "rule set_unbound\n  target: set\n  pattern: $x : $y @ #(z + 1) : _\n  strategy: dfs\n",
         ("unbound name", "build-time error"),
@@ -3305,30 +3447,74 @@ NEGATIVE_FIXTURES = (
 )
 
 
+CERTIFIED_FIXTURE_RULE = (
+    "rule adjacent_pair\n"
+    "  target: list\n"
+    "  pattern: _ ++ $p : #(p + 2) : _\n"
+    "  strategy: dfs\n"
+    "  module: AdjacentPair\n"
+)
+
+
+def run_generator(rule_text):
+    """Run the generator on a scratch rule file; return (exit, stderr)."""
+    with tempfile.TemporaryDirectory(prefix="egison-gen-selftest-") as scratch:
+        rules_path = os.path.join(scratch, "rules.egison")
+        with open(rules_path, "w", encoding="utf-8") as handle:
+            handle.write(rule_text)
+        result = subprocess.run(
+            [sys.executable, os.path.abspath(__file__), "--rules", rules_path,
+             "--out", os.path.join(scratch, "out")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return result.returncode, result.stderr.decode("utf-8", "replace")
+
+
 def selftest():
-    """Require each E2 negative fixture to fail at generation time."""
+    """Require each negative fixture to fail at generation time."""
     failures = 0
-    for name, rule_text, expected in NEGATIVE_FIXTURES:
-        with tempfile.TemporaryDirectory(prefix="egison-gen-selftest-") as scratch:
-            rules_path = os.path.join(scratch, "rules.egison")
-            with open(rules_path, "w", encoding="utf-8") as handle:
-                handle.write(rule_text)
-            result = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), "--rules", rules_path,
-                 "--out", os.path.join(scratch, "out")],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+    cases = list(NEGATIVE_FIXTURES)
+    cases += [
+        (
+            "certified-rewrite-missing-site",
+            "rewrite no_site\n  lhs: 0 - 1\n  rhs: -1\n",
+            ("certified rewrite `no_site` has no `site`",),
+        ),
+        (
+            "certified-rewrite-lhs-absent",
+            CERTIFIED_FIXTURE_RULE
+            + "rewrite absent\n  lhs: 0 - 2\n  rhs: -2\n"
+            "  site: examples/egison/FockOrderRunner.aum\n",
+            ("`0 - 2` does not occur in",),
+        ),
+    ]
+    if find_logos() is None:
+        print(
+            "ok   egison-gen selftest certified-rewrite-unproved skipped "
+            "(logos not found: gap)"
+        )
+    else:
+        cases.append(
+            (
+                "certified-rewrite-unproved",
+                CERTIFIED_FIXTURE_RULE
+                + "rewrite drifted\n  lhs: 0 - 1\n  rhs: 0\n"
+                "  site: examples/egison/FockOrderRunner.aum\n",
+                ("certified rewrite `drifted` is not proved",),
             )
-            error = result.stderr.decode("utf-8", "replace")
-            missing = [text for text in expected if text not in error]
-            if result.returncode != 1 or missing:
-                print(
-                    "FAIL egison-gen selftest %s: exit %d, missing %s (%s)"
-                    % (name, result.returncode, missing, error.strip())
-                )
-                failures += 1
-            else:
-                print("ok   egison-gen selftest %s refused" % name)
+        )
+    for name, rule_text, expected in cases:
+        code, error = run_generator(rule_text)
+        missing = [text for text in expected if text not in error]
+        if code != 1 or missing:
+            print(
+                "FAIL egison-gen selftest %s: exit %d, missing %s (%s)"
+                % (name, code, missing, error.strip())
+            )
+            failures += 1
+        else:
+            print("ok   egison-gen selftest %s refused" % name)
     return 1 if failures else 0
 
 
@@ -3349,7 +3535,8 @@ def main(argv):
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
-    rules = parse_rules(args.rules)
+    rules, rewrites = parse_rules(args.rules)
+    check_certified_rewrites(rewrites, args.rules)
     seen = set()
     rendered = []
     for rule in rules:
