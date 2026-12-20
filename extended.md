@@ -1,6 +1,6 @@
 # Adapted Verification, Proof-Caching & Cross-Plan Roadmap (`extended.md`)
 
-**Status (2026-12-20): `EX1`–`EX5` landed; `EX1b`, `EX2b` (except Suzuri wiring), `EX4b` (L6 fixed-arena control + Android `mathed-replay` `.avm` v3 cell), and `EX5b` (except built external payloads) implemented.**
+**Status (2026-12-20): `EX1`–`EX6` landed; `EX1b`, `EX2b` (including Suzuri `\formal` wiring), `EX4b` (L6 fixed-arena control + Android `mathed-replay` `.avm` v3 cell + AST/`LiquidConstraints` Tent2M Fock/Mehler rules), `EX5b` (pinned `../timepiece` MM0 replay + `cps_worker` differential; the x86-model runner payload stays a gap here), `EX6a` (statically-sized heap allocations charged as working-set placements, E6009/E6010 refusals), and the first `EX6b` slice (module-declared `Liquid_Sku` profile + profile name/digest/provenance in the gate verdict and ledger) implemented.**
 This document adapts the original, out-of-context six-phase verification draft
 into a grounded, mutually compatible architecture for `australVM`, `../unfer`,
 and `../timepiece`. It aligns directly with
@@ -11,16 +11,18 @@ and `../timepiece`. It aligns directly with
 [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md),
 and [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md),
 uses `` `../rattle/` `` (`` `rattle/` ``, `` `antt/` ``, `` `x86-model/` ``;
-Apache-2.0, Copyright 2026 Anthropic PBC) strictly as a **read-only architectural
-reference**, and leaves all Bend-language plans paused and untouched.
+Apache-2.0, Copyright 2026 Anthropic PBC) and `` `../Vx/` `` (Apache-2.0 with
+LLVM Exceptions, Copyright the Vx authors) strictly as **read-only architectural
+references**, and leaves all Bend-language plans paused and untouched.
 
 | Packet | Status (2026-12-20) | Shipped Artifacts | Verified Controls / Observed Gaps | Hardening Follow-Up (`EX1b`–`EX5b`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`EX1`** | **Implemented (`EX1b` done)** | `lib/liquid/LiquidWhy3.ml` (`AUSTRAL_LIQUID_CACHE`, `schema=liquid.decl-cache/2`), [`scripts/check-liquid-cache`](scripts/check-liquid-cache) | `check-liquid-cache` passed on 2026-12-20 (1 hit unchanged; 7 prover calls across contract, `Liquid_Profile`, `trusted_edges.json`, `why3` version, `WHY3_CONFIG`, and `certified_rewrites.egison` invalidations); per-obligation keys; SHA-256 via `Digestif`; unique temp names; wired in `scripts/verify-invariants` | Done: split per declaration (theory/callee contracts in each goal key), hash `WHY3_CONFIG` & `certified_rewrites.egison`, PID-unique `.tmp` + rename, SHA-256 |
-| **`EX2`** | **Implemented (`EX2b` except Suzuri)** | `lib/liquid/LiquidWhy3.ml` (`write_verdict_axioms`, `write_hardware_ledger`, `<module>.verdict.axioms`), [`scripts/check-trusted-edges`](scripts/check-trusted-edges) (`ledger`) | Emitted ledger passes `check-trusted-edges`; tampered edge refused (`check-liquid-cache`, 2026-12-20); hardware-gate ledger emitted for a contract-free module and accepted by `ledger` | Done: relied edges only (`ul5.pass_emission`, plus `egison.certified_rewrites` when the pragma is declared), `origin=proved` only on `Proved _`, hardware-gate ledger for contract-free modules, `liquid.ok` real `prover_version`. Remaining: wire into Suzuri `formal_seam.rs` |
+| **`EX2`** | **Implemented (`EX2b` done)** | `lib/liquid/LiquidWhy3.ml` (`write_verdict_axioms`, `write_hardware_ledger`, `<module>.verdict.axioms`), [`scripts/check-trusted-edges`](scripts/check-trusted-edges) (`ledger`), Suzuri `mathed_code_tree/src/formal_seam.rs` (`VerdictLedger`, `parse_verdict_ledger`, `resolve_verdict_ledger`, `verify_verdict_ledger`) | Emitted ledger passes `check-trusted-edges`; tampered edge refused (`check-liquid-cache`, 2026-12-20); hardware-gate ledger emitted for a contract-free module and accepted by `ledger`; Suzuri ledger parser and derived-block render tests passed (8 `formal_seam` tests, 2 `markdown_live_preview` tests) | Done: relied edges only (`ul5.pass_emission`, plus `egison.certified_rewrites` when the pragma is declared), `origin=proved` only on `Proved _`, hardware-gate ledger for contract-free modules, `liquid.ok` real `prover_version`, `proof:` metadata resolves `<module>.verdict.axioms` beside the note and renders a derived `\formal` block with zero solver linkage |
 | **`EX3`** | **Implemented (witness recheck)** | `lib/liquid/GramDecide.ml`, [`lib/LratBvCheck.ml`](lib/LratBvCheck.ml), `prob_kernel/src/{usmk,bvcert,lrat}.rs` | Zero JIT booleans injected as SMT axioms; forgery controls recorded in `test/LiquidVCTest.ml` & `test/lrat_bv_check/LratBvCheckTest.ml` | **`EX3b`:** add in-compiler Cranelift witness-synthesis hook only if `U-SMK` / `Tent2M` host synthesis becomes a bottleneck |
-| **`EX4`** | **Implemented (`E7` first slice)** | [`lib/CertifiedRewrite.ml`](lib/CertifiedRewrite.ml) (`E6041`/`E6042`), `stdlib/egison/rules/certified_rewrites.egison`, [`scripts/egison-certified-rewrites`](scripts/egison-certified-rewrites), [`scripts/egison-cell`](scripts/egison-cell), `test/certified_rewrite/` | `egison-certified-rewrites check` & `selftest` passed on 2026-12-20 (`../unfer/logos iso --json`, `egison.certified_rewrites`); 7 compiler tests, `EGISON_CERTIFIED_REWRITES=1` 117 `ok` + 34 checksums, and 17-module `egison-cell all` (`x0=217`, `ListPairs` `rewind`, unchanged `__sandbox_load`/`__sandbox_store`) recorded in tree | **`EX4b` (partly done):** added tight L6 fixed-arena `arena_bytes = 16384` `modhost` control (rewind completes; un-rewound loop hits `LFI-6001`) and [`scripts/mathed-rules-cell`](scripts/mathed-rules-cell) (five goldens packaged as signed `.avm` v3 cell, `lfi-verify` admitted, tampered refused, `cps_worker --image` `x0 = 808828499` matches JIT); remaining: graduate literal string `text.replace` on `0 - 1` → `-1` to AST/`LiquidConstraints` `Tent2M` Fock/Mehler rules |
-| **`EX5`** | **Implemented (seams + probes)** | [`scripts/check-ultrafinitist-usmk`](scripts/check-ultrafinitist-usmk), [`scripts/check-lfi-x86-diff`](scripts/check-lfi-x86-diff), `scripts/verify-invariants` (`4` `EX5:` checks) | Both selftests passed on 2026-12-20; both probes passed no-linkage checks and exited `2` (`[gap]`) cleanly with `ANTT_CORE_BIN`/`X86_MODEL_RUN` absent | Done: naming comment vs `../unfer/scripts/check-ultrafinitist-usmk`; scans widened to `adapter-rt/Cargo.lock`, `umbrella`, and optional `../suzuri/Cargo.lock` (with Why3/Z3/CVC5). Remaining: real `../timepiece` / `cps_worker` payloads when external binaries are built |
+| **`EX4`** | **Implemented (`E7` first slice)** | [`lib/CertifiedRewrite.ml`](lib/CertifiedRewrite.ml) (`E6041`/`E6042`), [`lib/liquid/LiquidCanon.ml`](lib/liquid/LiquidCanon.ml), `stdlib/egison/rules/certified_rewrites.egison`, [`scripts/egison-certified-rewrites`](scripts/egison-certified-rewrites), [`scripts/egison-cell`](scripts/egison-cell), `test/certified_rewrite/`, `test/liquid_canon/` | `egison-certified-rewrites check` & `selftest` passed on 2026-12-20 (`../unfer/logos iso --json`, `egison.certified_rewrites`, 5 rules); 7 compiler tests, 3 `liquid_canon` tests, `EGISON_CERTIFIED_REWRITES=1` 117 `ok` + 34 checksums, and 17-module `egison-cell all` (`x0=217`, `ListPairs` `rewind`, unchanged `__sandbox_load`/`__sandbox_store`) recorded in tree | **`EX4b` (done):** tight L6 fixed-arena `arena_bytes = 16384` `modhost` control (rewind completes; un-rewound loop hits `LFI-6001`); [`scripts/mathed-rules-cell`](scripts/mathed-rules-cell) signed `.avm` v3 cell (`lfi-verify` admitted, tampered refused, `cps_worker --image` `x0 = 808828499` matches JIT); AST matching in `scripts/egison-certified-rewrites apply` and `LiquidCanon` canonicalization of `LiquidConstraints` goals with certified `Tent2M` Fock/Mehler rules |
+| **`EX5`** | **Implemented (`EX5b` payloads done)** | [`scripts/check-ultrafinitist-usmk`](scripts/check-ultrafinitist-usmk), [`scripts/check-lfi-x86-diff`](scripts/check-lfi-x86-diff), `scripts/verify-invariants` (`4` `EX5:` checks) | Both selftests passed on 2026-12-20 (including a tampered MM0 export and drifted/missing `x0` controls); the ultrafinitist probe replayed the pinned `../timepiece` `kopperman_mehler` export (`[ok]`), then exited `2` (`[gap]`) with `ANTT_CORE_BIN` absent; the x86 probe exited `2` (`[gap]`) with `X86_MODEL_RUN`/`X86_MODEL_CELL` absent | Done: naming comment vs `../unfer/scripts/check-ultrafinitist-usmk`; widened linkage scans (`adapter-rt`, `umbrella`, optional `../suzuri/Cargo.lock`, Why3/Z3/CVC5); pinned `../timepiece` `kopperman_mehler.{mm0,mm1}` digest replay through `mm0-rs`+`mm0-c`; `cps_worker --image` register/output (`x0`) + status differential pair |
+| **`EX6`** | **Implemented (`EX6a` + first `EX6b` slice)** | `lib/HardwareBoundsGate.ml` (heap-allocation placements, `Liquid_Sku` profile resolution, verdict provenance), `lib/CstUtil.ml` (`Liquid_Sku` pragma parsing), `lib/liquid/LiquidWhy3.ml` (ledger profile fields), `lib/Compiler.ml`, `test/CpsLoopLoweringTest.ml` (`8` new cases), [`../Vx/`](../Vx/) read-only reference | `CpsLoopLoweringTest.exe`: 34/34 OK; a constant `allocateBuffer(4)` is charged `32` bytes; an oversized allocation is refused `E6009`; two live allocations over a 48-byte SKU (`cpu_dram`) are refused `E6010`; the fitting case is admitted under a 256-byte SKU; a module `Liquid_Sku` pragma overrides `AUSTRAL_HW_MACHINE`, pins the profile sha256 in the verdict, and conflicting/unreadable SKUs refuse `E6001`; an explicit host profile records its name, digest and provenance (2026-12-20). `HwLanePragmaTest.exe` (real compiler path): 9/9 OK; `scripts/check-trusted-edges selftest`: 26/26 refused, real file accepted | `EX6b` follow-ups: lexical scope-chain peak summaries, cross-call call-graph fold + recursion refusal (`E6027`/`E6028`), strict rejection of dynamic-size allocations, host `step_max`/`stack_max` refusals in the bridge |
 
 ---
 
@@ -73,8 +75,8 @@ reference**, and leaves all Bend-language plans paused and untouched.
      Egison GHC `-O2` across 25/25 workloads, `FockOrderRunner` `6.7 µs`,
      `--egison-specialize` `6.42 µs`, 2026-12-19 v1 follow-ups landed); `E7`
      first slice landed on 2026-12-20 (`lib/CertifiedRewrite.ml`,
-     `scripts/egison-certified-rewrites`, `scripts/egison-cell`), with `EX4b`
-     follow-ups remaining.
+     `scripts/egison-certified-rewrites`, `scripts/egison-cell`, `EX4b` AST
+     and `LiquidConstraints` Tent2M/Fock/Mehler canonicalization).
    - [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md):
      zero-blob `fdroid` APK (`G8`), live Cloudflare R2 static-HTTPS `D24`
      `suzuri-channel/1` hydration (`G5`), and RaTeX/GPUI `mathed` + `logos unf`
@@ -131,6 +133,62 @@ Grounded inspection of `` `../rattle/` `` (`3237c1496`, Apache-2.0, Copyright 20
 ### 2.6 Phase 6 Adaptation — Reuse `../unfer/logos` CoreIR/Δ-Net Engine
 - No duplicate `DeltaNetGen.ml` in OCaml is built. `../unfer/logos` already provides `austral2coreir`, `unf.rs`, `ted.rs`, `Confluence.lean`, `UL7b` `Ite`/`Match` agents, and `dnx-verify` ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) `§4.16` & `§12`). Remaining Δ-Net compiler work stays under `UL7b.2b` (direct Why3 `Mltree → CoreIR/DeltaNet` in `../why3`), while `PLAN_avm_pkg.md §12 M1–M3` stays **CLOSED / FROZEN** (`M4` built at 227 rows).
 
+### 2.7 Hardware-Bound Program Guarantees (`EX6`) adapts `../Vx/`
+
+[`../Vx/`](../Vx/) is a heterogeneous-systems language that makes hardware
+topology, memory spaces and capacities part of the type system
+(`Memory HBM { capacity: 80 GiB, ... }` in `fleet/*.vx`), and refuses at compile
+time the programs whose placement does not fit: `E6003` for unreachable spaces,
+`E6009` for a single allocation over capacity, `E6010` for a peak live working
+set over capacity, `E6027` for the cross-call peak, `E6028` for an allocating
+recursion cycle and `E6033` for an unindexed register array. The load-bearing
+mechanism is documented in `docs/working_set_peak_implementation_plan.md` and
+`docs/cross_call_capacity_implementation_plan.md`: capacities come from declared
+SKU files with provenance, placement is lexical, release follows the block
+structure, the check is a **peak** over live placements (a sum over-refuses),
+and per-function summaries fold over the call graph (sequential calls compose by
+`max`; bytes held across a call compose by `+`); recursion that allocates is
+refused unless a capacity contract cuts it.
+
+`australVM` already carries the same shapes in UL4b: declared
+`fleet_profiles/*.json` machine/host profiles with provenance,
+`prob_kernel::hwprofile` (`E6002`/`E6003`/`E6009`/`E6010`/`E6029`/`E6033`), a
+`PlacementPlan` walk of the monomorphic AST (`lib/HardwareBoundsGate.ml`) and a
+DIMACS/LRAT gate (`E6034`) that refuses emission. What `EX6` adds is the
+missing **program boundary** part of the Vx model:
+
+1. **Memory work is visible to the gate.** A heap allocation with a statically
+   known byte size is a `cpu_dram` placement just like a local, so `E6009`
+   refuses an allocation larger than the declared space and `E6010` refuses the
+   peak live set of the placements that coexist. The first slice (`EX6a`) is
+   done: `au_calloc($1, $2)` and allocator-monomorph calls
+   (`Memory.allocateBuffer(n)`) with constant sizes are charged (static tiles
+   the lowering promotes to registers are not double-charged), and the real
+   `HardwareBoundsGate.gate` refuses E6009/E6010 under a small declared SKU.
+2. **Cross-call and recursion peaks (`EX6b`).** The walk currently emits one
+   module-wide placement stream with monotone step intervals, so caller-held
+   bytes are not added to a callee's peak and an allocating cycle is not
+   detected. Follow the Vx `FnCapacitySummary` shape: per-function self peak +
+   per-call-site live bytes, fold bottom-up over the call graph, refuse an
+   allocating SCC (`E6027`/`E6028`), and add a declared capacity contract as
+   the cut point for a recursive group.
+3. **Dynamic sizes and host ceilings (`EX6b`).** An allocation whose size is
+   not statically bounded is visible but uncharged today; a strict mode must
+   refuse it (or require a bounded capacity contract), and the host profile's
+   `step_max`/`stack_max` ceilings must refuse the gate's own `steps`/`depth`
+   figures (today only `compiler_arena` is checked by the bridge).
+4. **The SKU is part of the module claim (`EX6b`, first slice done).**
+   `AUSTRAL_HW_MACHINE`/`AUSTRAL_HW_HOST` still select profiles for an
+   unannotated tree, and `pragma Liquid_Sku(<profile>)` now lets a module name
+   its target SKU as a JSON path or JSON text. The pragma wins over
+   `AUSTRAL_HW_MACHINE`, conflicting or unreadable SKUs refuse `E6001`, and the
+   gate verdict and `<module>.verdict.axioms` ledger record the selected
+   profile name, the sha256 of its JSON bytes, and its provenance (machine and
+   explicit host profiles).
+
+The non-goal is unchanged: no Vx dependency is added to the runtime or bridge;
+Vx is a read-only reference for the model and its refusal discipline.
+
 ---
 
 ## 3. Present Implementation (`EX1`–`EX5`) & Hardening Follow-Ups (`EX1b`–`EX5b`)
@@ -149,7 +207,7 @@ Each packet below documents **what is implemented and verified today (2026-12-20
    - *Known limits & `EX2b` follow-up:*
      1. **Relied edges & outcome-sensitive axioms (done):** `write_verdict_axioms` lists only relied-on edges (`ul5.pass_emission`, plus `egison.certified_rewrites` when the module declares the pragma) and writes `origin=proved` axiom rows only for `Proved _` outcomes.
      2. **Contract-free ledger & sidecar (done):** `LiquidWhy3.write_hardware_ledger` (called after `gate_hardware_bounds` in `lib/Compiler.ml`) writes an `outcome = admitted` hardware-gate ledger for contract-free modules; `check-trusted-edges` accepts its fields and the real `prover_version`.
-     3. **Suzuri `\formal` seam (open):** Wire `<module>.verdict.axioms` surfacing cleanly into [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)'s derived `\formal` blocks (`crates/mathed_code_tree/src/formal_seam.rs`, `SUZURI_LOGOS_BIN`, zero APK solver linkage).
+     3. **Suzuri `\formal` seam (done):** `crates/mathed_code_tree/src/formal_seam.rs` parses `<module>.verdict.axioms` fail-closed (`VerdictLedger`, unknown fields / wrong schema / unknown outcome refused; missing file is a no-op). `markdown_live_preview` resolves `proof:` metadata as a module name or `.verdict.axioms` path beside the note, shows a derived `\formal` block (`✓` for `proved`/`admitted`, `✗` otherwise), and keeps `SUZURI_LOGOS_BIN`/`logos unf` as the only external process seam. Zero Why3/Z3/CVC5 linkage. Observed green on 2026-12-20: `cargo test -p mathed_code_tree formal_seam --offline` (8 passed), `markdown_live_preview` focused tests (2 passed), and `./script/clippy -p mathed_code_tree -p markdown_live_preview` exit 0.
 
 3. **`EX3` — Witness-Producing Fast Path + Small-Kernel Recheck (`lib/liquid/GramDecide.ml`, [`lib/LratBvCheck.ml`](lib/LratBvCheck.ml), `prob_kernel/src/{usmk,bvcert,lrat}.rs`):**
    - *Implemented & controls present:* Finite `U-SMK` Gram witnesses and hardware-bound DIMACS/RUP LRAT certificates run through independent polynomial-time checkers (`GramDecide.ml`, `LratBvCheck.ml`, `mm0-c`), with zero raw JIT booleans injected into `LiquidWhy3` as SMT axioms. Forgery controls exist in tree (`test/LiquidVCTest.ml` `test_gram_witness_recheck_refuses_a_forgery` and `test/lrat_bv_check/LratBvCheckTest.ml` `test_a_tampered_cnf_is_rejected`).
@@ -159,7 +217,7 @@ Each packet below documents **what is implemented and verified today (2026-12-20
    - *Implemented & verified:* `lib/CertifiedRewrite.ml` refuses undeclared/unregistered `pragma Certified_Rewrite(<rule>)` (`E6041`) or unreadable registry/ledger (`E6042`) against the single committed `certified_rewrites.egison` + `egison.certified_rewrites` edge in `mm0/trusted_edges.json` (`test/certified_rewrite/` tests 7 cases through the real compiler). `scripts/egison-certified-rewrites` checks equivalence witnesses via `../unfer/logos iso --json` (exiting `2` `[gap]` if `logos` is absent). Observed green on 2026-12-20: `scripts/egison-certified-rewrites check` (`1 rule(s) certified, edge egison.certified_rewrites present`) and `selftest` (drifted RHS and undeclared rewrite refused). Recorded in tree: `examples/egison/FockOrderRunner.aum` declares the rule, `EGISON_CERTIFIED_REWRITES=1` conformance passes 117 `ok` cases and all 34 frozen checksums, and `scripts/egison-cell all` (`make egison-cell`) builds signed `.avm` **v3** cells for all 17 generated `Egison.Rules.*` modules, enforces `lfi-verify` (`LFI-4003`), refuses tampered signatures, matches `cps_worker --image` `x0` against CPS/JIT (`x0=217` for `MultisetHead`), exercises `ListPairs` `rewind` across two scans, and checks that `--egison-specialize` preserves `__sandbox_load`/`__sandbox_store` counts.
    - *Site check and push gate (done, merged 2026-12-20):* `scripts/egison-certified-rewrites check` now refuses a rule whose `site` no longer declares it and a rule whose `lhs` no longer appears there (`selftest` prints three `[ok]` lines); `.github/workflows/build-and-test.yml` builds `logos` and runs `EGISON_CERTIFIED_REWRITES=1 python3 scripts/egison-conformance` as its own step, so both modes agree on every push (`117 ok`, 0 `FAIL`, both exit 0).
    - *Known limits & `EX4b` follow-up:*
-     1. **Single literal string rule today:** `certified_rewrites.egison` currently holds one literal rule (`fock_not_found_literal`: `0 - 1` → `-1` in `FockOrderRunner.aum`), and `scripts/egison-certified-rewrites apply` performs raw string `text.replace(lhs, rhs)`. Graduate to parameterized AST/`LiquidConstraints` canonicalization over `Tent2M` Fock/Mehler identities before feeding complex symbolic goals to `LiquidWhy3`.
+     1. **AST/`LiquidConstraints` Tent2M Fock/Mehler rules (done):** `certified_rewrites.egison` now holds the source rule `fock_not_found_literal` plus `scope: liquid` rules `tent2m_commutator_cancel` (`1 - 1` → `0`), `tent2m_fock_zero_minus_one` (`0 - 1` → `-1`), `tent2m_mehler_numerator` (`1 * 262144` → `262144`) and `tent2m_mehler_scale` (`117649 * 4` → `470596`); every rule is proved by `logos iso` (`5 rule(s) certified`). `scripts/egison-certified-rewrites apply` now matches parsed A1 expression tokens, not raw substrings, so comments, strings and larger literals are untouched. New `lib/liquid/LiquidCanon.ml` applies the module's admitted rules to `LiquidConstraints` goal bodies before `LiquidWhy3` writes or keys the `.mlw`, with no rewrite when no rule is declared. Observed green on 2026-12-20: `scripts/egison-certified-rewrites selftest` (3 `[ok]` lines), `check` (5 rules), `apply` rewrote the same 3 `0 - 1` sites in `FockOrderRunner.aum` to `-1`; `test/liquid_canon/LiquidCanonTest.ml` 3 tests OK (Fock/Mehler rewriting, comment/boundary safety, pragma-gated goal canonicalization); `test/certified_rewrite/CertifiedRewriteTest.ml` 7 tests OK; `test/LiquidVCTest.ml` 26 tests OK; `scripts/egison-gen --check` exit 0.
      2. **Tight L6 arena control for `egison-cell` (done):** `scripts/egison-cell` now adds a `modhost` control with `[limits] arena_bytes = 16384`: a fixed target re-scanned twice (rewind shape) completes with `result: 523742867`, while a 4096-pass loop allocating a new target each pass triggers `LFI-6001: arena exhausted` (exit 134). The control is self-contained on `Egison.Core` because the multi-module hosted bundle currently trips an unrelated CPS verifier failure in `ListPairs.advanceRow`.
      3. **Suzuri Android delivery (done):** [`scripts/mathed-rules-cell`](scripts/mathed-rules-cell) packages the five `mathed-replay` goldens with `MathedAdapter.renderChecksum` and `Core.allocateExact` as a signed `.avm` **v3** cell (zero GHC/Typst); observed green on 2026-12-20: bundled CPS keeps `14 __sandbox_load / 1 __sandbox_store`, `lfi-verify` admits, tampered signature refused, `cps_worker --image` returns `x0=808828499` matching the JIT reference. `scripts/mathed-replay` still replays all five goldens byte-for-byte.
 
@@ -168,7 +226,12 @@ Each packet below documents **what is implemented and verified today (2026-12-20
    - *Known limits & `EX5b` follow-up:*
      1. **Script naming disambiguation (done):** both scripts' headers state that `australVM/scripts/check-ultrafinitist-usmk` is solely the `EX5` `ANTT_CORE_BIN` no-linkage/subprocess probe — distinct from `../unfer/scripts/check-ultrafinitist-usmk` (the full `UL0`–`UL8` MM0/Rust/Why3/LRAT gate).
      2. **Broadened no-linkage scans (done):** both `check-ultrafinitist-usmk` and `check-lfi-x86-diff` scan `umbrella/Cargo.{toml,lock}`, `safestos/adapter-rt/Cargo.lock`, `safestos/pkg/Cargo.lock`, and optional `../suzuri/Cargo.lock` (the diff script also refuses Why3/Z3/CVC5).
-     3. **Real theorem/ISA payloads when built (open):** Currently `check-ultrafinitist-usmk` defaults to `--version` (plus optional `ANTT_CORE_INPUT` stdout sha256) and `check-lfi-x86-diff` checks only `runner fixture` exit code 0. When external `` `../rattle/` `` tools are built on a reference host, upgrade both probes to a pinned `../timepiece` theorem export replay and register/output differential comparison against `cps_worker` (mirroring [`scripts/lfi-aarch64-crosscheck`](scripts/lfi-aarch64-crosscheck)).
+     3. **Real theorem/ISA payloads (done; runner still a host gap):** `check-ultrafinitist-usmk` now replays the pinned `../timepiece/converted/mm0/kopperman_mehler.{mm0,mm1}` export via `mm0-rs compile` (no warnings) + `mm0-c` against the spec, with sha256 pins and a tampered-export selftest control; `check-lfi-x86-diff` now runs `X86_MODEL_FIXTURE` on the x86 model and `X86_MODEL_CELL` in `cps_worker --image` and requires the printed `x0=<value>` register/output and status to agree, with agreeing/drifted/missing-`x0` mock selftest controls. Observed green on 2026-12-20: both selftests pass; the probe replayed the pinned MM0 export (`[ok]`) and exited `2` for the still-absent `ANTT_CORE_BIN`/`X86_MODEL_RUN`, never a pass.
+
+6. **`EX6` — Hardware-Bound Program Guarantees ([`lib/HardwareBoundsGate.ml`](lib/HardwareBoundsGate.ml), [`test/CpsLoopLoweringTest.ml`](test/CpsLoopLoweringTest.ml)):**
+   - *Implemented (`EX6a`) & verified:* The monomorphic-AST placement walk now charges statically-sized heap allocations as `cpu_dram`/`host` placements: an `au_calloc($1, $2)` embed or an allocator-monomorph call (`Memory.allocateBuffer(n)`) whose byte size resolves to a positive constant becomes a placement over the function's live interval, while a buffer `RegTile` promotes to registers is not double-charged. Existing `prob_kernel::hwprofile` checks then refuse at compile time: `E6009` when an allocation exceeds the declared space capacity and `E6010` when the peak live set of coexisting placements (locals + allocations) exceeds it. Observed green on 2026-12-20: `CpsLoopLoweringTest.exe` 30/30 OK, including `a constant allocation is a memory placement` (`bytes:32`), `an oversized allocation is refused at compile time` (`E6009`), `a peak live allocation set is refused at compile time` (`E6010` under a 48-byte fixture SKU) and `a bounded allocation is admitted under a tiny SKU` (256 bytes); `HwLanePragmaTest.exe` 9/9 OK through the real compiler gate (`make all` itself stopped at the pre-existing bridge freshness check because `capstd_mod.rs` is newer than the release `.so`, so `_build/default/bin/austral.exe` was restaged to `./austral` by rename for the test run).
+   - *Implemented (`EX6b`, module SKU + ledger provenance) & verified:* `pragma Liquid_Sku(<profile>)` (JSON path or JSON text) selects the machine SKU for that module and wins over `AUSTRAL_HW_MACHINE`; conflicting SKUs or an unreadable/invalid profile refuse `E6001`. The selected machine profile and an explicit host profile carry `name`, JSON-byte `sha256`, and `provenance` in the gate verdict and in `<module>.verdict.axioms` (`machine_profile*`/`host_profile*` fields accepted by `scripts/check-trusted-edges` and Suzuri's `formal_seam`). Observed green on 2026-12-20: `CpsLoopLoweringTest.exe` 34/34 OK (including a module SKU overriding a larger environment SKU and refusing `E6009`, exact sha256/provenance checks, conflicting/unreadable SKUs refusing `E6001`); `HwLanePragmaTest.exe` 9/9 OK; `scripts/check-trusted-edges selftest` 26/26 refused, real file accepted.
+   - *Known limits & remaining `EX6b` follow-ups:* (1) dynamic-size allocations (e.g. `allocateExact((count * 3) + 16)`) are uncharged and need a strict refusal or a bounded capacity contract; (2) the walk has no per-function call-graph summaries or allocating-recursion refusal (`E6027`/`E6028` in Vx), so caller-held bytes are not added to a callee's peak; (3) `HostProfile.step_max`/`stack_max` are not yet checked against the gate plan's `steps`/`depth` (only `compiler_arena` is); (4) a module without `Liquid_Sku` or an explicit host environment value still relies on the bridge's embedded default profiles and does not record their provenance digest in the ledger.
 
 ---
 
@@ -178,3 +241,4 @@ Each packet below documents **what is implemented and verified today (2026-12-20
 - No linking of Z3, CVC5, Why3, or `antt-core` into `safestos/cranelift`, `safestos/adapter-rt`, `safestos/pkg`, or `../suzuri`.
 - No stripping `--lfi-sandbox` Spectre guards (`select_spectre_guard`/`csdb`) or `LFI-5001` audits on untrusted/hosted cells.
 - No duplicate OCaml `DeltaNetGen.ml` backend, no reopening of frozen `PLAN_avm_pkg.md §12 M1–M3` loop-fixture work or `plan_lfi.md` L4 exotic-opcode work, and no modifications to paused Bend plans.
+- No Vx dependency in the runtime/bridge and no fabricated hardware capacity: machine/host figures stay in provenance-tagged profiles, and compile-time capacity admission never becomes a runtime-only OOM check.

@@ -72,13 +72,18 @@ def parse_rules(path: pathlib.Path) -> list[dict]:
             raise Refused(f"{path}:{number}: expected `key: value`")
         key, value = line.split(":", 1)
         key = key.strip()
-        if key not in ("lhs", "rhs", "site"):
+        if key not in ("lhs", "rhs", "site", "scope"):
             raise Refused(f"{path}:{number}: unknown rewrite field `{key}`")
         current[key] = value.strip()
     if current is not None:
         rules.append(current)
     for r in rules:
-        for key in ("lhs", "rhs", "site"):
+        raw_scope = r.get("scope", "source").strip()
+        if raw_scope not in ("source", "liquid"):
+            raise Refused(f"{r['name']}: unknown scope `{raw_scope}`")
+        r["scope"] = raw_scope
+        required = ("lhs", "rhs") if raw_scope == "liquid" else ("lhs", "rhs", "site")
+        for key in required:
             if not r.get(key):
                 raise Refused(f"{r['name']}: missing `{key}`")
     if not rules:
@@ -190,6 +195,8 @@ def check_sites(rules: list[dict], root: pathlib.Path = ROOT) -> None:
     drive this over a scratch site.
     """
     for rule in rules:
+        if rule.get("scope", "source") != "source":
+            continue
         site = root / rule["site"]
         if not site.is_file():
             raise Refused(f"{rule['name']}: site {rule['site']!r} is not in the tree")
@@ -208,30 +215,272 @@ def check_sites(rules: list[dict], root: pathlib.Path = ROOT) -> None:
             )
 
 
+# ── A1 expression AST rewrite (EX4b) ───────────────────────────────────────
+#
+# A rule is a pair of A1 integer expressions, not a raw substring. The
+# tokenizer skips comments and strings, so `0 - 1` inside a comment is never
+# touched, and whitespace does not have to match the rule file. Pattern
+# variables `$x` are supported in the matching machinery even though the
+# committed rules are closed identities (logos iso proves closed terms).
+
+class Expr:
+    __slots__ = ("kind", "value", "left", "right")
+
+    def __init__(self, kind, value=None, left=None, right=None):
+        self.kind = kind
+        self.value = value
+        self.left = left
+        self.right = right
+
+    def __eq__(self, other):
+        return (isinstance(other, Expr)
+                and self.kind == other.kind
+                and self.value == other.value
+                and self.left == other.left
+                and self.right == other.right)
+
+    def __repr__(self):
+        return render_expr(self)
+
+
+import re
+
+TOKEN_RE = re.compile(
+    r"(?P<comment>--[^\n]*|\(\*.*?\*\))"
+    r"|(?P<string>\"(?:\\.|[^\"\\])*\")"
+    r"|(?P<int>\d+)"
+    r"|(?P<pvar>\$[A-Za-z_][A-Za-z0-9_]*)"
+    r"|(?P<ident>[A-Za-z_][A-Za-z0-9_\']*)"
+    r"|(?P<op>->|<=|>=|!=|==|<>|[+\-*/()=<>;:,.])"
+    r"|(?P<space>\s+)"
+    r"|(?P<other>.)",
+    re.DOTALL,
+)
+
+
+def tokenize_exprs(text: str) -> list[tuple[str, str, int, int]]:
+    """Tokens that can participate in an A1 expression, with byte spans."""
+    out = []
+    for m in TOKEN_RE.finditer(text):
+        kind = m.lastgroup
+        if kind in ("space", "comment", "string"):
+            continue
+        if kind == "int":
+            out.append(("int", m.group(), m.start(), m.end()))
+        elif kind in ("ident", "pvar"):
+            out.append(("var", m.group(), m.start(), m.end()))
+        elif kind == "op" and m.group() in "+-*/()":
+            out.append(("op", m.group(), m.start(), m.end()))
+        else:
+            out.append(("other", m.group(), m.start(), m.end()))
+    return out
+
+
+def parse_expr_tokens(
+    tokens: list[tuple[str, str, int, int]], i: int
+) -> tuple[Expr | None, int]:
+    def parse_primary(j: int) -> tuple[Expr | None, int]:
+        if j >= len(tokens):
+            return None, j
+        kind, value, _, _ = tokens[j]
+        if kind == "int":
+            return Expr("const", int(value)), j + 1
+        if kind == "var":
+            if value.startswith("$"):
+                return Expr("pvar", value[1:]), j + 1
+            return Expr("var", value), j + 1
+        if kind == "op" and value == "(":
+            inner, k = parse_add(j + 1)
+            if inner is not None and k < len(tokens) and tokens[k][1] == ")":
+                return inner, k + 1
+        return None, j
+
+    def parse_unary(j: int) -> tuple[Expr | None, int]:
+        if j < len(tokens) and tokens[j][0] == "op" and tokens[j][1] == "-":
+            inner, k = parse_unary(j + 1)
+            if inner is not None:
+                return Expr("neg", left=inner), k
+        return parse_primary(j)
+
+    def parse_mul(j: int) -> tuple[Expr | None, int]:
+        left, j = parse_unary(j)
+        if left is None:
+            return None, j
+        while j < len(tokens) and tokens[j][0] == "op" and tokens[j][1] in "*/":
+            op = tokens[j][1]
+            right, k = parse_unary(j + 1)
+            if right is None:
+                break
+            left = Expr("mul" if op == "*" else "div", left=left, right=right)
+            j = k
+        return left, j
+
+    def parse_add(j: int) -> tuple[Expr | None, int]:
+        left, j = parse_mul(j)
+        if left is None:
+            return None, j
+        while j < len(tokens) and tokens[j][0] == "op" and tokens[j][1] in "+-":
+            op = tokens[j][1]
+            right, k = parse_mul(j + 1)
+            if right is None:
+                break
+            left = Expr("add" if op == "+" else "sub", left=left, right=right)
+            j = k
+        return left, j
+
+    return parse_add(i)
+
+
+PRECEDENCE = {"add": 1, "sub": 1, "mul": 2, "div": 2, "neg": 3}
+
+
+def render_expr(expr: Expr, parent: int = 0, side: str = "") -> str:
+    if expr.kind == "const":
+        return str(expr.value)
+    if expr.kind == "var":
+        return expr.value
+    if expr.kind == "pvar":
+        return "$" + expr.value
+    if expr.kind == "neg":
+        inner = render_expr(expr.left, 3, "right")
+        return f"-{inner}" if parent < 3 else f"(-{inner})"
+    prec = PRECEDENCE[expr.kind]
+    op = {"add": "+", "sub": "-", "mul": "*", "div": "/"}[expr.kind]
+    left = render_expr(expr.left, prec, "left")
+    right = render_expr(expr.right, prec, "right")
+    text = f"{left} {op} {right}"
+    need = prec < parent or (prec == parent and side == "right" and expr.kind in ("sub", "div"))
+    if side == "right" and prec == parent and expr.kind in ("add", "sub") and op == "+":
+        need = True
+    return f"({text})" if need else text
+
+
+def parse_expr_string(text: str) -> Expr:
+    tokens = tokenize_exprs(text)
+    expr, i = parse_expr_tokens(tokens, 0)
+    if expr is None or i != len(tokens):
+        raise Refused(f"not an A1 integer expression: `{text}`")
+    return expr
+
+
+def match_pattern(pattern: Expr, expr: Expr, bindings: dict[str, Expr]) -> bool:
+    if pattern.kind == "pvar":
+        bound = bindings.get(pattern.value)
+        if bound is None:
+            bindings[pattern.value] = expr
+            return True
+        return bound == expr
+    if pattern.kind != expr.kind:
+        return False
+    if pattern.kind == "const":
+        return pattern.value == expr.value
+    if pattern.kind == "var":
+        return pattern.value == expr.value
+    if pattern.kind == "neg":
+        return match_pattern(pattern.left, expr.left, bindings)
+    return (match_pattern(pattern.left, expr.left, bindings)
+            and match_pattern(pattern.right, expr.right, bindings))
+
+
+def subst_expr(expr: Expr, bindings: dict[str, Expr]) -> Expr:
+    if expr.kind == "pvar":
+        return bindings[expr.value]
+    if expr.kind in ("const", "var"):
+        return expr
+    if expr.kind == "neg":
+        return Expr("neg", left=subst_expr(expr.left, bindings))
+    return Expr(expr.kind, left=subst_expr(expr.left, bindings),
+                right=subst_expr(expr.right, bindings))
+
+
+def rewrite_expr(expr: Expr, compiled: list[tuple[dict, Expr]]) -> Expr:
+    """Rewrite bottom-up, then try each rule at the root until fixed point."""
+    if expr.kind == "neg":
+        expr = Expr("neg", left=rewrite_expr(expr.left, compiled))
+    elif expr.kind in ("add", "sub", "mul", "div"):
+        expr = Expr(expr.kind, left=rewrite_expr(expr.left, compiled),
+                    right=rewrite_expr(expr.right, compiled))
+    for _ in range(20):
+        changed = False
+        for rule, rhs in compiled:
+            bindings: dict[str, Expr] = {}
+            if match_pattern(rule, expr, bindings):
+                replaced = subst_expr(rhs, bindings)
+                if replaced != expr:
+                    expr = replaced
+                    changed = True
+                    break
+        if not changed:
+            break
+    return expr
+
+
+def apply_ast_rewrites(text: str, rules: list[dict]) -> tuple[str, int]:
+    """Apply source-scope rules to complete A1 subexpressions; `(text, count)`."""
+    compiled = [(parse_expr_string(r["lhs"]), parse_expr_string(r["rhs"]))
+                for r in rules]
+    applied = 0
+    for _ in range(20):
+        tokens = tokenize_exprs(text)
+        edits: list[tuple[int, int, str]] = []
+        i = 0
+        while i < len(tokens):
+            if tokens[i][0] not in ("int", "var"):
+                i += 1
+                continue
+            expr, j = parse_expr_tokens(tokens, i)
+            if expr is not None and j > i:
+                rewritten = rewrite_expr(expr, compiled)
+                if rewritten != expr:
+                    rendered = render_expr(rewritten)
+                    edits.append((tokens[i][2], tokens[j - 1][3], rendered))
+                    applied += 1
+                    i = j
+                    continue
+            i += 1
+        if not edits:
+            break
+        out = []
+        cursor = 0
+        for start, end, rendered in edits:
+            if start < cursor:
+                continue
+            out.append(text[cursor:start])
+            out.append(rendered)
+            cursor = end
+        out.append(text[cursor:])
+        text = "".join(out)
+    return text, applied
+
+
 def apply_rules(rules: list[dict], text: str, rel: str) -> tuple[str, int]:
-    """Apply this module's declared rules to its text; `(text, count)`.
+    """Apply this module's declared source rules to its text; `(text, count)`.
 
     The declaration is checked first: a rule whose site is this module must be
     named by a `pragma Certified_Rewrite(...)` line in the same source, because
     the compiler admits the pragma and would otherwise build a module that
-    never asked for the rewrite.
+    never asked for the rewrite. Matching is over parsed A1 expressions (EX4b),
+    not raw substrings, so whitespace and comments are not part of the rule.
     """
     declared = declared_rules(text)
-    applied = 0
+    applicable = []
     for rule in rules:
-        if rule["site"] != rel:
+        if rule.get("scope", "source") != "source" or rule["site"] != rel:
             continue
         if rule["name"] not in declared:
             raise Refused(
                 f"{rel} does not declare `{rule['name']}`: add "
                 f"`pragma Certified_Rewrite({rule['name']});` before the rewrite is applied"
             )
-        lhs, rhs = rule["lhs"], rule["rhs"]
-        if lhs not in text:
-            raise Refused(f"{rule['name']}: `{lhs}` is not present in {rel}")
-        applied += text.count(lhs)
-        text = text.replace(lhs, rhs)
-    return text, applied
+        applicable.append(rule)
+    rewritten, applied = apply_ast_rewrites(text, applicable)
+    if applicable and applied == 0:
+        raise Refused(
+            f"{rel}: no certified rewrite applied (rules: "
+            + ", ".join(r["name"] for r in applicable)
+            + ")"
+        )
+    return rewritten, applied
 
 
 def selftest(logos: str) -> int:

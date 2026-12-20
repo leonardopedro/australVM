@@ -411,8 +411,10 @@ let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
     so a build without Liquid contracts is not invisible to the ledger check.
     Written beside the `.mlw` directory when `AUSTRAL_LIQUID_DUMP` is set (the
     same place LiquidWhy3 puts the Liquid ledger). *)
-let write_hardware_ledger ~(module_name : string) ~(goals : int)
-    ~(lane : string) ~(sha256 : string option) : unit =
+let write_hardware_ledger ?(machine_profile : (string * string * string) option)
+    ?(host_profile : (string * string * string) option)
+    ~(module_name : string) ~(goals : int)
+    ~(lane : string) ~(sha256 : string option) () : unit =
   let dir =
     match Sys.getenv_opt "AUSTRAL_LIQUID_DUMP" with
     | Some d -> d
@@ -440,6 +442,18 @@ let write_hardware_ledger ~(module_name : string) ~(goals : int)
     line "hardware_goals = %d\n" goals;
     line "certificate_sha256 = %s\n"
       (match sha256 with Some s -> oneline s | None -> "none");
+    (match machine_profile with
+     | Some (name, digest, provenance) ->
+        line "machine_profile = %s\n" (oneline name);
+        line "machine_profile_sha256 = %s\n" (oneline digest);
+        line "machine_profile_provenance = %s\n" (oneline provenance)
+     | None -> ());
+    (match host_profile with
+     | Some (name, digest, provenance) ->
+        line "host_profile = %s\n" (oneline name);
+        line "host_profile_sha256 = %s\n" (oneline digest);
+        line "host_profile_provenance = %s\n" (oneline provenance)
+     | None -> ());
     line "trusted_edges_digest = %s\n" (trusted_edges_digest ());
     line "trusted_edges_count = %d\n" (List.length edges);
     List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
@@ -662,6 +676,9 @@ let verify (m : typed_module) : Compiler_plugin.verdict option =
   match LiquidConstraints.generate m with
   | None -> None
   | Some c ->
+     (* EX4b: apply the module's admitted certified rules at the A1 AST level
+        before the goals reach Why3 (and before the cache key is computed). *)
+     let c = LiquidCanon.canonicalize_constraints c in
      (* Emit beside a caller-chosen directory so the `.mlw` survives for
         inspection; `AUSTRAL_LIQUID_DUMP` already chose one for L4's goldens,
         and reusing it keeps a single knob. *)

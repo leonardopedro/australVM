@@ -179,6 +179,9 @@ LEDGER_KEYS = {
     "trusted_edges_count", "profile",
     # EX2b hardware-gate ledger fields (contract-free modules).
     "hardware_gate", "lane", "hardware_goals", "certificate_sha256",
+    # EX6b selected profile name, digest of the profile JSON, and provenance.
+    "machine_profile", "machine_profile_sha256", "machine_profile_provenance",
+    "host_profile", "host_profile_sha256", "host_profile_provenance",
 }
 
 

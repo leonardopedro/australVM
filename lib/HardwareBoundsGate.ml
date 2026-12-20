@@ -30,6 +30,7 @@
 
 open Id
 open Stages.Mtast
+open MonoType
 open Identifier
 open Common
 
@@ -52,6 +53,16 @@ type refusal = {
   r_what: string;
 }
 
+(* EX6b: the selected profile, with the digest of the exact JSON bytes the gate
+   consumed. `pe_json` is what the module's `Liquid_Sku` pragma selected; it is
+   not written to the ledger. *)
+type profile_evidence = {
+  pe_name: string;
+  pe_sha256: string;
+  pe_provenance: string;
+  pe_json: string;
+}
+
 type verdict = {
   v_module: string;
   v_lane: string;
@@ -64,6 +75,10 @@ type verdict = {
   (* Set only when the pair re-checked in-process; a module that places nothing
      has no certificate and none to check. *)
   v_lrat_checked: LratBvCheck.checked option;
+  (* EX6b: the machine/host profiles the build was gated against, when the
+     profile came from a module pragma or an explicit environment value. *)
+  v_machine_profile: profile_evidence option;
+  v_host_profile: profile_evidence option;
 }
 
 type walk = {
@@ -77,9 +92,18 @@ type walk = {
      recognizer the lowering uses, so a name in here is a tile the emitted CPS
      really does keep in registers. *)
   tiles: (string, RegTile.tile) Hashtbl.t;
+  (* The temporary each tile's allocation was bound to: the lowering declines
+     that allocation, so it must not also be charged as a heap placement. *)
+  tile_temps: (string, unit) Hashtbl.t;
+  (* The module's allocator monomorphs (`RegTile.allocators_of_decls`). *)
+  allocators: RegTile.allocators;
+  (* EX6: statically-sized heap allocations in the declaration being walked,
+     `(name, bytes, first)`; flushed with the declaration's end because the
+     arena owns them until the function returns. *)
+  mutable allocs: (string * int * int) list;
 }
 
-let new_walk () =
+let new_walk ?(allocators = []) () =
   {
     step = 0;
     nodes = 0;
@@ -88,6 +112,9 @@ let new_walk () =
     regs = [];
     seen_temps = Hashtbl.create 16;
     tiles = Hashtbl.create 8;
+    tile_temps = Hashtbl.create 8;
+    allocators;
+    allocs = [];
   }
 
 (* The declaration's tiles, installed before its body is walked. A tile's
@@ -97,8 +124,15 @@ let new_walk () =
    the CPS lowering's own tile set agree about what stays resident. *)
 let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   Hashtbl.reset w.tiles;
+  Hashtbl.reset w.tile_temps;
+  w.allocs <- [];
   let tiles = RegTile.tiles ~allocators body in
-  List.iter (fun (tile: RegTile.tile) -> Hashtbl.replace w.tiles tile.RegTile.t_name tile) tiles;
+  List.iter
+    (fun (tile: RegTile.tile) ->
+      Hashtbl.replace w.tiles tile.RegTile.t_name tile;
+      if tile.RegTile.t_tmp <> "" then
+        Hashtbl.replace w.tile_temps tile.RegTile.t_tmp ())
+    tiles;
   w.regs <- List.rev_append tiles w.regs
 
 let bump (w: walk) : int =
@@ -111,6 +145,66 @@ let place (w: walk) (name: string) ~(first: int) ~(last: int) : unit =
 
 let place_param (w: walk) (MValueParameter (name, _ty)) ~(last: int) : unit =
   place w ("param " ^ ident_string name) ~first:1 ~last:(last + 1)
+
+(* EX6 (../Vx working-set adaptation): a heap allocation with a statically
+   known byte size is a placement in the host's `cpu_dram`, charged to the
+   same capacity/peak gate as a local (E6009/E6010). The byte sizes mirror
+   `Compiler_cps.size_of_mono_ty` (0 means the layout is not modelled, and an
+   allocation sized 0 is not charged). *)
+let mono_ty_bytes = function
+  | MonoUnit | MonoRegionTy _ | MonoRegionTyVar _ -> 0
+  | MonoBoolean | MonoInteger (_, Width8) -> 1
+  | MonoInteger (_, Width16) -> 2
+  | MonoInteger (_, Width32) | MonoSingleFloat -> 4
+  | MonoInteger (_, (Width64 | WidthByteSize | WidthIndex))
+  | MonoDoubleFloat | MonoPointer _ | MonoAddress _ -> 8
+  | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _ | MonoSpan _
+  | MonoSpanMut _ | MonoFnPtr _ -> 0
+
+let rec const_bytes (e: mexpr) : int64 option =
+  match e with
+  | MIntConstant text -> Int64.of_string_opt (String.trim text)
+  | MCast (inner, _) | MTypecast (inner, _) -> const_bytes inner
+  | MSizeOf ty -> Some (Int64.of_int (mono_ty_bytes ty))
+  | MNegation inner -> Option.map Int64.neg (const_bytes inner)
+  | _ -> None
+
+let checked_product (a: int64) (b: int64) : int option =
+  if a <= 0L || b <= 0L || a > Int64.div Int64.max_int b then None
+  else
+    let bytes = Int64.mul a b in
+    if bytes > Int64.of_int max_int then None else Some (Int64.to_int bytes)
+
+let allocation_bytes (w: walk) (e: mexpr) : int option =
+  match e with
+  | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" -> (
+      match const_bytes size, const_bytes count with
+      | Some s, Some c -> checked_product s c
+      | _ -> None)
+  | MGenericFuncall (id, [count], _rt) -> (
+      match List.assoc_opt id w.allocators, const_bytes count with
+      | Some pointer_ty, Some c -> (
+          match RegTile.element_of pointer_ty with
+          | Some element ->
+              let size = mono_ty_bytes element in
+              if size <= 0 then None
+              else checked_product (Int64.of_int size) c
+          | None -> None)
+      | _ -> None)
+  | _ -> None
+
+let charge_allocation (w: walk) ~(name: string) ~(first: int) (e: mexpr) : unit =
+  match allocation_bytes w e with
+  | Some bytes -> w.allocs <- (name, bytes, first) :: w.allocs
+  | None -> ()
+
+let flush_allocations (w: walk) ~(last: int) : unit =
+  List.iter
+    (fun (name, bytes, first) ->
+      let p_last = max (last + 1) (first + 1) in
+      w.out <- { p_name = name; p_bytes = bytes; p_first = first; p_last } :: w.out)
+    (List.rev w.allocs);
+  w.allocs <- []
 
 let rec walk_stmt (w: walk) (s: mstmt) : int =
   let start = bump w in
@@ -131,7 +225,11 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
         bindings;
       last
   | MAssign (left, right) -> max (walk_expr w left) (walk_expr w right)
-  | MAssignVar (_, value) | MInitialAssign (_, value) -> walk_expr w value
+  | MAssignVar (name, value) | MInitialAssign (name, value) ->
+      let key = ident_string (original_name name) in
+      if not (Hashtbl.mem w.tiles key || Hashtbl.mem w.tile_temps key) then
+        charge_allocation w ~name:("alloc " ^ key) ~first:start value;
+      walk_expr w value
   | MIf (condition, then_branch, else_branch) ->
       let _ = walk_expr w condition in
       max (walk_stmt w then_branch) (walk_stmt w else_branch)
@@ -173,6 +271,8 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
         Hashtbl.add w.seen_temps key ();
         place w ("temp " ^ key) ~first:start ~last:(start + 1)
       end;
+      if not (Hashtbl.mem w.tile_temps key) then
+        charge_allocation w ~name:("alloc " ^ key) ~first:start value;
       walk_expr w value
   | MAssignTmp (_, value) -> walk_expr w value
 
@@ -291,18 +391,20 @@ let rec stmt_depth (s: mstmt) : int =
    ({!RegTile}); an empty list is the claim "no array stays resident", which is
    what a body with no recognized tile really does. *)
 let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
-  let w = new_walk () in
   let allocators = RegTile.allocators_of_decls decls in
+  let w = new_walk ~allocators () in
   List.iter
     (fun decl ->
       match decl with
       | MFunction (_, _name, params, _rt, body) ->
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
+          flush_allocations w ~last;
           List.iter (fun param -> place_param w param ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
+          flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
@@ -311,6 +413,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
       | MMethodMonomorph (id, params, _rt, body) ->
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
+          flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
@@ -504,7 +607,7 @@ let refusals_of (json: Yojson.Basic.t) : refusal list =
       | _ -> [])
   | _ -> []
 
-let verdict_of_json (json: Yojson.Basic.t) : verdict =
+let verdict_of_json ?machine_profile ?host_profile (json: Yojson.Basic.t) : verdict =
   let certificate =
     match json with
     | `Assoc fields -> ( match List.assoc_opt "certificate" fields with Some c -> Some c | None -> None)
@@ -518,7 +621,9 @@ let verdict_of_json (json: Yojson.Basic.t) : verdict =
     v_sha256 = Option.bind certificate (string_member "sha256");
     v_dimacs = Option.bind certificate (string_member "dimacs");
     v_lrat = Option.bind certificate (string_member "lrat");
-    v_lrat_checked = None }
+    v_lrat_checked = None;
+    v_machine_profile = machine_profile;
+    v_host_profile = host_profile }
 
 (** The lane this build declares. `emit` is the Austral backend itself and
     crosses no seam; a SIRK/PCNL build says so here, and a name that is not a
@@ -550,6 +655,19 @@ let declared_profiles (pragmas: pragma list) : string list =
       | _ -> None)
     pragmas
 
+(* EX6b: the machine SKU a module declares for itself. The value is a profile
+   JSON path or the JSON text itself; the gate resolves it, so the profile name
+   and provenance digest in the ledger describe the exact bytes the Rust pass
+   read. *)
+let declared_skus (pragmas: pragma list) : string list =
+  List.filter_map
+    (function
+      | LiquidPragma (kind, value)
+        when String.lowercase_ascii (String.trim kind) = "sku" ->
+          Some (String.trim value)
+      | _ -> None)
+    pragmas
+
 (** A module that names one lane, plus the conflict text when it names more. *)
 let profile_lane (profiles: string list) : (string option * string option) =
   match profiles with
@@ -557,6 +675,68 @@ let profile_lane (profiles: string list) : (string option * string option) =
   | first :: rest ->
       if List.for_all (( = ) first) rest then (Some first, None)
       else (None, Some (String.concat "`, `" profiles))
+
+let sha256_hex (text: string) : string =
+  Digestif.SHA256.(to_hex (digest_string text))
+
+let one_line (text: string) : string =
+  String.map (fun c -> if c = '\n' || c = '\r' then ' ' else c) text
+
+let read_profile_text ~(label: string) (value: string) : (string, string) result =
+  let value = String.trim value in
+  if value = "" then Error (label ^ " is empty")
+  else if value.[0] = '{' then Ok value
+  else
+    try
+      let ic = open_in_bin value in
+      let n = in_channel_length ic in
+      let text = really_input_string ic n in
+      close_in ic;
+      Ok text
+    with Sys_error e ->
+      Error (Printf.sprintf "%s=%s could not be read: %s" label value e)
+
+let profile_evidence_of_text ~(label: string) (text: string) :
+    (profile_evidence, string) result =
+  try
+    match Yojson.Basic.from_string text with
+    | `Assoc fields ->
+        let name =
+          match List.assoc_opt "name" fields with
+          | Some (`String s) when String.trim s <> "" -> String.trim s
+          | _ -> failwith (label ^ " has no profile name")
+        in
+        let provenance =
+          match List.assoc_opt "provenance" fields with
+          | Some (`Assoc _ as p) -> Yojson.Basic.to_string p
+          | Some (`String s) when String.trim s <> "" -> s
+          | _ ->
+              "per-space (the profile sha256 pins the declared provenance)"
+        in
+        Ok
+          { pe_name = name;
+            pe_sha256 = sha256_hex text;
+            pe_provenance = one_line provenance;
+            pe_json = text }
+    | _ -> Error (label ^ " is not a JSON object")
+  with
+  | Yojson.Json_error e ->
+      Error (Printf.sprintf "%s is not valid JSON: %s" label e)
+  | Failure e -> Error e
+
+let resolve_profile_value ~(label: string) (value: string) :
+    (profile_evidence, string) result =
+  match read_profile_text ~label value with
+  | Error e -> Error e
+  | Ok text -> profile_evidence_of_text ~label text
+
+let with_env_override (var: string) (value: string) (f: unit -> 'a) : 'a =
+  let old = Sys.getenv_opt var in
+  Unix.putenv var value;
+  Fun.protect
+    ~finally:(fun () ->
+      match old with Some v -> Unix.putenv var v | None -> Unix.putenv var "")
+    f
 
 (** The declared names, split into lanes and profiles. Only the lane half can
     conflict, because there is exactly one lowering lane to be in; two lanes
@@ -647,6 +827,15 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
   let declared = declared_profiles pragmas in
   let profile, conflict = profile_lane (lanes_of declared) in
   let unknown = unknown_name declared in
+  let sku_value, sku_conflict = profile_lane (declared_skus pragmas) in
+  let resolved_module_sku =
+    match sku_value with
+    | None -> Ok None
+    | Some value -> (
+        match resolve_profile_value ~label:"Liquid_Sku" value with
+        | Ok evidence -> Ok (Some evidence)
+        | Error why -> Error why)
+  in
   let lane = declared_lane ~profile () in
   let unadmitted code what =
     let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
@@ -659,7 +848,9 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
         v_sha256 = None;
         v_dimacs = None;
         v_lrat = None;
-        v_lrat_checked = None }
+        v_lrat_checked = None;
+        v_machine_profile = None;
+        v_host_profile = None }
   in
   match conflict with
   | Some declared ->
@@ -683,6 +874,18 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
            "`%s` is not a lowering lane; `pragma Liquid_Profile(<lane>)` and \
             AUSTRAL_HW_LANE declare `emit` (the default), `standalone`, `sirk` \
             or `pcnl`" lane)
+  | None when Option.is_some sku_conflict ->
+      unadmitted "E6001"
+        (Printf.sprintf
+           "this module declares conflicting hardware SKUs (`%s`): \
+            `pragma Liquid_Sku(<profile>)` names one target profile, so it may \
+            not say two different things"
+           (Option.get sku_conflict))
+  | None when Result.is_error resolved_module_sku ->
+      unadmitted "E6001"
+        (Printf.sprintf
+           "this module's `Liquid_Sku` profile could not be used: %s"
+           (match resolved_module_sku with Error why -> why | Ok _ -> ""))
   | None ->
     (* UL5's producer hook: `AUSTRAL_REFINEMENT_ROWS` names the file the rows go
        to, `AUSTRAL_COMPILER_ARENA` the host's declared ceiling. Both are build
@@ -701,12 +904,39 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
          with _ -> ())
      | _ -> ());
     let outdir = if outdir = "" then certificate_dir () else outdir in
-    match CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir with
+    let module_machine =
+      match resolved_module_sku with Ok value -> value | Error _ -> None
+    in
+    let env_profile var label =
+      match Sys.getenv_opt var with
+      | Some value when String.trim value <> "" -> (
+          match resolve_profile_value ~label value with
+          | Ok evidence -> Some evidence
+          | Error _ -> None)
+      | _ -> None
+    in
+    let machine_profile =
+      match module_machine with
+      | Some _ as evidence -> evidence
+      | None -> env_profile "AUSTRAL_HW_MACHINE" "AUSTRAL_HW_MACHINE"
+    in
+    let host_profile = env_profile "AUSTRAL_HW_HOST" "AUSTRAL_HW_HOST" in
+    let answer () =
+      CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir
+    in
+    let answer =
+      match module_machine with
+      | Some evidence -> with_env_override "AUSTRAL_HW_MACHINE" evidence.pe_json answer
+      | None -> answer ()
+    in
+    match answer with
     | None -> None
     | Some json -> (
         try
           Some
-            (verify_certificate (verdict_of_json (Yojson.Basic.from_string json)))
+            (verify_certificate
+               (verdict_of_json ?machine_profile ?host_profile
+                  (Yojson.Basic.from_string json)))
         with _ -> None)
 
 (** The refusal text a compiler can print: the codes and what each one refused. *)

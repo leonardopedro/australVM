@@ -447,6 +447,227 @@ let test_an_escaping_allocator_buffer_is_not_a_tile _ =
   | exception Error.Austral_error e ->
       assert_failure ("the escape fixture failed the frontend:\n" ^ error_text e)
 
+(* EX6 (`../Vx` working-set adaptation): a heap allocation with a statically
+   known byte size is a `cpu_dram` placement, so the existing hardware gate
+   refuses an oversized allocation (E6009) or a peak live set over the declared
+   space capacity (E6010) at compile time. The fixture uses a tiny machine
+   profile so the whole refusal is measured, not just the plan text. *)
+let tiny_machine_profile capacity =
+  Printf.sprintf
+    {|{"name":"tiny_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8"]},"spaces":[{"space":"cpu_dram","capacity":%d,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
+    capacity
+
+(* The profile lives in the bridge's environment, so the verdict is taken in a
+   child process: the test runner's own environment is left untouched. Returns
+   `admitted`, `no-answer`, or a comma-separated list of refusal codes. *)
+let gate_in_child ~machine ~pragmas mono =
+  let file = Filename.temp_file "avm-ex6-gate-" ".txt" in
+  match Unix.fork () with
+  | 0 ->
+      Unix.putenv "AUSTRAL_HW_MACHINE" machine;
+      let line =
+        match HardwareBoundsGate.gate ~pragmas mono with
+        | None -> "no-answer"
+        | Some v when v.HardwareBoundsGate.v_admitted -> "admitted"
+        | Some v ->
+            String.concat ","
+              (List.map
+                 (fun (r: HardwareBoundsGate.refusal) -> r.r_code)
+                 v.HardwareBoundsGate.v_refusals)
+      in
+      let oc = open_out_bin file in
+      output_string oc line;
+      close_out oc;
+      exit 0
+  | pid ->
+      ignore (Unix.waitpid [] pid);
+      let ic = open_in_bin file in
+      let n = in_channel_length ic in
+      let text = really_input_string ic n in
+      close_in ic;
+      (try Sys.remove file with _ -> ());
+      text
+
+let allocation_prepared ?(pragma_lines = []) ~bodies () =
+  let declared =
+    String.concat ""
+      (List.map (fun pragma -> "pragma " ^ pragma ^ ";\n\n") pragma_lines)
+  in
+  let aum =
+    declared
+    ^ "pragma Unsafe_Module;\n\nimport Austral.Memory (Address, allocateBuffer);\n\nmodule body Tiles is\n    function peek(p: Address[Float64]): Float64 is\n        return p[0];\n    end;\n"
+    ^ String.concat "" (List.map (fun body -> "    " ^ body ^ "\n") bodies)
+    ^ "end module body.\n"
+  in
+  match prepare_source aum with
+  | (_, prepared) ->
+      (prepared.Compiler.prepared_mono, prepared.Compiler.prepared_pragmas)
+  | exception Error.Austral_error e ->
+      assert_failure ("the allocation fixture failed the frontend:\n" ^ error_text e)
+
+let allocation_fixture ~bodies =
+  fst (allocation_prepared ~bodies ())
+
+(* EX6b: a module's `Liquid_Sku` pragma wins over `AUSTRAL_HW_MACHINE`, and the
+   gate's verdict names the selected profile with the digest of its JSON bytes. *)
+let gate_probe_in_child ?machine ?host ~pragmas mono =
+  let file = Filename.temp_file "avm-ex6-probe-" ".txt" in
+  match Unix.fork () with
+  | 0 ->
+      Unix.putenv "AUSTRAL_HW_MACHINE" (Option.value ~default:"" machine);
+      Unix.putenv "AUSTRAL_HW_HOST" (Option.value ~default:"" host);
+      let verdict = HardwareBoundsGate.gate ~pragmas mono in
+      let oc = open_out_bin file in
+      (match verdict with
+      | None -> output_string oc "verdict=no-answer\n"
+      | Some v ->
+          let codes =
+            String.concat ","
+              (List.map
+                 (fun (r: HardwareBoundsGate.refusal) -> r.r_code)
+                 v.HardwareBoundsGate.v_refusals)
+          in
+          output_string oc
+            (Printf.sprintf "verdict=%s\ncodes=%s\n"
+               (if v.HardwareBoundsGate.v_admitted then "admitted" else "refused")
+               codes);
+          let profile label =
+            function
+            | None -> ()
+            | Some (p: HardwareBoundsGate.profile_evidence) ->
+                Printf.fprintf oc "%s_name=%s\n%s_sha256=%s\n%s_provenance=%s\n"
+                  label p.pe_name label p.pe_sha256 label p.pe_provenance
+          in
+          profile "machine_profile" v.HardwareBoundsGate.v_machine_profile;
+          profile "host_profile" v.HardwareBoundsGate.v_host_profile);
+      close_out oc;
+      exit 0
+  | pid ->
+      ignore (Unix.waitpid [] pid);
+      let ic = open_in_bin file in
+      let n = in_channel_length ic in
+      let text = really_input_string ic n in
+      close_in ic;
+      (try Sys.remove file with _ -> ());
+      text
+
+let sha256_of text = Digestif.SHA256.(to_hex (digest_string text))
+
+let escaping_allocation_body count =
+  Printf.sprintf
+    "function escaped_%d(): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(%d);\n\
+     \        t[0] := 1.5;\n\
+     \        return peek(t);\n\
+      end;"
+    count count
+
+let test_a_constant_allocation_is_a_memory_placement _ =
+  let mono = allocation_fixture ~bodies:[ escaping_allocation_body 4 ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the constant allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  assert_bool ("the allocation placement was not named: " ^ json)
+    (contains json "\"name\":\"alloc ")
+
+let test_an_oversized_allocation_is_refused_at_compile_time _ =
+  let mono = allocation_fixture ~bodies:[ escaping_allocation_body 16 ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the refusal did not name E6009 (got " ^ codes ^ ")")
+    (contains codes "E6009")
+
+let test_a_peak_live_allocation_set_is_refused_at_compile_time _ =
+  let bodies =
+    [ "function escaped_pair(): Float64 is\n\
+       \        var a: Address[Float64] := allocateBuffer(4);\n\
+       \        var b: Address[Float64] := allocateBuffer(4);\n\
+       \        a[0] := 1.5;\n\
+       \        b[0] := 2.5;\n\
+       \        return peek(a) + peek(b);\n\
+        end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  (* Each 32-byte allocation fits 48 bytes; the two resident together do not. *)
+  let codes = gate_in_child ~machine:(tiny_machine_profile 48) ~pragmas mono in
+  assert_bool ("the refusal did not name E6010 (got " ^ codes ^ ")")
+    (contains codes "E6010")
+
+let test_a_bounded_allocation_is_admitted_under_a_tiny_sku _ =
+  let mono = allocation_fixture ~bodies:[ escaping_allocation_body 4 ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono in
+  assert_equal "admitted" codes
+
+let write_temp_profile text =
+  let path = Filename.temp_file "avm-ex6-sku-" ".json" in
+  let oc = open_out_bin path in
+  output_string oc text;
+  close_out oc;
+  path
+
+let test_a_module_declared_sku_selects_the_profile _ =
+  let profile = tiny_machine_profile 64 in
+  let path = write_temp_profile profile in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" path ]
+      ~bodies:[ escaping_allocation_body 16 ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 1048576) ~pragmas mono
+  in
+  (try Sys.remove path with _ -> ());
+  assert_bool ("the module's SKU was ignored: " ^ out) (contains out "codes=E6009");
+  assert_bool ("the verdict did not name the selected profile: " ^ out)
+    (contains out "machine_profile_name=tiny_fixture");
+  assert_bool ("the verdict did not pin the profile bytes: " ^ out)
+    (contains out ("machine_profile_sha256=" ^ sha256_of profile));
+  assert_bool ("the verdict did not carry provenance: " ^ out)
+    (contains out "machine_profile_provenance=per-space")
+
+let test_conflicting_module_skus_are_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:
+        [ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 64);
+          Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 128) ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out = gate_probe_in_child ~pragmas mono in
+  assert_bool ("the conflict was not refused as E6001: " ^ out)
+    (contains out "codes=E6001")
+
+let test_an_unreadable_module_sku_is_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ "Liquid_Sku(\"/nonexistent/avm-ex6-sku.json\")" ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out = gate_probe_in_child ~pragmas mono in
+  assert_bool ("the unreadable SKU was not refused as E6001: " ^ out)
+    (contains out "codes=E6001")
+
+let test_an_explicit_host_profile_is_recorded _ =
+  let host =
+    {|{"name":"host_fixture","compiler_arena":4096,"stack_max":64,"step_max":128,"provenance":{"kind":"spec","source":"EX6 test fixture"}}|}
+  in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out = gate_probe_in_child ~host ~pragmas mono in
+  assert_bool ("the explicit host profile was not admitted: " ^ out)
+    (contains out "verdict=admitted");
+  assert_bool ("the verdict did not name the host profile: " ^ out)
+    (contains out "host_profile_name=host_fixture");
+  assert_bool ("the verdict did not pin the host profile bytes: " ^ out)
+    (contains out ("host_profile_sha256=" ^ sha256_of host));
+  assert_bool ("the verdict did not carry host provenance: " ^ out)
+    (contains out "host_profile_provenance={\"kind\":\"spec\"")
+
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
    The producer is in `HardwareBoundsGate.refinement_rows_json` — it reports the
@@ -1080,6 +1301,22 @@ let suite =
       >:: test_a_source_allocator_tile_executes;
       "an escaping allocateBuffer buffer is not a tile"
       >:: test_an_escaping_allocator_buffer_is_not_a_tile;
+      "a constant allocation is a memory placement"
+      >:: test_a_constant_allocation_is_a_memory_placement;
+      "an oversized allocation is refused at compile time"
+      >:: test_an_oversized_allocation_is_refused_at_compile_time;
+      "a peak live allocation set is refused at compile time"
+      >:: test_a_peak_live_allocation_set_is_refused_at_compile_time;
+            "a bounded allocation is admitted under a tiny SKU"
+        >:: test_a_bounded_allocation_is_admitted_under_a_tiny_sku;
+      "a module-declared SKU selects the profile and records its digest"
+        >:: test_a_module_declared_sku_selects_the_profile;
+      "conflicting module SKUs are refused"
+        >:: test_conflicting_module_skus_are_refused;
+      "an unreadable module SKU is refused"
+        >:: test_an_unreadable_module_sku_is_refused;
+      "an explicit host profile is recorded with its digest"
+        >:: test_an_explicit_host_profile_is_recorded;
       "the refinement rows report the tile's spans and the pass's three bounds"
       >:: test_the_refinement_rows_report_the_tile;
       "a host with no StepMax or StackMax gets no bound stated"

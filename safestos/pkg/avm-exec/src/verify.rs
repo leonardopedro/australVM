@@ -488,6 +488,46 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         )));
                     }
                 }
+                // A vector register is not followed, so a SIMD/FP load of a
+                // tracked slot would move a spilled x18/x21 into a vector
+                // register that a later move back into a general register
+                // could branch through. Refuse the load where the slot is
+                // known to hold such a value; a load from an unrelated slot
+                // or base stays admitted.
+                if let Some(access) = vector_memory_access(word) {
+                    if access.load {
+                        let state = states[index].unwrap_or(State::empty());
+                        let base_offset = if access.base == 31 {
+                            Some(0)
+                        } else {
+                            state.frames[access.base]
+                        };
+                        if let Some(base_offset) = base_offset {
+                            let overlapping = match access.offset {
+                                Some(offset) => {
+                                    let start = base_offset + offset;
+                                    tracked_slot_overlap(&state, start, start + access.bytes)
+                                }
+                                None => state
+                                    .stack
+                                    .iter()
+                                    .flatten()
+                                    .next()
+                                    .map(|&(stored_at, origin, copied_at)| {
+                                        (stored_at, origin, copied_at)
+                                    }),
+                            };
+                            if let Some((slot, origin, copied_at)) = overlapping {
+                                let why = named_register(origin as u32)
+                                    .unwrap_or("a named register");
+                                return Err(refuse(format!(
+                                    "{} contains a vector load from the tracked slot at {slot} at offset {offset}: the slot holds an address this scan never admitted (it was copied from x{origin} at offset {copied_at} ({why})), and this scan does not follow vector registers, so a later move into a general register could branch to it",
+                                    owner(offset)
+                                )));
+                            }
+                        }
+                    }
+                }
                 // ZT0 is the same kind of unmodelled destination: `movt
                 // zt0[...], Xt` moves a general register into ZT0, and a
                 // later `movt Xt, zt0[...]` can move it back into a general
@@ -581,11 +621,13 @@ type Provenance = [Option<(usize, usize)>; 32];
 /// and admitted), never attribute one slot's value to another.
 const STACK_SLOTS: usize = 64;
 
-/// The whole must-analysis state at one word: what the registers hold and what
-/// the `sp`-relative slots hold.
+/// The whole must-analysis state at one word: what the registers hold, what
+/// each register is known to equal relative to `sp` (a frame-derived base,
+/// `Some(offset)` means `sp + offset`), and what the `sp`-relative slots hold.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct State {
     regs: Provenance,
+    frames: [Option<i64>; 32],
     stack: [Option<(i64, usize, usize)>; STACK_SLOTS],
 }
 
@@ -594,6 +636,7 @@ impl State {
     fn empty() -> State {
         State {
             regs: [None; 32],
+            frames: [None; 32],
             stack: [None; STACK_SLOTS],
         }
     }
@@ -606,6 +649,109 @@ fn stack_slot(offset: i64) -> usize {
     ((offset >> 3).rem_euclid(STACK_SLOTS as i64)) as usize
 }
 
+/// A SIMD/FP load or store that names a base register. `offset` is `None` for
+/// a register-offset form whose index is not the zero register.
+struct VectorMemory {
+    base: usize,
+    offset: Option<i64>,
+    bytes: i64,
+    load: bool,
+    writeback: Option<i64>,
+}
+
+/// The number of bytes a SIMD/FP scalar load or store transfers. The size is
+/// bits 31:30 for the byte/half/single/double widths, and bit 23 with size
+/// zero is the 128-bit `q` spelling.
+fn simd_load_store_bytes(word: u32) -> i64 {
+    let size = word >> 30;
+    if word & 0x0080_0000 != 0 && size == 0 {
+        16
+    } else {
+        1 << size
+    }
+}
+
+/// Decode the SIMD/FP load and store forms whose address comes from a base
+/// register: the scalar unsigned-offset, unscaled, pre/post-index and
+/// register-offset classes, the scalar pair, and the unprivileged
+/// `ldapur`/`stlur` pair. The masks are the ones the pass uses elsewhere, so a
+/// word only has one classification.
+fn vector_memory_access(word: u32) -> Option<VectorMemory> {
+    let base = ((word >> 5) & 0x1F) as usize;
+    let load = word & 0x0040_0000 != 0;
+    if word & 0x3F00_0000 == 0x3D00_0000 {
+        let bytes = simd_load_store_bytes(word);
+        let offset = i64::from((word >> 10) & 0xFFF) * bytes;
+        return Some(VectorMemory {
+            base,
+            offset: Some(offset),
+            bytes,
+            load,
+            writeback: None,
+        });
+    }
+    if word & 0x3F00_0000 == 0x3C00_0000 {
+        let bytes = simd_load_store_bytes(word);
+        let imm9 = i64::from(((((word >> 12) & 0x1FF) as i32) << 23) >> 23);
+        let (offset, writeback) = match (word >> 10) & 3 {
+            0 => (Some(imm9), None),
+            1 => (Some(0), Some(imm9)),
+            2 => {
+                let rm = (word >> 16) & 0x1F;
+                (if rm == 31 { Some(0) } else { None }, None)
+            }
+            _ => (Some(imm9), Some(imm9)),
+        };
+        return Some(VectorMemory {
+            base,
+            offset,
+            bytes,
+            load,
+            writeback,
+        });
+    }
+    let pair = word & 0x3E40_0000;
+    if pair == 0x2C40_0000 || pair == 0x2C00_0000 {
+        let bytes = match word >> 30 {
+            0 => 4,
+            1 => 8,
+            _ => 16,
+        };
+        let imm7 = i64::from(((((word >> 15) & 0x7F) as i32) << 25) >> 25) * bytes;
+        let (offset, writeback) = match (word >> 23) & 3 {
+            0 | 2 => (Some(imm7), None),
+            1 => (Some(0), Some(imm7)),
+            _ => (Some(imm7), Some(imm7)),
+        };
+        return Some(VectorMemory {
+            base,
+            offset,
+            bytes: bytes * 2,
+            load,
+            writeback,
+        });
+    }
+    if matches!(word & 0x3F60_0C00, 0x1D40_0800 | 0x1D00_0800) {
+        let bytes = simd_load_store_bytes(word);
+        let imm9 = i64::from(((((word >> 12) & 0x1FF) as i32) << 23) >> 23);
+        return Some(VectorMemory {
+            base,
+            offset: Some(imm9),
+            bytes,
+            load,
+            writeback: None,
+        });
+    }
+    None
+}
+
+/// The tracked slot whose 8-byte range overlaps `[start, end)`, if any.
+fn tracked_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usize, usize)> {
+    state.stack.iter().flatten().find_map(|&(stored_at, origin, copied_at)| {
+        (stored_at < end && stored_at + 8 > start).then_some((stored_at, origin, copied_at))
+    })
+}
+
 /// Join two states where two control-flow paths meet: keep only the entries
 /// both agree on, which is what makes the branch check a must-analysis instead
 /// of a guess about which path ran.
@@ -614,6 +760,11 @@ fn merge(a: State, b: State) -> State {
     for register in 0..32 {
         if a.regs[register].is_some() && a.regs[register] == b.regs[register] {
             out.regs[register] = a.regs[register];
+        }
+    }
+    for register in 0..32 {
+        if a.frames[register].is_some() && a.frames[register] == b.frames[register] {
+            out.frames[register] = a.frames[register];
         }
     }
     for slot in 0..STACK_SLOTS {
@@ -630,43 +781,265 @@ fn merge(a: State, b: State) -> State {
 fn transfer(word: u32, at: usize, mut state: State) -> State {
     match effect(word) {
         Some(Effect::Copy { dst, src }) => {
-            state.regs[dst] = if named_register(src as u32).is_some() {
+            let copy = if named_register(src as u32).is_some() {
                 Some((src, at))
             } else {
                 state.regs[src]
             };
-            // `sp` is register 31: a write to it moves the base every slot was
-            // named against, so the slots describe offsets from the old value.
-            if dst == 31 {
-                state.stack = [None; STACK_SLOTS];
+            let frame = if src == 31 {
+                Some(0)
+            } else {
+                state.frames[src]
+            };
+            clear_write(&mut state, dst);
+            if dst != 31 {
+                state.regs[dst] = copy;
+                state.frames[dst] = frame;
+            }
+        }
+        Some(Effect::AdjustFrame { dst, base, delta }) => {
+            // A zero immediate is the identity copy the later ADD/SUB
+            // immediate decode also names; a nonzero immediate keeps no
+            // provenance, but a frame-derived base still names an offset.
+            let copy = if delta == 0 {
+                if named_register(base as u32).is_some() {
+                    Some((base, at))
+                } else {
+                    state.regs[base]
+                }
+            } else {
+                None
+            };
+            let frame = if base == 31 {
+                Some(delta)
+            } else {
+                state.frames[base].map(|offset| offset + delta)
+            };
+            clear_write(&mut state, dst);
+            if dst != 31 {
+                state.regs[dst] = copy;
+                state.frames[dst] = frame;
             }
         }
         Some(Effect::Writes { dst }) => {
-            state.regs[dst] = None;
-            if dst == 31 {
-                state.stack = [None; STACK_SLOTS];
-            }
+            clear_write(&mut state, dst);
         }
         Some(Effect::StoreStack { offset, src }) => {
             // The slot holds whatever `src` held *here*: a store of a register
             // with no provenance overwrites an older fact, so a later load from
-            // that slot does not inherit it.
+            // that slot does not inherit it. A direct store of a named register
+            // has not gone through a `mov`, so its origin is recorded here too.
+            let provenance = if named_register(src as u32).is_some() {
+                Some((src, at))
+            } else {
+                state.regs[src]
+            };
             let slot = stack_slot(offset);
-            state.stack[slot] = state.regs[src]
-                .map(|(origin, copied_at)| (offset, origin, copied_at));
+            state.stack[slot] =
+                provenance.map(|(origin, copied_at)| (offset, origin, copied_at));
         }
         Some(Effect::LoadStack { dst, offset }) => {
-            state.regs[dst] = match state.stack[stack_slot(offset)] {
+            let provenance = match state.stack[stack_slot(offset)] {
                 Some((stored_at, origin, copied_at)) if stored_at == offset => {
                     Some((origin, copied_at))
                 }
                 _ => None,
             };
+            clear_write(&mut state, dst);
+            state.regs[dst] = provenance;
+        }
+        Some(Effect::LoadFrame { dst, base, offset }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let provenance = base_offset.and_then(|base_offset| {
+                let slot = base_offset + offset;
+                match state.stack[stack_slot(slot)] {
+                    Some((stored_at, origin, copied_at)) if stored_at == slot => {
+                        Some((origin, copied_at))
+                    }
+                    _ => None,
+                }
+            });
+            clear_write(&mut state, dst);
+            state.regs[dst] = provenance;
+        }
+        Some(Effect::LoadFrameWriteback {
+            dst,
+            base,
+            address_offset,
+            base_delta,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let provenance = base_offset.and_then(|base_offset| {
+                let slot = base_offset + address_offset;
+                match state.stack[stack_slot(slot)] {
+                    Some((stored_at, origin, copied_at)) if stored_at == slot => {
+                        Some((origin, copied_at))
+                    }
+                    _ => None,
+                }
+            });
+            if dst != 31 {
+                clear_write(&mut state, dst);
+                state.regs[dst] = provenance;
+            }
+            let final_base = base_offset.map(|offset| offset + base_delta);
+            if base == 31 {
+                state.stack = [None; STACK_SLOTS];
+                state.frames = [None; 32];
+            } else {
+                state.regs[base] = None;
+                state.frames[base] = final_base;
+            }
+        }
+        Some(Effect::StoreFrame {
+            base,
+            offset,
+            src,
+            src2,
+            writeback,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            if let Some(base_offset) = base_offset {
+                let write = |state: &mut State, slot_offset: i64, register: usize| {
+                    let provenance = if named_register(register as u32).is_some() {
+                        Some((register, at))
+                    } else {
+                        state.regs[register]
+                    };
+                    let slot = base_offset + slot_offset;
+                    state.stack[stack_slot(slot)] =
+                        provenance.map(|(origin, copied_at)| (slot, origin, copied_at));
+                };
+                write(&mut state, offset, src);
+                if let Some(src2) = src2 {
+                    write(&mut state, offset + 8, src2);
+                }
+                if let Some(delta) = writeback {
+                    if base == 31 {
+                        state.stack = [None; STACK_SLOTS];
+                        state.frames = [None; 32];
+                    } else {
+                        state.regs[base] = None;
+                        state.frames[base] = Some(base_offset + delta);
+                    }
+                }
+            } else {
+                state.stack = [None; STACK_SLOTS];
+                state.frames = [None; 32];
+                if writeback.is_some() {
+                    state.regs[base] = None;
+                }
+            }
+        }
+        Some(Effect::VectorMemory {
+            base,
+            offset,
+            bytes,
+            load,
+            writeback,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            if load {
+                if let Some(delta) = writeback {
+                    if base == 31 {
+                        state.stack = [None; STACK_SLOTS];
+                        state.frames = [None; 32];
+                    } else {
+                        state.regs[base] = None;
+                        state.frames[base] = base_offset.map(|value| value + delta);
+                    }
+                }
+            } else {
+                match (base_offset, offset) {
+                    (Some(base_offset), Some(offset)) => {
+                        let start = base_offset + offset;
+                        let end = start + bytes;
+                        for slot in &mut state.stack {
+                            if let Some((stored_at, _, _)) = *slot {
+                                if stored_at < end && stored_at + 8 > start {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                    _ => state.stack = [None; STACK_SLOTS],
+                }
+                if let Some(delta) = writeback {
+                    if base == 31 {
+                        state.stack = [None; STACK_SLOTS];
+                        state.frames = [None; 32];
+                    } else {
+                        state.regs[base] = None;
+                        state.frames[base] = base_offset.map(|value| value + delta);
+                    }
+                }
+            }
+        }
+        Some(Effect::LoadPairFrame {
+            dst,
+            dst2,
+            base,
+            offset,
+            writeback,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let load = |at: i64| {
+                base_offset.and_then(|base_offset| {
+                    let slot = base_offset + offset + at;
+                    match state.stack[stack_slot(slot)] {
+                        Some((stored_at, origin, copied_at)) if stored_at == slot => {
+                            Some((origin, copied_at))
+                        }
+                        _ => None,
+                    }
+                })
+            };
+            let first = load(0);
+            let second = load(8);
+            if dst != 31 {
+                clear_write(&mut state, dst);
+                state.regs[dst] = first;
+            }
+            if dst2 != 31 {
+                clear_write(&mut state, dst2);
+                state.regs[dst2] = second;
+            }
+            if let Some(delta) = writeback {
+                let final_base = base_offset.map(|offset| offset + delta);
+                if base == 31 {
+                    state.stack = [None; STACK_SLOTS];
+                    state.frames = [None; 32];
+                } else {
+                    state.regs[base] = None;
+                    state.frames[base] = final_base;
+                }
+            }
         }
         Some(Effect::Registers { mask, store }) => {
             for register in 0..32 {
                 if mask & (1 << register) != 0 {
                     state.regs[register] = None;
+                    state.frames[register] = None;
                 }
             }
             // Bit 31 is `sp`: a write to it (a load/store write-back through
@@ -674,6 +1047,7 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             // through any base may also alias a tracked slot.
             if store || mask & (1 << 31) != 0 {
                 state.stack = [None; STACK_SLOTS];
+                state.frames = [None; 32];
             }
         }
         Some(Effect::Inert) => {}
@@ -682,12 +1056,28 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
     state
 }
 
+/// Clear what a write to `dst` ends: its provenance and its frame offset. A
+/// write to `sp` (register 31) moves the base every slot and frame offset was
+/// named against, so everything relative to it is dropped.
+fn clear_write(state: &mut State, dst: usize) {
+    state.regs[dst] = None;
+    state.frames[dst] = None;
+    if dst == 31 {
+        state.stack = [None; STACK_SLOTS];
+        state.frames = [None; 32];
+    }
+}
+
 /// What a word does to the register provenance. Only the forms this pass
 /// decodes are named; anything else is `None`, which clears the provenance
 /// (never fails open on a register the word might overwrite).
 enum Effect {
     /// `mov Xd, Xm` — `Xd` now holds whatever `Xm` held.
     Copy { dst: usize, src: usize },
+    /// `add`/`sub Xd, Xbase, #imm` (64-bit immediate): when `Xbase` is `sp` or
+    /// another register known to equal `sp + offset`, `Xd` equals `sp` plus
+    /// the adjusted offset. Any other base clears `Xd`.
+    AdjustFrame { dst: usize, base: usize, delta: i64 },
     /// A decoded write to `dst`, which ends any copy that lived there.
     Writes { dst: usize },
     /// A decoded load or store that writes the general registers named by
@@ -701,6 +1091,54 @@ enum Effect {
     StoreStack { offset: i64, src: usize },
     /// `ldr Xt, [sp, #imm]` — `dst` now holds what that slot held.
     LoadStack { dst: usize, offset: i64 },
+    /// A 64-bit immediate load through a base that may equal `sp + offset`:
+    /// named relative to `sp`, it reads the tracked slot at `base + offset`.
+    LoadFrame {
+        dst: usize,
+        base: usize,
+        offset: i64,
+    },
+    /// A 64-bit pre- or post-index load through a frame-derived base: the
+    /// address is `base + address_offset`, and `base` itself is updated by
+    /// `base_delta` afterwards.
+    LoadFrameWriteback {
+        dst: usize,
+        base: usize,
+        address_offset: i64,
+        base_delta: i64,
+    },
+    /// A 64-bit `str`/`stur`/`stp` through a base that may equal `sp +
+    /// offset`: writes one or two tracked slots at the effective offset and
+    /// leaves the other tracked slots alive. A pre- or post-index form also
+    /// updates `base` by the delta.
+    StoreFrame {
+        base: usize,
+        offset: i64,
+        src: usize,
+        src2: Option<usize>,
+        writeback: Option<i64>,
+    },
+    /// A SIMD/FP scalar, pair or unprivileged load/store through a base that
+    /// may equal `sp + offset`. A load writes no general register except a
+    /// written-back base; a store overwrites only the tracked slots its byte
+    /// range covers, or clears them all when the address is not known.
+    VectorMemory {
+        base: usize,
+        offset: Option<i64>,
+        bytes: i64,
+        load: bool,
+        writeback: Option<i64>,
+    },
+    /// A 64-bit `ldp` pair load through a base that may equal `sp + offset`:
+    /// reads the two tracked slots at `base + offset` and `base + offset + 8`.
+    /// A pre- or post-index form also updates `base` by the delta.
+    LoadPairFrame {
+        dst: usize,
+        dst2: usize,
+        base: usize,
+        offset: i64,
+        writeback: Option<i64>,
+    },
     /// A word that writes no general-purpose register.
     Inert,
 }
@@ -714,23 +1152,164 @@ fn effect(word: u32) -> Option<Effect> {
     // (`simm9`). Only a base of `sp` names a slot the pass follows; the same
     // forms with another base fall through to the general load/store decode
     // below, which names the registers they write without attributing a slot.
-    for (store, load) in [(0xF900_0000u32, 0xF940_0000u32), (0xF800_0000u32, 0xF840_0000u32)] {
-        let mask = if store == 0xF900_0000 { 0xFFC0_0000 } else { 0xFFE0_0C00 };
+    for (store, load) in [
+        (0xF900_0000u32, 0xF940_0000u32),
+        (0xF800_0000u32, 0xF840_0000u32),
+    ] {
+        let mask = if store == 0xF900_0000 {
+            0xFFC0_0000
+        } else {
+            0xFFE0_0C00
+        };
         let class = word & mask;
-        if (class == store || class == load) && (word >> 5) & 0x1F == 31 {
-            let rt = (word & 0x1F) as usize;
-            let offset = if store == 0xF900_0000 {
-                i64::from((word >> 10) & 0xFFF) * 8
-            } else {
-                let imm9 = (word >> 12) & 0x1FF;
-                i64::from(((imm9 as i32) << 23) >> 23)
-            };
+        if class != store && class != load {
+            continue;
+        }
+        let rt = (word & 0x1F) as usize;
+        let offset = if store == 0xF900_0000 {
+            i64::from((word >> 10) & 0xFFF) * 8
+        } else {
+            let imm9 = (word >> 12) & 0x1FF;
+            i64::from(((imm9 as i32) << 23) >> 23)
+        };
+        if (word >> 5) & 0x1F == 31 {
             return Some(if class == store {
                 Effect::StoreStack { offset, src: rt }
+            } else if rt == 31 {
+                Effect::Inert
             } else {
                 Effect::LoadStack { dst: rt, offset }
             });
         }
+        // The same two 64-bit forms through another base: a load is a stack
+        // read only if the state knows that base is `sp + offset`; a store is
+        // a tracked write only in that case, and otherwise clears every slot.
+        let base = ((word >> 5) & 0x1F) as usize;
+        return Some(if class == load {
+            if rt == 31 {
+                Effect::Inert
+            } else {
+                Effect::LoadFrame {
+                    dst: rt,
+                    base,
+                    offset,
+                }
+            }
+        } else {
+            Effect::StoreFrame {
+                base,
+                offset,
+                src: rt,
+                src2: None,
+                writeback: None,
+            }
+        });
+    }
+    // A 64-bit `add`/`sub` immediate names a frame-derived base when its source
+    // is `sp` or another such base; transfer checks the state. The shift bit
+    // (bit 22) scales the immediate by 4096 when set, and bit 30 selects sub.
+    if matches!(word & 0xFF80_0000, 0x9100_0000 | 0xD100_0000) {
+        let dst = (word & 0x1F) as usize;
+        let base = ((word >> 5) & 0x1F) as usize;
+        let mut immediate = i64::from((word >> 10) & 0xFFF);
+        if word & 0x0040_0000 != 0 {
+            immediate <<= 12;
+        }
+        let delta = if word & 0x4000_0000 != 0 {
+            -immediate
+        } else {
+            immediate
+        };
+        if dst == 31 {
+            // Any write to `sp` ends the tracked slots and frame offsets.
+            return Some(Effect::Writes { dst });
+        }
+        return Some(Effect::AdjustFrame { dst, base, delta });
+    }
+    // A 64-bit single load with pre- or post-index through another base:
+    // the base is written back, and the load reads the slot at the effective
+    // offset before the update (post-index) or after it (pre-index).
+    // Bit 21 is fixed clear in this class; masking it out would collide with
+    // authenticated loads such as `ldraa` (`0xF820_0405`).
+    let single_indexed = word & 0xFFE0_0C00;
+    if single_indexed == 0xF840_0400 || single_indexed == 0xF840_0C00 {
+        let rt = (word & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let imm9 = (word >> 12) & 0x1FF;
+        let offset = i64::from(((imm9 as i32) << 23) >> 23);
+        let pre_indexed = single_indexed == 0xF840_0C00;
+        return Some(Effect::LoadFrameWriteback {
+            dst: rt,
+            base: rn,
+            address_offset: if pre_indexed { offset } else { 0 },
+            base_delta: offset,
+        });
+    }
+    if single_indexed == 0xF800_0400 || single_indexed == 0xF800_0C00 {
+        let rt = (word & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let imm9 = (word >> 12) & 0x1FF;
+        let offset = i64::from(((imm9 as i32) << 23) >> 23);
+        let pre_indexed = single_indexed == 0xF800_0C00;
+        return Some(Effect::StoreFrame {
+            base: rn,
+            offset: if pre_indexed { offset } else { 0 },
+            src: rt,
+            src2: None,
+            writeback: Some(offset),
+        });
+    }
+    // A 64-bit `stp` from a signed offset, post-index or pre-index writes the
+    // two slots at its effective address and leaves the other slots alive.
+    let store_pair_class = word & 0xFFC0_0000;
+    if matches!(
+        store_pair_class,
+        0xA900_0000 | 0xA880_0000 | 0xA980_0000
+    ) {
+        let rt = (word & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt2 = ((word >> 10) & 0x1F) as usize;
+        let imm7 = ((word >> 15) & 0x7F) as i32;
+        let offset = i64::from((imm7 << 25) >> 25) * 8;
+        let (address_offset, writeback) = match store_pair_class {
+            0xA900_0000 => (offset, None),
+            0xA880_0000 => (0, Some(offset)),
+            _ => (offset, Some(offset)),
+        };
+        return Some(Effect::StoreFrame {
+            base: rn,
+            offset: address_offset,
+            src: rt,
+            src2: Some(rt2),
+            writeback,
+        });
+    }
+    // A 64-bit `ldp` from a signed offset, post-index or pre-index: `[base,
+    // #imm]` loads two consecutive 8-byte slots, so a frame-derived base may
+    // read two tracked spills at once. The post-index form loads before the
+    // base update; the pre-index form loads from the updated address.
+    let pair_class = word & 0xFFC0_0000;
+    if matches!(pair_class, 0xA940_0000 | 0xA8C0_0000 | 0xA9C0_0000) {
+        let rt = (word & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rt2 = ((word >> 10) & 0x1F) as usize;
+        let imm7 = ((word >> 15) & 0x7F) as i32;
+        let offset = i64::from((imm7 << 25) >> 25) * 8;
+        let (address_offset, writeback) = match pair_class {
+            0xA940_0000 => (offset, None),
+            0xA8C0_0000 => (0, Some(offset)),
+            _ => (offset, Some(offset)),
+        };
+        if rt == 31 && rt2 == 31 && writeback.is_none() {
+            return Some(Effect::Inert);
+        }
+        return Some(Effect::LoadPairFrame {
+            dst: rt,
+            dst2: rt2,
+            base: rn,
+            offset: address_offset,
+            writeback,
+        });
     }
     // Copies that are not spelled `mov`. The assembler accepts several
     // identities and an attacker can write their encodings directly, so each
@@ -1129,6 +1708,12 @@ fn effect(word: u32) -> Option<Effect> {
     if word & 0x3FFF_FC00 == 0x38BF_C000 {
         return Some(if rt == 31 {
             Effect::Inert
+        } else if word >> 30 == 3 {
+            Effect::LoadFrame {
+                dst: rt,
+                base: rn as usize,
+                offset: 0,
+            }
         } else {
             Effect::Registers {
                 mask: 1 << rt,
@@ -1177,37 +1762,17 @@ fn effect(word: u32) -> Option<Effect> {
     {
         return Some(Effect::Inert);
     }
-    // SIMD/FP load/store forms (the V bit, 26, separates them from the
-    // integer classes above and below). They access vector registers and
-    // write no general-purpose register, except that the pre/post-index
-    // forms write their base back and the pair forms are counted as writing
-    // their base, as the integer pair decode does. Bit 22 is the load bit:
-    // set means load, clear means store, and a store drops the tracked slots
-    // like any other store.
-    // Unsigned offset: no base write-back.
-    if word & 0x3F00_0000 == 0x3D00_0000 {
-        return Some(Effect::Registers {
-            mask: 0,
-            store: word & 0x0040_0000 == 0,
-        });
-    }
-    // Register forms (unscaled, post-index, pre-index, register offset):
-    // bit 10 is set only for the post-index (bits 11:10 = 01) and pre-index
-    // (bits 11:10 = 11) forms that write the base, so the class mask leaves
-    // bit 10 out and the write-back mask reads it. The earlier mask kept
-    // bit 10 clear and missed both indexed forms.
-    if word & 0x3F00_0000 == 0x3C00_0000 {
-        return Some(Effect::Registers {
-            mask: if word & 0x0400 != 0 { 1 << rn } else { 0 },
-            store: word & 0x0040_0000 == 0,
-        });
-    }
-    // Pair forms: the base is counted as written, as the integer pair decode
-    // does. The load class is 0x2C40 and the store class 0x2C00.
-    if word & 0x3E40_0000 == 0x2C40_0000 || word & 0x3E40_0000 == 0x2C00_0000 {
-        return Some(Effect::Registers {
-            mask: 1 << rn,
-            store: word & 0x3E40_0000 == 0x2C00_0000,
+    // SIMD/FP scalar, pair and unprivileged load/store forms. They access
+    // vector registers and write no general-purpose register, except that a
+    // pre- or post-index form writes its base back. Bit 22 is the load bit:
+    // set means load, clear means store.
+    if let Some(access) = vector_memory_access(word) {
+        return Some(Effect::VectorMemory {
+            base: access.base,
+            offset: access.offset,
+            bytes: access.bytes,
+            load: access.load,
+            writeback: access.writeback,
         });
     }
     // SIMD/FP literal load: no base register and no general register write.
@@ -1461,6 +2026,41 @@ fn effect(word: u32) -> Option<Effect> {
             }
         });
     }
+    // A 64-bit single load/store whose register offset is `xzr`: register 31
+    // is the zero register here, so the option and shift in bits 15:10 do not
+    // change the zero offset. Treat it like the immediate zero-offset form so
+    // a reload through it still names the tracked slot.
+    let zero_register_offset = word & 0xFFE0_0C00;
+    if zero_register_offset == 0xF860_0800 || zero_register_offset == 0xF820_0800 {
+        let load = zero_register_offset == 0xF860_0800;
+        let rm = (word >> 16) & 0x1F;
+        if rm == 31 {
+            if load {
+                return Some(if rt == 31 {
+                    Effect::Inert
+                } else if rn == 31 {
+                    Effect::LoadStack { dst: rt, offset: 0 }
+                } else {
+                    Effect::LoadFrame {
+                        dst: rt,
+                        base: rn as usize,
+                        offset: 0,
+                    }
+                });
+            }
+            return Some(if rn == 31 {
+                Effect::StoreStack { offset: 0, src: rt }
+            } else {
+                Effect::StoreFrame {
+                    base: rn as usize,
+                    offset: 0,
+                    src: rt,
+                    src2: None,
+                    writeback: None,
+                }
+            });
+        }
+    }
     // Integer load/store, unscaled, post-index, pre-index, unprivileged and
     // register offset. Bit 10 is set in the post- and pre-index forms, the
     // only two that write the base back. The signed loads (`ldrsb`/`ldrsh`/
@@ -1591,16 +2191,31 @@ fn effect(word: u32) -> Option<Effect> {
                 });
             }
             0x0840_0000 | 0x08C0_0000 => {
-                return Some(if rt == 31 {
-                    Effect::Inert
-                } else {
-                    Effect::Registers {
-                        mask: 1 << rt,
-                        store: false,
-                    }
+                if rt == 31 {
+                    return Some(Effect::Inert);
+                }
+                if word >> 30 == 3 {
+                    return Some(Effect::LoadFrame {
+                        dst: rt,
+                        base: rn as usize,
+                        offset: 0,
+                    });
+                }
+                return Some(Effect::Registers {
+                    mask: 1 << rt,
+                    store: false,
                 });
             }
             0x0860_0000 => {
+                if word >> 30 == 3 {
+                    return Some(Effect::LoadPairFrame {
+                        dst: rt,
+                        dst2: rt2,
+                        base: rn as usize,
+                        offset: 0,
+                        writeback: None,
+                    });
+                }
                 let mut mask = 0u32;
                 if rt != 31 {
                     mask |= 1 << rt;
@@ -1686,21 +2301,6 @@ fn effect(word: u32) -> Option<Effect> {
         return Some(Effect::Registers {
             mask,
             store: !load,
-        });
-    }
-    // The SIMD/FP unprivileged acquire/release forms (`ldapur`/`stlur`
-    // SIMD&FP, FEAT_FP && FEAT_LRCPC3): fixed bits 29:24 = 011101, bit 21
-    // clear and bits 11:10 = 10, with bit 30 selecting the element width, bit
-    // 23 the 128-bit opcode bit and bit 22 the load (1) or store (0). They
-    // write a SIMD/FP register (no general-purpose register) and have no
-    // write-back; the store half writes memory and drops the tracked slots.
-    // A sample of 50,000 words in the class has 31,522 valid forms (15,910
-    // `ldapur`, 15,612 `stlur`) and 18,478 undefined encodings, with every
-    // valid form's printed operands matching the fields.
-    if matches!(word & 0x3F60_0C00, 0x1D40_0800 | 0x1D00_0800) {
-        return Some(Effect::Registers {
-            mask: 0,
-            store: word & 0x0040_0000 == 0,
         });
     }
     // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
@@ -2526,6 +3126,47 @@ mod tests {
         }
     }
 
+    /// A direct spill of x18/x21 has not gone through a `mov`, and the `sp`
+    /// slot is the one store the scan allows, so the slot itself must carry
+    /// the named origin for a later load to recover.
+    #[test]
+    fn a_direct_spill_of_the_arena_base_is_refused() {
+        for (label, words, branch) in [
+            (
+                "str x21",
+                // str x21, [sp, #16]; ldr x10, [sp, #16]; br x10
+                vec![BTI_C, 0xF900_0BF5, 0xF940_0BEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "str x18",
+                // str x18, [sp, #16]; ldr x11, [sp, #16]; br x11
+                vec![BTI_C, 0xF900_0BF2, 0xF940_0BEB, 0xD61F_0160],
+                "`br x11`",
+            ),
+            (
+                "stur x21 through a moved sp",
+                // stur x21, [sp, #16]; mov x9, sp; ldr x10, [x9, #16]; br x10
+                vec![BTI_C, 0xF801_03F5, 0x9100_03E9, 0xF940_092A, 0xD61F_0140],
+                "`br x10`",
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a direct spill does not launder the arena base");
+            assert!(refused.contains(branch), "{label}: {refused}");
+            assert!(refused.contains("copied from"), "{label}: {refused}");
+        }
+    }
+
     /// The slot table is keyed by the offset it was written at, so a reload
     /// from a *different* slot is not attributed the value stored in another
     /// one: `mov x5, x21; str x5, [sp, #16]; ldr x9, [sp, #8]; br x9`.
@@ -2592,6 +3233,560 @@ mod tests {
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
             .expect("an unattributable store clears what the pass knew");
+    }
+
+    /// A store through a frame-derived base or a store pair names the slots
+    /// it writes: it ends those slots and leaves the other tracked slots
+    /// alive, instead of clearing the whole table.
+    #[test]
+    fn a_store_through_a_frame_base_touches_only_its_slot() {
+        let refused_cases = [
+            (
+                "str through a moved sp",
+                // mov x5, x21; str x5, [sp, #24]; mov x9, sp; str x0, [x9];
+                // ldr x10, [sp, #24]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0FE5,
+                    0x9100_03E9,
+                    0xF900_0120,
+                    0xF940_0FEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stp through sp",
+                // mov x5, x21; str x5, [sp, #24]; stp x0, x1, [sp];
+                // ldr x10, [sp, #24]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0FE5,
+                    0xA900_07E0,
+                    0xF940_0FEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "post-index store keeps the updated base",
+                // mov x5, x21; str x5, [sp, #16]; mov x9, sp;
+                // str x0, [x9], #16; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_03E9,
+                    0xF801_0520,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a store must not clear an unrelated tracked slot");
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        for (label, words) in [
+            (
+                "str overwrites its own slot",
+                // mov x5, x21; str x5, [sp, #24]; mov x9, sp;
+                // str x0, [x9, #24]; ldr x10, [sp, #24]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0FE5,
+                    0x9100_03E9,
+                    0xF900_0D20,
+                    0xF940_0FEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stp overwrites both of its slots",
+                // mov x5, x21; str x5, [sp, #24]; stp x0, x1, [sp, #16];
+                // ldr x10, [sp, #24]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0FE5,
+                    0xA901_07E0,
+                    0xF940_0FEA,
+                    0xD61F_0140,
+                ],
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default()).expect(label);
+        }
+    }
+
+    /// A register that holds `sp` names the same stack slot as `sp` itself,
+    /// so moving the stack pointer into another register does not launder a
+    /// spilled copy of the arena base.
+    #[test]
+    fn a_copy_of_the_stack_pointer_does_not_launder_a_spill() {
+        // mov x5, x21; str x5, [sp, #16]; mov x9, sp; ldr x10, [x9, #16]; br x10
+        let words = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0x9100_03E9,
+            0xF940_092A,
+            0xD61F_0140,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a moved stack pointer must still name the spilled slot");
+        assert!(refused.contains("`br x10`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// The frame-derived base carries an offset too: `add x9, sp, #16` names
+    /// the slot at 16 when the load has a zero offset, and `sub` names a
+    /// negative one. Both reload the spilled arena base and are refused.
+    #[test]
+    fn an_offset_copy_of_the_stack_pointer_names_the_spilled_slot() {
+        for words in [
+            // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16; ldr x10, [x9]; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0x9100_43E9,
+                0xF940_012A,
+                0xD61F_0140,
+            ],
+            // mov x5, x21; str x5, [sp, #16]; sub x9, sp, #16; ldr x10, [x9, #32]; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0xD100_43E9,
+                0xF940_112A,
+                0xD61F_0140,
+            ],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an offset stack base must name the spilled slot");
+            assert!(refused.contains("copied from x21"), "{refused}");
+        }
+    }
+
+    /// A 64-bit `ldp` pair load reads two adjacent 8-byte slots, so it can read
+    /// back a value spilled with a single `str` — in either half.
+    #[test]
+    fn a_pair_load_reads_the_spilled_slot_back() {
+        for words in [
+            // mov x5, x21; str x5, [sp, #16]; ldp x9, x10, [sp, #16]; br x9
+            vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xA941_2BE9, 0xD61F_0120],
+            // mov x5, x21; str x5, [sp, #24]; ldp x9, x10, [sp, #16]; br x10
+            vec![BTI_C, 0xAA15_03E5, 0xF900_0FE5, 0xA941_2BE9, 0xD61F_0140],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a pair load must read the spilled slot it overlaps");
+            assert!(refused.contains("copied from x21"), "{refused}");
+        }
+    }
+
+    /// Pre- and post-index loads through a frame-derived base write the base
+    /// back, but they still read the slot at the effective address: the
+    /// post-index form reads before the update and the pre-index form after
+    /// it. Both single and pair loads are followed.
+    #[test]
+    fn indexed_loads_through_a_frame_base_name_the_spilled_slot() {
+        for words in [
+            // mov x5, x21; str x5, [sp, #16]; mov x9, sp; ldr x10, [x9, #16]!; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0x9100_03E9,
+                0xF841_0D2A,
+                0xD61F_0140,
+            ],
+            // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16; ldr x10, [x9], #8; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0x9100_43E9,
+                0xF840_852A,
+                0xD61F_0140,
+            ],
+            // mov x5, x21; str x5, [sp, #16]; ldp x9, x10, [sp, #16]!; br x9
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0xA9C1_2BE9,
+                0xD61F_0120,
+            ],
+            // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16;
+            // ldp x10, x11, [x9], #16; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0x9100_43E9,
+                0xA8C1_2D2A,
+                0xD61F_0140,
+            ],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an indexed frame load must name the spilled slot");
+            assert!(refused.contains("copied from x21"), "{refused}");
+        }
+    }
+
+    /// A register offset of `xzr` is the zero offset whatever the option or
+    /// shift: the form reads the same tracked slot as the immediate zero
+    /// offset, both through `sp` and through a frame-derived base.
+    #[test]
+    fn a_zero_register_offset_load_names_the_spilled_slot() {
+        for words in [
+            // mov x5, x21; str x5, [sp]; ldr x10, [sp, xzr]; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_03E5,
+                0xF87F_6BEA,
+                0xD61F_0140,
+            ],
+            // str x21, [sp, xzr]; ldr x10, [sp]; br x10
+            vec![BTI_C, 0xF83F_6BF5, 0xF940_03EA, 0xD61F_0140],
+            // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16;
+            // ldr x10, [x9, xzr]; br x10
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xF900_0BE5,
+                0x9100_43E9,
+                0xF87F_692A,
+                0xD61F_0140,
+            ],
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a zero register offset must name the spilled slot");
+            assert!(refused.contains("`br x10`"), "{refused}");
+            assert!(refused.contains("copied from x21"), "{refused}");
+        }
+
+        // The same zero offset does not attribute a different spilled slot.
+        // mov x5, x21; str x5, [sp, #16]; ldr x10, [sp, xzr]; br x10
+        let other_slot = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0xF87F_6BEA,
+            0xD61F_0140,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&other_slot),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a zero offset reads slot zero, not a different slot");
+    }
+
+    /// A 64-bit exclusive, ordered or acquire load has no offset: it reads
+    /// the tracked slot at the base itself. When that base is `sp` or a
+    /// frame-derived copy of it, the loaded value keeps the provenance the
+    /// slot holds instead of laundering a spilled x18/x21 into a branch.
+    #[test]
+    fn an_exclusive_or_ordered_load_reads_the_spilled_slot() {
+        let refused_cases = [
+            (
+                "ldxr from sp",
+                // mov x5, x21; str x5, [sp]; ldxr x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC85F_7FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldaxr from sp",
+                // mov x5, x21; str x5, [sp]; ldaxr x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC85F_FFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldar from sp",
+                // mov x5, x21; str x5, [sp]; ldar x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC8DF_FFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldlar from sp",
+                // mov x5, x21; str x5, [sp]; ldlar x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC8DF_7FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldapr from sp",
+                // mov x5, x21; str x5, [sp]; ldapr x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xF8BF_C3EA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldxr through a moved sp",
+                // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16;
+                // ldxr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_43E9,
+                    0xC85F_7D2A,
+                    0xD61F_0140,
+                ],
+                "`br x10`",
+            ),
+            (
+                "ldapr through a moved sp",
+                // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16;
+                // ldapr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_43E9,
+                    0xF8BF_C12A,
+                    0xD61F_0140,
+                ],
+                "`br x10`",
+            ),
+            (
+                "ldxp first register",
+                // mov x5, x21; str x5, [sp]; ldxp x10, x11, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC87F_2FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "ldxp second register",
+                // mov x5, x21; str x5, [sp, #8]; ldxp x10, x11, [sp]; br x11
+                vec![BTI_C, 0xAA15_03E5, 0xF900_07E5, 0xC87F_2FEA, 0xD61F_0160],
+                "`br x11`",
+            ),
+            (
+                "ldaxp first register",
+                // mov x5, x21; str x5, [sp]; ldaxp x10, x11, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC87F_AFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+        ];
+        for (label, words, branch) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an exclusive or ordered load must name the spilled slot");
+            assert!(refused.contains(branch), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "ldxr from a different slot",
+                // mov x5, x21; str x5, [sp, #16]; ldxr x10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xC85F_7FEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldxr",
+                // mov x5, x21; str x5, [sp]; ldxr w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x885F_7FEA, 0xD61F_0140],
+            ),
+            (
+                "ldxp second register from an empty slot",
+                // mov x5, x21; str x5, [sp]; ldxp x10, x11, [sp]; br x11
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC87F_2FEA, 0xD61F_0160],
+            ),
+            (
+                "ldxp first register from an empty slot",
+                // mov x5, x21; str x5, [sp, #8]; ldxp x10, x11, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_07E5, 0xC87F_2FEA, 0xD61F_0140],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// The post-index write-back updates the derived offset for the next
+    /// load: the post-index load itself reads the old address, while the
+    /// following load through the updated base reads the spilled slot.
+    #[test]
+    fn an_indexed_base_update_names_the_next_slot() {
+        // mov x5, x21; str x5, [sp, #16]; mov x9, sp; ldr x10, [x9], #16;
+        // ldr x11, [x9]; br x11
+        let updated = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0x9100_03E9,
+            0xF841_052A,
+            0xF940_012B,
+            0xD61F_0160,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&updated),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("the updated base must name the spilled slot");
+        assert!(refused.contains("`br x11`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // The same post-index load by itself reads the old base (offset 0),
+        // which holds no provenance; the write-back does not retroactively
+        // attribute what the load read.
+        let old_address = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0x9100_03E9,
+            0xF841_052A,
+            0xD61F_0140,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&old_address),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a post-index load reads the old base, not the updated one");
+    }
+
+    /// The frame-derived base names only the slot it points at: a load from a
+    /// different offset is still unattributed, and an ordinary store through a
+    /// derived base still drops every tracked slot.
+    #[test]
+    fn a_frame_base_does_not_attribute_another_slot() {
+        // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16; ldr x10, [x9, #8]; br x10
+        let other = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0x9100_43E9,
+            0xF940_052A,
+            0xD61F_0140,
+        ];
+        // mov x5, x21; str x5, [sp, #16]; mov x9, sp; str x0, [x9, #16];
+        // ldr x10, [sp, #16]; br x10
+        let clobbered = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xF900_0BE5,
+            0x9100_03E9,
+            0xF900_0920,
+            0xF940_0BEA,
+            0xD61F_0140,
+        ];
+        for words in [other, clobbered] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect("a different slot or a clobbering store has no provenance");
+        }
     }
 
     /// The value of x18/x21 may leave the registers only through the

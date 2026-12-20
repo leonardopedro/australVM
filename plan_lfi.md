@@ -562,7 +562,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed load forms (`ldrsb`/`ldrsh`/`ldrsw`, unscaled, pre/post-index, unprivileged and register offset) in the copy pass | done in this revision (§L4) |
-| host | L4: the general memory gap ("Not claimed") | open; needs a memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-20: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores and direct spills alias tracked slots); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
 | device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
@@ -2703,6 +2703,52 @@ Done (elevated, 2026-12-05):
   forbidden=143 leaves=6 skipped=3 mismatched=0** (149 fixtures blinded) with
   the four aarch64 real cells still clean. The L4 shape check pins both masks
   and the four new fixture names.
+- **L4 (the memory model names `sp`-derived bases and pair loads, 2026-12-20):**
+  the copy pass tracked only a literal `sp` base, so `mov x9, sp; ldr x10,
+  [x9, #16]; br x10` reloaded a spilled copy of x21 without attribution as
+  long as an unrelated `str`/`ldr` did not intervene. `State` now also records
+  a register that equals `sp + offset` (from a `mov`, 64-bit `add`/`sub`
+  immediate, and copies of such a register), and a 64-bit `ldr`/`ldur` or
+  `ldp` through it reads the tracked slot(s) at its effective offset
+  (`Effect::LoadFrame`/`Effect::LoadPairFrame`). A write to `sp` still ends
+  every tracked slot and frame offset, a nonzero `add`/`sub` still ends the
+  provenance of a named register, and an ordinary store through a non-frame
+  base still drops the tracked slots. Pre- and post-index 64-bit loads through
+  a frame-derived base (`ldr [base], #imm` / `ldr [base, #imm]!` and the `ldp`
+  pair forms) are followed too: the effective address is read before or after
+  the base update, and the base keeps its updated offset for the next load. A
+  direct `str x21, [sp, #16]` (or `x18`, or `stur`) also bypassed the copy
+  tracking because it never went through a `mov`: `StoreStack` now records the
+  named origin of `src` itself, so a later load from that slot still refuses
+  the branch. A 64-bit store through a frame-derived base or a `stp` pair now
+  writes only its own slot(s) (`Effect::StoreFrame`) instead of clearing every
+  tracked slot, so an unrelated spill stays attributed across it; an unknown
+  base still clears the table. A 64-bit single load/store with a register
+  offset of `xzr` is the zero-offset form (register 31 is the zero register
+  there, whatever the option and shift), so it now reads or writes the same
+  slot as the immediate zero offset through `sp` or a frame-derived base;
+  `ldr x10, [sp, xzr]` no longer hides a spill stored at slot zero. The
+  baseline 64-bit exclusive, ordered and acquire loads (`ldxr`/`ldaxr`,
+  `ldar`/`ldlar`, `ldxp`/`ldaxp`, `ldapr`) have no offset and read `[base]`,
+  so through `sp` or a frame-derived base they now read the tracked slot(s) at
+  offset 0 and 8 through the same `LoadFrame`/`LoadPairFrame` arms; a 32-bit
+  load of the same form still truncates and is not attributed. Measured:
+  `cargo test --offline -p avm-exec --lib` → **122 passed** (ten new cases:
+  the moved stack pointer, the `add`/`sub` offset base, the 64-bit pair load
+  in either half, the pre/post-index single and pair loads, the base-update
+  follow, the direct spill of `x18`/`x21`, the zero-register-offset load, the
+  exclusive/ordered/acquire loads, the frame-base and pair store, and the
+  negative controls for a different slot, a clobbering store, the
+  old-address post-index load and a truncated or empty-slot exclusive load),
+  and `./target/debug/lfi-verify --selftest` → **211 case(s) held (58
+  admitted, 153 refused)** (no selftest fixture changed). The shape pin in
+  `scripts/verify-invariants` now names the ten new cases and the five new
+  effect arms (`LoadFrame`, `AdjustFrame`, `LoadFrameWriteback`, `StoreFrame`,
+  `LoadPairFrame`). **What still stays the general gap:** an address computed by
+  arithmetic the pass does not follow (a nonzero register offset, an arbitrary
+  base, or a value loaded from the cell's own data) can still name a slot or a
+  branch target without attribution; closing that needs the full memory model
+  or cell-format guarantee named below.
 Blocked:
 - **HARD STOP RULE (2026-12-19):** Exotic ARMv8.5–v9.4 opcode-by-opcode
   decoding (SME/SME2/ZT0/SVE/MTE/MOPs/etc.) is **CLOSED / FROZEN at 211
@@ -2782,10 +2828,14 @@ Blocked:
   forms are decoded in the copy pass), and a value assembled
   from
   bytes the pass cannot attribute at all. Closing *that* needs a memory model
-  the pass does not have — an arbitrary address computing an arbitrary slot, plus enough aliasing
+  the pass does not have —   an arbitrary address computing an arbitrary slot, plus enough aliasing
   to say two addresses name the same bytes — or a feature the cell format does
   not carry (a per-word target-free guarantee, e.g. hardware BTI on every byte
-  or a sandbox that faults a branch outside `PROT_BTI`-mapped text).
+  or a sandbox that faults a branch outside `PROT_BTI`-mapped text). Since
+  2026-12-20 the pass follows `sp`-derived base registers, 64-bit pair loads
+  and zero-register-offset loads, so copying `sp` into a register, adding or
+  subtracting an immediate, or indexing by `xzr` no longer launders a spilled
+  address; addresses computed in any other way remain the stated gap.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

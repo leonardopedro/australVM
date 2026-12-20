@@ -29,7 +29,7 @@
  (libraries austral_core zarith str yojson digestif)
  (wrapped false)
  (flags :standard -w -39-50)
- (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
+ (modules LiquidTypes LiquidParse LiquidConstraints LiquidCanon LiquidInfer LiquidWhy3
           TotalityCheck UltrafinitistGate LiquidIndexClosure LiquidIndex
           LiquidSplitPilot LiquidCheck LiquidMeasure LiquidSubset LiquidDescent
           LiquidFamily GramDecide Tent2mGolden CrtGolden TrlUGoalGolden))

@@ -1910,7 +1910,7 @@ def die(message):
     sys.exit(1)
 
 
-CERTIFIED_FIELDS = ("lhs", "rhs", "site")
+CERTIFIED_FIELDS = ("lhs", "rhs", "site", "scope")
 
 
 def parse_rules(path, require_rules=True):
@@ -1975,7 +1975,15 @@ def parse_rules(path, require_rules=True):
             current[key] = value
     flush()
     for rewrite in rewrites:
-        for key in CERTIFIED_FIELDS:
+        scope = rewrite.get("scope", "source").strip()
+        if scope not in ("source", "liquid"):
+            die(
+                "%s: certified rewrite `%s` has unknown scope `%s`"
+                % (path, rewrite["name"], scope)
+            )
+        rewrite["scope"] = scope
+        required = ("lhs", "rhs") if scope == "liquid" else ("lhs", "rhs", "site")
+        for key in required:
             if key not in rewrite:
                 die(
                     "%s: certified rewrite `%s` has no `%s`"
@@ -2035,7 +2043,8 @@ def check_certified_rewrites(rewrites, rules_path):
     """Prove each E7.1 rewrite and keep its declarations in one place."""
     if not rewrites:
         return
-    for rewrite in rewrites:
+    source = [r for r in rewrites if r.get("scope", "source") == "source"]
+    for rewrite in source:
         site = os.path.join(ROOT, rewrite["site"])
         if not os.path.isfile(site):
             die(
@@ -2056,10 +2065,13 @@ def check_certified_rewrites(rewrites, rules_path):
         and os.path.abspath(rules_path) == os.path.abspath(DEFAULT_RULES)
     ):
         _, other = parse_rules(sibling, require_rules=False)
+        other_source = [r for r in other if r.get("scope", "source") == "source"]
         declared = sorted(
-            (r["name"], r["lhs"], r["rhs"], r["site"]) for r in rewrites
+            (r["name"], r["lhs"], r["rhs"], r["site"]) for r in source
         )
-        recorded = sorted((r["name"], r["lhs"], r["rhs"], r["site"]) for r in other)
+        recorded = sorted(
+            (r["name"], r["lhs"], r["rhs"], r["site"]) for r in other_source
+        )
         if declared != recorded:
             die(
                 "certified rewrites disagree with certified_rewrites.egison: "

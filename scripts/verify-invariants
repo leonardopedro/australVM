@@ -5144,7 +5144,22 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn merge(a: State, b: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn transfer(word: u32, at: usize, mut state: State) -> State' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_spilled_copy_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_direct_spill_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_moved_stack_pointer_ends_the_tracked_slots' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_of_the_stack_pointer_does_not_launder_a_spill' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_offset_copy_of_the_stack_pointer_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_pair_load_reads_the_spilled_slot_back' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn indexed_loads_through_a_frame_base_name_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_indexed_base_update_names_the_next_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_zero_register_offset_load_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_exclusive_or_ordered_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_store_through_a_frame_base_touches_only_its_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_frame_base_does_not_attribute_another_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::LoadPairFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::LoadFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::LoadFrameWriteback {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::StoreFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::AdjustFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn an_exclusive_load_is_not_read_as_a_store' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
@@ -5944,8 +5959,9 @@ check_py_gap_ok "EX4: the rewrite application refuses a rule the module does not
     python3 "$repo_root/scripts/egison-certified-rewrites" selftest
 # EX5 (`extended.md`): the optional out-of-process ANTT and x86-model seams.
 # Each script measures the no-linkage invariant itself, so the selftest runs
-# with no external tool; the probe is an explained gap (exit 2) when
-# `ANTT_CORE_BIN` / `X86_MODEL_RUN` is unset, never a pass.
+# with no external tool; `check-ultrafinitist-usmk` replays the pinned
+# `../timepiece` MM0 export, and the probe is an explained gap (exit 2) when
+# that export/toolchain or `ANTT_CORE_BIN` / `X86_MODEL_RUN` is unset, never a pass.
 check_py_gap_ok "EX5: the ANTT subprocess seam refuses forbidden linkage (selftest)" \
     bash "$repo_root/scripts/check-ultrafinitist-usmk" selftest
 check_py_gap_ok "EX5: the optional ANTT out-of-process recheck runs or reports a gap" \

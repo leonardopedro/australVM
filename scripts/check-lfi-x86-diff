@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# extended.md EX5: optional x86-model differential cross-check (EX5b: this
+# extended.md EX5/EX5b: optional x86-model differential cross-check (EX5b: this
 # seam is distinct from `../unfer/scripts/check-ultrafinitist-usmk`).
 #
 # `../rattle/x86-model` is a read-only reference (Apache-2.0, Copyright 2026
 # Anthropic PBC). Its Lean runner is invoked strictly out-of-process, never
 # linked into the bridge or runtime. This script mirrors the gap discipline of
-# `scripts/lfi-aarch64-crosscheck`: when the runner is absent it reports a
-# `[gap]` (exit 2), never a pass. It also checks that no runtime/bridge crate
-# depends on `rattle`/AnTT.
+# `scripts/lfi-aarch64-crosscheck`: when the runner, its paired fixture or the
+# `cps_worker` cell image is absent it reports a `[gap]` (exit 2), never a
+# pass. It also checks that no runtime/bridge crate depends on `rattle`/AnTT.
 #
-# Exit: 0 the differential probe ran; 1 a linkage/probe failure; 2 the runner
-# is not built or X86_MODEL_FIXTURE is unset (explained gap).
+# EX5b payload: the runner executes `X86_MODEL_FIXTURE` and the tree's
+# `cps_worker --image` executes `X86_MODEL_CELL` (a linked loader JSON image).
+# Their guest status and printed `x0=<value>` register/output line must agree.
+# The pair is the differential unit: the same computation expressed once for
+# the x86 semantics model and once as a CPS cell.
+#
+# Exit: 0 the two executers agree; 1 a linkage/probe failure or a disagreement;
+# 2 the runner, fixture, cps_worker or cell image is unset/absent (explained
+# gap).
 set -u
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,6 +43,53 @@ linkage_ok() {
     return "$bad"
 }
 
+reg_of() {
+    sed -n 's/.*x0=\([^[:space:]]*\).*/\1/p' "$1" | head -1
+}
+
+# One differential unit: run the fixture on the x86 model and the paired image
+# in cps_worker, require both to exit cleanly and report the same `x0`.
+compare_run() {
+    local runner="$1" fixture="$2" cps_worker="$3" cell="$4"
+    local work mx_out mx_err cw_out cw_err mx_rc cw_rc mx_reg cw_reg
+    work="$(mktemp -d)"
+    mx_out="$work/x86.out"
+    mx_err="$work/x86.err"
+    cw_out="$work/cps_worker.out"
+    cw_err="$work/cps_worker.err"
+    timeout 120 "$runner" "$fixture" >"$mx_out" 2>"$mx_err"
+    mx_rc=$?
+    if [ "$mx_rc" -ne 0 ]; then
+        echo "[FAIL] check-lfi-x86-diff: x86-model runner exited $mx_rc: $(tail -3 "$mx_err" | tr '\n' ' ')" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    timeout 120 "$cps_worker" --image "$cell" >"$cw_out" 2>"$cw_err"
+    cw_rc=$?
+    if [ "$cw_rc" -ne 0 ]; then
+        echo "[FAIL] check-lfi-x86-diff: cps_worker --image exited $cw_rc: $(tail -3 "$cw_err" | tr '\n' ' ')" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    mx_reg="$(reg_of "$mx_out")"
+    cw_reg="$(reg_of "$cw_out")"
+    if [ -z "$mx_reg" ] || [ -z "$cw_reg" ]; then
+        echo "[FAIL] check-lfi-x86-diff: missing x0 register/output line (x86-model='${mx_reg}', cps_worker='${cw_reg}')" >&2
+        echo "  x86-model output: $(head -3 "$mx_out" | tr '\n' ' ')" >&2
+        echo "  cps_worker output: $(head -3 "$cw_out" | tr '\n' ' ')" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    if [ "$mx_reg" != "$cw_reg" ]; then
+        echo "[FAIL] check-lfi-x86-diff: register/output disagreement (x86-model x0=$mx_reg, cps_worker x0=$cw_reg)" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    rm -rf "$work"
+    echo "[ok] check-lfi-x86-diff: x86-model and cps_worker agree (x0=$mx_reg, status $mx_rc)"
+    return 0
+}
+
 selftest() {
     local tmp rc=0
     tmp="$(mktemp -d)"
@@ -51,8 +105,31 @@ selftest() {
         echo "[FAIL] selftest: a linked antt-core was accepted" >&2
         rc=1
     fi
+
+    # The differential comparison's own controls, driven by mock executers: the
+    # agreeing pair must pass, a drifted `x0` must fail, and a missing register
+    # line must fail rather than silently comparing nothing.
+    printf '#!/usr/bin/env bash\nprintf "x0=42\\n"\n' >"$tmp/x86-run"
+    printf '#!/usr/bin/env bash\nprintf "entry=main x0=42 f64_bits=0x000000000000002a bti=off\\n"\n' >"$tmp/cps_worker"
+    chmod +x "$tmp/x86-run" "$tmp/cps_worker"
+    : >"$tmp/fixture"
+    : >"$tmp/cell.json"
+    if ! compare_run "$tmp/x86-run" "$tmp/fixture" "$tmp/cps_worker" "$tmp/cell.json" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: the agreeing mock pair was refused" >&2
+        rc=1
+    fi
+    printf '#!/usr/bin/env bash\nprintf "entry=main x0=43 f64_bits=0x000000000000002b bti=off\\n"\n' >"$tmp/cps_worker"
+    if compare_run "$tmp/x86-run" "$tmp/fixture" "$tmp/cps_worker" "$tmp/cell.json" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: a drifted x0 was accepted" >&2
+        rc=1
+    fi
+    printf '#!/usr/bin/env bash\nprintf "entry=main f64_bits=0x0 bti=off\\n"\n' >"$tmp/cps_worker"
+    if compare_run "$tmp/x86-run" "$tmp/fixture" "$tmp/cps_worker" "$tmp/cell.json" >/dev/null 2>&1; then
+        echo "[FAIL] selftest: a missing x0 line was accepted" >&2
+        rc=1
+    fi
     if [ "$rc" = 0 ]; then
-        echo "[ok] check-lfi-x86-diff selftest: clean accepted, loose linkage refused"
+        echo "[ok] check-lfi-x86-diff selftest: clean accepted, loose linkage refused, agreeing pair accepted, drifted x0 refused, missing x0 refused"
     fi
     return "$rc"
 }
@@ -82,11 +159,29 @@ if [ -z "$fixture" ] || [ ! -f "$fixture" ]; then
     echo "[gap] check-lfi-x86-diff: runner present but X86_MODEL_FIXTURE is unset; no differential probe ran. Linkage check passed." >&2
     exit 2
 fi
-out="$(timeout 120 "$runner" "$fixture" 2>&1)"
+
+cps_worker="${CPS_WORKER:-}"
+if [ -z "$cps_worker" ]; then
+    for candidate in "$root/safestos/cranelift/target/release/cps_worker" \
+                     "$root/safestos/cranelift/target/debug/cps_worker" \
+                     "$root/cps_worker"; do
+        if [ -x "$candidate" ]; then cps_worker="$candidate"; break; fi
+    done
+fi
+if [ -z "$cps_worker" ] || [ ! -x "$cps_worker" ]; then
+    echo "[gap] check-lfi-x86-diff: cps_worker is not built; no differential probe ran. Linkage check passed." >&2
+    exit 2
+fi
+
+cell="${X86_MODEL_CELL:-}"
+if [ -z "$cell" ] || [ ! -f "$cell" ]; then
+    echo "[gap] check-lfi-x86-diff: runner present but X86_MODEL_CELL (the paired cps_worker --image JSON) is unset; no differential probe ran. Linkage check passed." >&2
+    exit 2
+fi
+
+compare_run "$runner" "$fixture" "$cps_worker" "$cell"
 rc=$?
 if [ "$rc" -ne 0 ]; then
-    echo "[FAIL] $runner $fixture exited $rc: $out" >&2
     exit 1
 fi
-echo "[ok] check-lfi-x86-diff: out-of-process x86-model run completed; no forbidden linkage"
 exit 0

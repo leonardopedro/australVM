@@ -309,10 +309,18 @@ let gate_hardware_bounds (prepared: prepared_module) : unit =
   | Some verdict when verdict.HardwareBoundsGate.v_admitted ->
     (* EX2b: a contract-free module still gets a hardware-gate ledger; a
        contracted module already wrote its Liquid ledger and this is a no-op. *)
-    LiquidWhy3.write_hardware_ledger ~module_name:verdict.HardwareBoundsGate.v_module
+    let profile_fields = function
+      | None -> None
+      | Some (p: HardwareBoundsGate.profile_evidence) ->
+          Some (p.pe_name, p.pe_sha256, p.pe_provenance)
+    in
+    LiquidWhy3.write_hardware_ledger
+      ?machine_profile:(profile_fields verdict.HardwareBoundsGate.v_machine_profile)
+      ?host_profile:(profile_fields verdict.HardwareBoundsGate.v_host_profile)
+      ~module_name:verdict.HardwareBoundsGate.v_module
       ~goals:verdict.HardwareBoundsGate.v_goals
       ~lane:verdict.HardwareBoundsGate.v_lane
-      ~sha256:verdict.HardwareBoundsGate.v_sha256;
+      ~sha256:verdict.HardwareBoundsGate.v_sha256 ();
     if verdict.HardwareBoundsGate.v_goals > 0 then begin
       let certificate =
         match verdict.HardwareBoundsGate.v_sha256 with

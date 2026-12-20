@@ -289,24 +289,28 @@ let make_pragma name args =
                LiquidPragma (liquid_kind, "")
             | _ ->
                raise_err ()
-          and liquid_with_profile () =
+          and liquid_with_profile argument =
             (* UL1: the module's hardware lane, declared where it is true of
                the module rather than in the environment of whoever runs the
                compiler. One positional argument, a bare lane name
                (`Liquid_Profile(Sirk)`) or the same name quoted. The
                vocabulary is checked by the gate — the one place that knows
                what a lane means — so a misspelling is an `E6001` at the
-               build rather than a parse error here. *)
+               build rather than a parse error here.
+
+               EX6b: `Liquid_Sku(<profile>)` has the same shape and names the
+               machine SKU the module claims to be certified against. The
+               gate resolves it as a JSON path or JSON text. *)
             let raise_err () =
               Errors.pragma_argument_error
                 ~pragma_name:s
-                ~argument:(Some "Lane")
+                ~argument:(Some argument)
             in
             match args with
-            | ConcretePositionalArgs [ CVariable (_, lane) ] ->
-               LiquidPragma (liquid_kind, ident_string lane)
-            | ConcretePositionalArgs [ CStringConstant (_, lane) ] ->
-               LiquidPragma (liquid_kind, lane)
+            | ConcretePositionalArgs [ CVariable (_, value) ] ->
+               LiquidPragma (liquid_kind, ident_string value)
+            | ConcretePositionalArgs [ CStringConstant (_, value) ] ->
+               LiquidPragma (liquid_kind, value)
             | _ ->
                raise_err ()
           and liquid_with_index () =
@@ -332,7 +336,9 @@ let make_pragma name args =
            | "Measure" | "Fold" | "Descent" ->
               liquid_marker ()
            | "Profile" ->
-              liquid_with_profile ()
+              liquid_with_profile "Lane"
+           | "Sku" ->
+              liquid_with_profile "Sku"
            | _ ->
               Errors.unknown_pragma s)
 
