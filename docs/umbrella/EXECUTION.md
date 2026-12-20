@@ -6611,3 +6611,29 @@ other nightly lists are unchanged: `adapter-rt` 37 unit + 2 + 2 = 41,
 `scripts/test-umbrella` moved 235 → 237. **Limit:** the Miri/ASan runs were not
 re-run on this host (no nightly toolchain); the count was measured from the
 test list, not from a new sanitizer run.
+
+## Post-merge verification and clippy fix (2026-12-20)
+
+After merge `6a16403dc` kept both sandbox extension points, measured on this
+host aarch64:
+
+- `NIX_REMOTE=daemon nix develop "git+file://$PWD#ocaml" -c make lint CARGO_JOBS=2`
+  failed clippy `-D warnings` on `safestos/cranelift/tests/cps_worker_image.rs`
+  lines 424 and 428 (`clippy::manual_contains`: `lines.iter().any(|a| *a == …)`).
+  Changed to `lines.contains(&…)`; the rerun ended with `--- lint clean: clippy
+  -D warnings and fmt --check (safestos/cranelift)`.
+- `cargo test --offline -j 2 --manifest-path safestos/cranelift/Cargo.toml
+  --test isolation` → **8 passed**, 0 failed (including the VM-wrapper handoff
+  case); `--lib sandbox::tests` → **3 passed**.
+- `cargo test --offline -j 2 --manifest-path safestos/cranelift/Cargo.toml
+  --test cps_worker_image` → **30 passed** (post-merge); the changed assertion
+  case alone → 1 passed.
+- `bash scripts/lfi-acceptance` → exit 0, L8 (a)–(f) **9 transcripts**, the
+  sealed-arena device half printed as an explained `[gap]`.
+- `bash scripts/lfi-object-check` → exit 2 explained gap: the verifier selftest
+  held **211 cases**, and one stale local build artifact
+  (`target/cps-worker-cell/constant.avm`) was refused for a missing `bti c`
+  landing pad (not a tracked file).
+- `python3 scripts/check-umbrella-unsafe` → pass (9 files); nightly test-list
+  pins match the merged tree: `worker_ipc` 23, `--no-default-features --lib`
+  237, `fuzz_frames` 3.
