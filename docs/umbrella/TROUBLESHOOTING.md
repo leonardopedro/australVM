@@ -418,6 +418,7 @@ a row here):
 | Area | Sites | Contract they rely on |
 |---|---|---|
 | Process control (`process.rs`) | `libc::kill(-pid, SIGKILL)`, `waitpid` | the worker was started in its own process group; the pid was not reused while the group was live |
+| Trust-store checks (`doctor.rs`) | `libc::geteuid` for the owner comparison on stores, cells and staged cells | `geteuid` has no preconditions, reads no memory and returns the caller's effective uid; the owner uid comes from the directory entry's metadata |
 | Worker supervision (`worker.rs`) | `pre_exec` + `setrlimit(RLIMIT_AS)`, `kill(-pid, SIGKILL)` | the limit is set between fork and exec (one async-signal-safe syscall, no allocation) and cannot be raised by the worker; the killed pid is this worker's process-group leader |
 | Provider admission (`policy.rs`, `provider.rs`) | `dlopen`, `dlsym` | the path is the verified content-addressed copy, the handle is held, and the name was validated before the call |
 | Adapter binding (`adapters.rs`) | `dlopen`/`dlsym`, `transmute` to `extern "C"` fns, generation retire/drain calls | the symbol's descriptor declares its signature and the generation it belongs to; a retired generation is drained before a new table is visible |

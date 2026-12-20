@@ -159,7 +159,6 @@ fn userns_ok() -> bool {
     let mut gid_line = [0u8; 32];
     let uid_len = map_line(uid, &mut uid_line);
     let gid_len = map_line(gid, &mut gid_line);
-
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
@@ -175,6 +174,7 @@ fn userns_ok() -> bool {
                 }
                 && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
                 && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && raw_landlock_ok()
         };
         unsafe { libc::_exit(if ok { 0 } else { 1 }) };
     }
@@ -183,6 +183,23 @@ fn userns_ok() -> bool {
         libc::waitpid(pid, &mut status, 0);
     }
     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
+/// Probe the Landlock primitives the sandbox needs from the forked child; no allocation.
+unsafe fn raw_landlock_ok() -> bool {
+    let handled: u64 = LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_ALL_WRITE;
+    let ruleset = libc::syscall(
+        libc::SYS_landlock_create_ruleset,
+        &handled as *const u64,
+        std::mem::size_of::<u64>(),
+        0,
+    ) as i32;
+    if ruleset < 0 {
+        return false;
+    }
+    let restricted = libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0);
+    libc::close(ruleset);
+    restricted == 0
 }
 /// Build a `Command` whose child runs `program` confined by `profile`, leaving the
 /// child's stdin/stdout/stderr inherited. The caller then spawns it as usual;

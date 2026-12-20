@@ -6425,3 +6425,18 @@ green.
 **Limit:** the workflow YAML was syntax-checked only; the hosted
 `ubuntu-24.04-arm` runner and its Nix cache build were not exercised here, and
 no `x86_64` lane result was measured.
+
+## Nightly lane pin repair after the U25 doctor tests (2026-12-20)
+
+The push of `7a612a8fa` touched the weekly lane's paths and the
+`Miri and AddressSanitizer lane` job failed on `ASAN_UMBRELLA_LIB`: the pin was
+235 while the tree now runs 237 library tests. The two tests arrived with commit
+`69fb88d2b`'s `umbrella/src/doctor.rs` additions after the 2026-12-16
+measurement, and the weekly path filter did not run for that commit. Measured
+with `cargo test --manifest-path umbrella/Cargo.toml --no-default-features --lib
+--offline --locked -- --list` → **237 tests, 0 benchmarks** (host aarch64); the
+other nightly lists are unchanged: `adapter-rt` 37 unit + 2 + 2 = 41,
+`umbrella --test worker_ipc` 20, `--test fuzz_frames` 3. The pin in
+`scripts/test-umbrella` moved 235 → 237. **Limit:** the Miri/ASan runs were not
+re-run on this host (no nightly toolchain); the count was measured from the
+test list, not from a new sanitizer run.

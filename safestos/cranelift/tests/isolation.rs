@@ -173,7 +173,9 @@ fn an_exec_worker_runs_in_a_fresh_image() {
 fn an_exec_worker_can_run_through_the_os_sandbox() {
     let _guard = serial();
     if !austral_cranelift_bridge::sandbox::supported() {
-        eprintln!("SKIP (explained gap, not a pass): this host grants no unprivileged user namespace");
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
         return;
     }
     std::env::set_var("AUSTRALVM_CPS_WORKER", env!("CARGO_BIN_EXE_cps_worker"));
