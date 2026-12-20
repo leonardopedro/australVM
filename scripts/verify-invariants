@@ -5942,6 +5942,18 @@ check_py_gap_ok "EX4: the certified rewrite set is proved and its edge is declar
 # to it: a module that does not declare a rule is not rewritten with it.
 check_py_gap_ok "EX4: the rewrite application refuses a rule the module does not declare" \
     python3 "$repo_root/scripts/egison-certified-rewrites" selftest
+# EX5 (`extended.md`): the optional out-of-process ANTT and x86-model seams.
+# Each script measures the no-linkage invariant itself, so the selftest runs
+# with no external tool; the probe is an explained gap (exit 2) when
+# `ANTT_CORE_BIN` / `X86_MODEL_RUN` is unset, never a pass.
+check_py_gap_ok "EX5: the ANTT subprocess seam refuses forbidden linkage (selftest)" \
+    bash "$repo_root/scripts/check-ultrafinitist-usmk" selftest
+check_py_gap_ok "EX5: the optional ANTT out-of-process recheck runs or reports a gap" \
+    bash "$repo_root/scripts/check-ultrafinitist-usmk"
+check_py_gap_ok "EX5: the x86-model differential seam refuses forbidden linkage (selftest)" \
+    bash "$repo_root/scripts/check-lfi-x86-diff" selftest
+check_py_gap_ok "EX5: the optional x86-model differential probe runs or reports a gap" \
+    bash "$repo_root/scripts/check-lfi-x86-diff"
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do
