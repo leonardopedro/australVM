@@ -442,8 +442,12 @@ PY
     resolves+=(--resolve "$sym=0x20000000")
   done
 
-  cp "$dir/egison_rules_cell.avm" "$dir/tampered.avm"
-  python3 - "$dir/tampered.avm" <<'PY'
+  # Keep the tampered copy out of the `.avm` scan `scripts/lfi-object-check`
+  # runs over the tree: it is rejected by the loader's signature check, not
+  # by structural verification, and its flipped byte can also break a
+  # relocation the verifier reads.
+  cp "$dir/egison_rules_cell.avm" "$dir/tampered.bin"
+  python3 - "$dir/tampered.bin" <<'PY'
 import sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
@@ -454,7 +458,7 @@ open(path, "wb").write(data)
 PY
   local tampered_out tampered_rc
   set +e
-  tampered_out=$("$AVM_PKG" --store "$dir/store" load "$dir/tampered.avm" \
+  tampered_out=$("$AVM_PKG" --store "$dir/store" load "$dir/tampered.bin" \
     --policy "$ROOT/safestos/pkg/policies/allow.cedar" \
     --base 0x10000000 --key "$KEY" "${resolves[@]}" \
     --exec "$CPS_WORKER" --exec-arg --alloc --exec-arg 0x20000000 2>&1)

@@ -151,6 +151,54 @@ fn the_worker_answers_requests_and_shuts_down_cleanly_when_stdin_closes() {
 }
 
 #[test]
+fn the_vm_sandbox_option_refuses_when_the_wrapper_is_missing() {
+    let extra: [&std::ffi::OsStr; 2] = [
+        std::ffi::OsStr::new("--vm-sandbox"),
+        std::ffi::OsStr::new("/definitely/not/a/vm-launcher"),
+    ];
+    let child = spawn_with(INSTANCE, &extra);
+    let output = child.wait_with_output().expect("wait");
+    assert!(!output.status.success(), "a missing wrapper must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--vm-sandbox cannot start the hypervisor wrapper"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn the_vm_sandbox_option_runs_the_worker_through_the_wrapper() {
+    let dir = std::env::temp_dir().join(format!(
+        "umbrella-worker-{}-vm-wrapper",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let marker = dir.join("marker.txt");
+    let body = format!(
+        "#!/bin/sh\n{{\n  printf 'active=%s\\n' \"$AVM_VM_SANDBOX_ACTIVE\"\n  for arg in \"$@\"; do printf 'arg=%s\\n' \"$arg\"; done\n}} > '{}'\nexec \"$@\"\n",
+        marker.display()
+    );
+    let wrapper = script(&format!("{}-vm-wrapper", std::process::id()), &body);
+    let extra: [&std::ffi::OsStr; 2] = [
+        std::ffi::OsStr::new("--vm-sandbox"),
+        wrapper.as_os_str(),
+    ];
+    let mut child = spawn_with(INSTANCE, &extra);
+    let stdout = child.stdout.take().expect("stdout");
+    let rx = frame_stream(stdout, INSTANCE);
+    send(&mut child, Kind::Request, INSTANCE, b"status");
+    assert_eq!(next(&rx, "status").payload, b"ok");
+    drop(child.stdin.take());
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "wrapped worker must exit 0, got {status:?}");
+
+    let recorded = std::fs::read_to_string(&marker).expect("wrapper marker");
+    assert!(recorded.contains("active=1"), "wrapper saw: {recorded}");
+    assert!(recorded.contains("arg=--instance"), "wrapper saw: {recorded}");
+    assert!(!recorded.contains("arg=--vm-sandbox"), "wrapper saw: {recorded}");
+}
+
+#[test]
 fn a_frame_for_another_instance_makes_the_worker_exit_without_answering() {
     let mut child = spawn(INSTANCE + 1);
     let stdout = child.stdout.take().expect("stdout");

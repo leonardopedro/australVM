@@ -108,16 +108,74 @@ pub fn supported() -> bool {
 /// Probe unprivileged user-namespace support WITHOUT mutating the caller. `unshare(CLONE_NEWUSER)`
 /// puts the calling process into a fresh userns — calling it on a live process (e.g. a test
 /// binary) would strand the caller in an unmapped namespace. Probe inside a forked child instead:
-/// the child attempts the unshare and exits 0/1, the parent only reads the exit status. Only
-/// async-signal-safe calls are used between fork and _exit (unshare, _exit).
+/// the child attempts the full namespace setup ([`setup_sandbox`] steps 1–3) and exits 0/1, the
+/// parent only reads the exit status. A host that allows `unshare(CLONE_NEWUSER)` but refuses the
+/// identity map writes (a container/seccomp policy) is not a usable sandbox host, so the map
+/// writes are part of the probe. Only async-signal-safe calls are used between fork and `_exit`
+/// (open, write, close, unshare, prctl, `_exit`); the map lines are built before the fork.
 fn userns_ok() -> bool {
+    fn map_line(id: u32, out: &mut [u8; 32]) -> usize {
+        let mut digits = [0u8; 10];
+        let mut n = 0usize;
+        let mut v = id;
+        loop {
+            digits[n] = b'0' + (v % 10) as u8;
+            n += 1;
+            v /= 10;
+            if v == 0 {
+                break;
+            }
+        }
+        let mut len = 0usize;
+        out[len] = b'0';
+        len += 1;
+        out[len] = b' ';
+        len += 1;
+        for i in (0..n).rev() {
+            out[len] = digits[i];
+            len += 1;
+        }
+        out[len] = b' ';
+        len += 1;
+        out[len] = b'1';
+        len += 1;
+        out[len] = b'\n';
+        len += 1;
+        len
+    }
+    unsafe fn write_probe(path: &std::ffi::CStr, text: &[u8]) -> bool {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return false;
+        }
+        let n = libc::write(fd, text.as_ptr().cast::<libc::c_void>(), text.len());
+        libc::close(fd);
+        n == text.len() as isize
+    }
+
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let mut uid_line = [0u8; 32];
+    let mut gid_line = [0u8; 32];
+    let uid_len = map_line(uid, &mut uid_line);
+    let gid_len = map_line(gid, &mut gid_line);
+
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
     }
     if pid == 0 {
-        // Child: try the unshare and report via exit status.
-        let ok = unsafe { libc::unshare(libc::CLONE_NEWUSER) == 0 };
+        // Child: try the full namespace setup and report via exit status.
+        let ok = unsafe {
+            libc::unshare(libc::CLONE_NEWUSER) == 0
+                && {
+                    let _ = write_probe(c"/proc/self/setgroups", b"deny");
+                    write_probe(c"/proc/self/uid_map", &uid_line[..uid_len])
+                        && write_probe(c"/proc/self/gid_map", &gid_line[..gid_len])
+                }
+                && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
+                && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+        };
         unsafe { libc::_exit(if ok { 0 } else { 1 }) };
     }
     let mut status = 0;

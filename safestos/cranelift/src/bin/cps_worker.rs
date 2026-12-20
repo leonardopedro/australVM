@@ -81,6 +81,19 @@
 //! `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1` (`isolation::call_exec`). The explicit
 //! flag refuses to run unconfined when the host grants no user namespace.
 //!
+//! ## Optional VM sandbox
+//!
+//! `--vm-sandbox WRAPPER` re-execs the worker through an operator-supplied
+//! hypervisor launcher command as `<WRAPPER> <worker-exe> [worker args...]`,
+//! with `AVM_VM_SANDBOX_ACTIVE=1`. The wrapper must run that command inside the
+//! VM guest and preserve descriptors 0..5, so the image/CPS/arena/result
+//! handoff is unchanged. The flag strips its own pair from the forwarded args;
+//! a launch failure or a non-zero guest exit refuses with `LFI-7007`, never an
+//! unconfined fallback. L7's parent enables it with
+//! `AUSTRALVM_CPS_WORKER_VM_WRAPPER` (`isolation::call_exec`). No VMM launcher
+//! ships in this tree (cloud-hypervisor needs a guest image and KVM), so this
+//! is the host-side extension point, not a claim that a VM is present.
+//!
 //! `--cap-name TEXT` (repeatable) allocates `TEXT` on the host and passes
 //! `(pointer, length)` to the entry after the root indices. It exists for a
 //! caller that has no `.rodata` of its own; a cell that carries a data region
@@ -168,6 +181,12 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--vm-sandbox")
+        && std::env::var("AVM_VM_SANDBOX_ACTIVE").ok().as_deref() != Some("1")
+    {
+        let wrapper = flag(&args, "vm-sandbox")?;
+        return run_vm_sandboxed(&args, &wrapper);
+    }
     if args.iter().any(|a| a == "--os-sandbox")
         && std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() != Some("1")
     {
@@ -322,6 +341,40 @@ fn os_sandbox_profile(
         readable_dirs: readable,
         memory_max_bytes: None,
     })
+}
+
+/// Re-exec this worker through the operator's hypervisor wrapper, removing the
+/// `--vm-sandbox WRAPPER` pair from the forwarded arguments and marking the
+/// child as VM-confined so it does not wrap itself again.
+fn run_vm_sandboxed(args: &[String], wrapper: &str) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("LFI-7007: --vm-sandbox cannot resolve the worker path: {e}"))?;
+    let mut command = std::process::Command::new(wrapper);
+    command.arg(&exe);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--vm-sandbox" {
+            let _ = iter.next();
+            continue;
+        }
+        command.arg(arg);
+    }
+    command.env("AVM_VM_SANDBOX_ACTIVE", "1");
+    let status = command.status().map_err(|e| {
+        format!("LFI-7007: --vm-sandbox cannot start the hypervisor wrapper '{wrapper}': {e}")
+    })?;
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(70) => Err("LFI-7004: the VM-wrapped worker refused the arena mapping".into()),
+        Some(code) => Err(format!(
+            "LFI-7007: the VM-wrapped worker exited with status {code}"
+        )),
+        None => Err(format!(
+            "LFI-7007: the VM-wrapped worker was killed by signal {}",
+            status.signal().unwrap_or(0)
+        )),
+    }
 }
 
 /// Re-exec this worker under `sandbox.rs`'s user/net/IPC namespace, seccomp and
@@ -878,11 +931,13 @@ fn run_image(args: &[String], path: &str) -> Result<(), String> {
         }
     };
     let bti_state = if page_has_bti(entry) { "on" } else { "off" };
-    let sandbox_state = if std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
-        " sandbox=os"
-    } else {
-        ""
-    };
+    let mut sandbox_state = String::new();
+    if std::env::var("AVM_VM_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
+        sandbox_state.push_str(" sandbox=vm");
+    }
+    if std::env::var("AVM_OS_SANDBOX_ACTIVE").ok().as_deref() == Some("1") {
+        sandbox_state.push_str(" sandbox=os");
+    }
     println!(
         "entry={} x0={result} f64_bits={:#018x} bti={bti_state}{}{sandbox_state}",
         entry_name,
