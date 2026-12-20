@@ -1,0 +1,9 @@
+; E7.1 / EX4: `pragma Certified_Rewrite(<rule>)` is admitted only against the
+; registry and the proof edge it cites. Its own suite (like hw_lane_pragma) so
+; the shared `test/dune` does not grow a stanza for every EX addition; it drives
+; the real compiler binary, so `austral.exe` is an explicit dependency.
+(tests
+ (names CertifiedRewriteTest)
+ (modules CertifiedRewriteTest)
+ (libraries austral_lib ounit2 unix)
+ (deps ../../bin/austral.exe))
