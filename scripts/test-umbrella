@@ -290,7 +290,10 @@ NIGHTLY = {
         # test in `worker.rs` (U23). Measured 237 on 2026-12-20 with the same
         # command after the U25 doctor test additions landed (the weekly lane
         # went red on the stale 235 pin; `--list` reported 237 tests).
-        "passed": 237,
+        # Measured 245 on 2026-12-20 after the confidential exchange module's
+        # eight unit tests landed (`--no-default-features --lib exchange`
+        # printed 9 passed with 236 filtered out).
+        "passed": 245,
         "asan_options": "detect_leaks=1:verbosity=1",
     },
     "ASAN_UMBRELLA_WORKER_IPC": {

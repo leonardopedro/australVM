@@ -60,6 +60,11 @@ sha2 = "0.10"
 # signature layer `safestos/pkg/avm-manifest` owns. Path dep in-tree, like the
 # bridge; `--offline` resolution uses the cached registry graph.
 avm-manifest = { path = "../safestos/pkg/avm-manifest" }
+# Confidential work-to-compute exchange: Ristretto255 only for the unlinkable
+# token primitive (never for a manifest or claim signature). Both crates are
+# already in the offline lock through the bridge's optional dependencies.
+curve25519-dalek = { version = "4.1", features = ["rand_core"] }
+rand = "0.8"
 # U18: the provider cache key parses the crate's manifests (path dependencies,
 # workspace inheritance, build-script `rerun-if-changed` inputs). Already in the
 # lock through the bridge's dependency on it, so `--offline` works.
