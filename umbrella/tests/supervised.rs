@@ -1039,6 +1039,33 @@ fn a_supervised_run_executes_the_entry_in_a_worker() {
 }
 
 #[test]
+fn the_os_sandbox_env_wraps_the_supervised_worker() {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("[gap] worker OS sandbox needs unprivileged user namespaces on this host");
+        return;
+    }
+    let dir = scratch("sandbox");
+    let austral = fake_front_end(&dir, &cps("compute", returns(7)));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_umbrella"));
+    cmd.env("AUSTRALVM_UMBRELLA_WORKER_OS_SANDBOX", "1")
+        .args(["--supervised", "--deadline-ms", "5000", "--expect", "7"])
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--")
+        .arg(dir.join("M.aum"));
+    let out = cmd.output().expect("run umbrella");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("RESULT 7"), "stdout was {stdout:?}");
+}
+
+#[test]
 fn a_supervised_run_executes_a_multi_module_bundle_in_one_worker_generation() {
     let dir = scratch("bundle");
     std::fs::write(
@@ -1300,6 +1327,50 @@ fn a_supervised_project_run_installs_capabilities_and_maps_the_provider() {
             && stderr.contains(&format!("provider={provider_sha} adapters=none")),
         "the admitted identity must name the provider digest: {stderr:?}"
     );
+}
+
+#[test]
+fn the_os_sandbox_env_keeps_a_project_capability_run_working() {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!("[gap] worker OS sandbox needs unprivileged user namespaces on this host");
+        return;
+    }
+    let dir = scratch("sandbox-project");
+    let provider = provider_library(
+        &dir,
+        "sandboxadd",
+        "#[no_mangle]\n\
+         pub extern \"C\" fn rs_add(a: i64, b: i64) -> i64 { a + b }\n",
+    );
+    let project = project_document(
+        &dir,
+        "SandboxProject",
+        &provider,
+        &["rs_add"],
+        &["rs_add"],
+        "read,write",
+    );
+    let austral = fake_front_end(&dir, &cps("compute", calls_two("rs_add", 3, 4)));
+    let out = Command::new(env!("CARGO_BIN_EXE_umbrella"))
+        .env("AUSTRALVM_UMBRELLA_WORKER_OS_SANDBOX", "1")
+        .args(["--supervised", "--deadline-ms", "30000"])
+        .arg("--project")
+        .arg(&project)
+        .arg("--austral")
+        .arg(&austral)
+        .arg("--entry")
+        .arg("compute")
+        .arg("--")
+        .arg(dir.join("M.aum"))
+        .output()
+        .expect("run umbrella");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("RESULT 7"), "stdout was {stdout:?}");
 }
 
 /// The worker's pin begins where the driver's ends: only the provider's path

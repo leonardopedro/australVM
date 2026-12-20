@@ -269,6 +269,7 @@ impl EcmaSidecar {
                     writable_dirs: writable,
                     readable_dirs: readable,
                     memory_max_bytes: manifest.memory_max_bytes, // S14: `[limits] memory_bytes`
+                    share_network: false,
                 };
                 let bin = paths.bin.clone();
                 let make_child: Arc<dyn Fn() -> Result<Child, String> + Send + Sync> =

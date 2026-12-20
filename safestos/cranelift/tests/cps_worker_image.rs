@@ -786,7 +786,14 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                 code.extend_from_slice(&[0xFF, 0xD0]); // call rax
                 code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08, 0xC3]); // add rsp, 8; ret
             } else {
+                // r12 holds the handle and r13 the out pointer: both are
+                // callee-saved, because the host calls clobber rcx (the old
+                // code kept the out pointer in rcx across CAP_STAT and read a
+                // clobbered pointer back on x86_64). Two pushes plus the
+                // extra 8-byte slot keep rsp 16-byte aligned at each call.
                 code.extend_from_slice(&[0x41, 0x54]); // push r12
+                code.extend_from_slice(&[0x41, 0x55]); // push r13
+                code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
                 code.extend_from_slice(&[0x49, 0x89, 0xFC]); // mov r12, rdi
                 code.extend_from_slice(&[0xBF]); // mov edi, imm32
                 code.extend_from_slice(&(out_cap as u32).to_le_bytes());
@@ -816,6 +823,8 @@ fn cap_verb_image(verb: &str, name: &[u8], data: &[u8], out_cap: usize) -> Strin
                     code.extend_from_slice(&[0x48, 0xC1, 0xE2, 0x20]); // shl rdx, 32
                     code.extend_from_slice(&[0x48, 0x09, 0xD0]); // or rax, rdx
                 }
+                code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+                code.extend_from_slice(&[0x41, 0x5D]); // pop r13
                 code.extend_from_slice(&[0x41, 0x5C]); // pop r12
                 code.extend_from_slice(&[0xC3]); // ret
             }
@@ -861,6 +870,7 @@ fn run_verb(root: &std::path::Path, args: &[&str], image: &str) -> (bool, String
     }
     let out = cmd
         .env_remove("AVM_CELL_BTI")
+        .env_remove("AVM_OS_SANDBOX_ACTIVE")
         .output()
         .expect("run cps_worker");
     (
@@ -1270,9 +1280,8 @@ fn net_unsupported_image(op: &[u8]) -> String {
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-#[test]
-fn a_guest_dials_writes_and_reads_through_the_host_network_capability() {
-    let root = scratch("cap-net-root");
+fn run_network_exchange(root_name: &str, extra: &[&str]) -> (bool, String, String) {
+    let root = scratch(root_name);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).expect("create the granted root");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
@@ -1326,31 +1335,53 @@ fn a_guest_dials_writes_and_reads_through_the_host_network_capability() {
     let read = format!("{CAP_NET_READ:#x}");
     let alloc = format!("{CAP_ALLOC:#x}");
     let shutdown = format!("{CAP_NET_SHUTDOWN:#x}");
-    let (ok, stdout, stderr) = run_verb(
-        &root,
-        &[
-            "--cap-net-endpoint",
-            &endpoint,
-            "--cap-net-range",
-            "127.0.0.1/32",
-            "--cap-net-dial",
-            &dial,
-            "--cap-net-write",
-            &write,
-            "--cap-net-shutdown",
-            &shutdown,
-            "--cap-net-read",
-            &read,
-            "--alloc",
-            &alloc,
-        ],
-        &image,
-    );
+    let mut args: Vec<&str> = vec![
+        "--cap-net-endpoint",
+        &endpoint,
+        "--cap-net-range",
+        "127.0.0.1/32",
+        "--cap-net-dial",
+        &dial,
+        "--cap-net-write",
+        &write,
+        "--cap-net-shutdown",
+        &shutdown,
+        "--cap-net-read",
+        &read,
+        "--alloc",
+        &alloc,
+    ];
+    args.extend_from_slice(extra);
+    let result = run_verb(&root, &args, &image);
     server.join().expect("server thread").expect("server side");
+    result
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn a_guest_dials_writes_and_reads_through_the_host_network_capability() {
+    let (ok, stdout, stderr) = run_network_exchange("cap-net-root", &[]);
     assert!(ok, "the network exchange failed: {stderr}");
     assert!(
         stdout.contains("x0=4"),
         "the guest did not read the 4-byte reply: {stdout:?}"
+    );
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn the_os_sandbox_option_keeps_a_granted_network_exchange_working() {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        eprintln!(
+            "SKIP (explained gap, not a pass): this host grants no unprivileged user namespace"
+        );
+        return;
+    }
+    let (ok, stdout, stderr) = run_network_exchange("cap-net-os-sandbox-root", &["--os-sandbox"]);
+    assert!(ok, "the OS-sandboxed network exchange failed: {stderr}");
+    assert!(
+        stdout.contains("x0=4") && stdout.contains("sandbox=os"),
+        "the confined guest did not read the 4-byte reply: {stdout:?}"
     );
 }
 

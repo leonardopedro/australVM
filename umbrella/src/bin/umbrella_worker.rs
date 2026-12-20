@@ -18,7 +18,7 @@
 // before the generation, because the generation's imports resolve against the
 // symbols the mapping publishes.
 //
-// usage: umbrella_worker --instance <u64> [--manifest <file>] \
+// usage: umbrella_worker --instance <u64> [--os-sandbox] [--manifest <file>] \
 //        [--adapter <cdylib>]… [--cps <file> --entry <name>]
 
 use std::ffi::{c_void, CStr};
@@ -43,6 +43,9 @@ struct Options {
     /// The admitted provider library. The exports to bind come from the project
     /// document's grants, not from a caller-supplied list.
     provider: Option<String>,
+    /// U26: re-exec this worker under the OS sandbox profile before loading
+    /// anything. The outer process only waits and propagates the child's exit.
+    os_sandbox: bool,
     /// Optional hypervisor launcher: re-exec this worker through it before
     /// mapping or compiling anything (`--vm-sandbox WRAPPER`).
     vm_sandbox: Option<String>,
@@ -57,6 +60,7 @@ fn parse_options() -> Result<Options, String> {
     let mut manifest = None;
     let mut project = None;
     let mut provider = None;
+    let mut os_sandbox = false;
     let mut vm_sandbox = None;
     while let Some(arg) = args.next() {
         let mut take = |what: &str| args.next().ok_or(format!("{what} needs a value"));
@@ -95,12 +99,13 @@ fn parse_options() -> Result<Options, String> {
             "--manifest" => manifest = Some(take("--manifest")?),
             "--project" => project = Some(take("--project")?),
             "--provider" => provider = Some(take("--provider")?),
+            "--os-sandbox" => os_sandbox = true,
             "--vm-sandbox" => vm_sandbox = Some(take("--vm-sandbox")?),
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
     let instance = instance.ok_or_else(|| {
-        "usage: umbrella_worker --instance <u64> [--manifest <file>] \
+        "usage: umbrella_worker --instance <u64> [--os-sandbox] [--manifest <file>] \
          [--project <document> [--provider <cdylib>]] \
          [--adapter <cdylib> [--adapter-exports <a,b,…>]]… \
          [--cps <file> --entry <name>] [--vm-sandbox <launcher>]"
@@ -118,8 +123,197 @@ fn parse_options() -> Result<Options, String> {
         manifest,
         project,
         provider,
+        os_sandbox,
         vm_sandbox,
     })
+}
+
+fn repeated(args: &[String], name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == format!("--{name}") && i + 1 < args.len() {
+            out.push(args[i + 1].clone());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn optional(args: &[String], name: &str) -> Option<String> {
+    repeated(args, name).into_iter().next()
+}
+
+fn push_dir(list: &mut Vec<std::path::PathBuf>, path: std::path::PathBuf) {
+    let resolved = std::fs::canonicalize(&path).unwrap_or(path);
+    if !list.contains(&resolved) {
+        list.push(resolved);
+    }
+}
+
+fn rights_may_write(rights: &str) -> Result<bool, String> {
+    use austral_cranelift_bridge::capstd_mod::caps::FsRights;
+    let parsed = FsRights::parse(rights).map_err(|e| format!("capability rights {rights:?}: {e}"))?;
+    Ok(parsed.contains(FsRights::WRITE)
+        || parsed.contains(FsRights::CREATE)
+        || parsed.contains(FsRights::DELETE)
+        || parsed.contains(FsRights::RENAME))
+}
+
+/// Build the defense-in-depth OS profile from the same arguments the worker
+/// will use. The project document's capability roots become the only writable
+/// directories that are not runtime files; network authority keeps the host
+/// namespace only when the document actually grants an endpoint list.
+fn os_sandbox_profile(
+    args: &[String],
+) -> Result<austral_cranelift_bridge::sandbox::SandboxProfile, String> {
+    let mut writable = Vec::new();
+    let mut readable = Vec::new();
+    for dir in [
+        "/lib",
+        "/lib64",
+        "/usr/lib",
+        "/usr/lib64",
+        "/bin",
+        "/usr/bin",
+        "/sbin",
+        "/usr/sbin",
+        "/etc",
+        "/nix/store",
+        "/run/current-system",
+        "/proc",
+        "/dev",
+    ] {
+        push_dir(&mut readable, std::path::PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(real) = std::fs::canonicalize(&exe) {
+            if let Some(parent) = real.parent() {
+                push_dir(&mut readable, parent.to_path_buf());
+            }
+        }
+    }
+    for name in ["cps", "manifest", "provider", "adapter"] {
+        for value in repeated(args, name) {
+            let path = std::path::Path::new(&value);
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    push_dir(&mut readable, parent.to_path_buf());
+                }
+            }
+        }
+    }
+    let mut share_network = false;
+    if let Some(path) = optional(args, "project") {
+        let path = std::path::Path::new(&path);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                push_dir(&mut readable, parent.to_path_buf());
+            }
+        }
+        let doc = umbrella::project::load(path)?;
+        let project_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        if let Some(caps) = &doc.capabilities {
+            let state_dir = if caps.state_dir.is_absolute() {
+                caps.state_dir.clone()
+            } else {
+                project_dir.join(&caps.state_dir)
+            };
+            let _ = std::fs::create_dir_all(&state_dir);
+            let state_rights = caps.state_rights()?;
+            let state_writes = state_rights.contains(
+                austral_cranelift_bridge::capstd_mod::caps::FsRights::WRITE,
+            ) || state_rights.contains(
+                austral_cranelift_bridge::capstd_mod::caps::FsRights::CREATE,
+            ) || state_rights.contains(
+                austral_cranelift_bridge::capstd_mod::caps::FsRights::DELETE,
+            ) || state_rights.contains(
+                austral_cranelift_bridge::capstd_mod::caps::FsRights::RENAME,
+            );
+            if state_writes {
+                push_dir(&mut writable, state_dir.clone());
+            } else {
+                push_dir(&mut readable, state_dir.clone());
+            }
+            for root in &caps.roots {
+                let root_path = state_dir.join(&root.path);
+                let _ = std::fs::create_dir_all(&root_path);
+                if rights_may_write(&root.rights)? {
+                    push_dir(&mut writable, root_path);
+                } else {
+                    push_dir(&mut readable, root_path);
+                }
+            }
+            if let Some(net) = &caps.network {
+                share_network = true;
+                for file in [&net.ca, &net.client_cert, &net.client_key]
+                    .into_iter()
+                    .flatten()
+                {
+                    let file = if file.is_absolute() {
+                        file.clone()
+                    } else {
+                        project_dir.join(file)
+                    };
+                    if let Some(parent) = file.parent() {
+                        push_dir(&mut readable, parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    Ok(austral_cranelift_bridge::sandbox::SandboxProfile {
+        writable_dirs: writable,
+        readable_dirs: readable,
+        memory_max_bytes: None,
+        share_network,
+    })
+}
+
+fn run_os_sandboxed(args: &[String]) -> Result<(), String> {
+    if !austral_cranelift_bridge::sandbox::supported() {
+        return Err(
+            "--os-sandbox needs unprivileged user namespaces with their capabilities and Landlock, which this host refuses"
+                .into(),
+        );
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("--os-sandbox cannot resolve the worker path: {e}"))?;
+    let mut profile = os_sandbox_profile(args)?;
+    // The worker maps borrowed provider descriptors through short-lived files
+    // under `std::env::temp_dir()`. Give it a private scratch directory the
+    // sandbox allows writing, and remove it when the child exits.
+    let scratch = std::env::temp_dir().join(format!(
+        "umbrella-worker-sandbox-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&scratch);
+    std::fs::create_dir_all(&scratch)
+        .map_err(|e| format!("cannot create sandbox scratch {}: {e}", scratch.display()))?;
+    push_dir(&mut profile.writable_dirs, scratch.clone());
+    push_dir(&mut profile.readable_dirs, scratch.clone());
+    let mut command = austral_cranelift_bridge::sandbox::sandboxed_command_with_io(&exe, &profile);
+    command.args(args);
+    command.env("AVM_UMBRELLA_WORKER_OS_SANDBOX_ACTIVE", "1");
+    command.env("TMPDIR", &scratch);
+    let status_result = command.status();
+    let _ = std::fs::remove_dir_all(&scratch);
+    let status = status_result
+        .map_err(|e| format!("cannot start the OS-sandboxed worker: {e}"))?;
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("the OS-sandboxed worker exited with status {code}")),
+        None => Err(format!(
+            "the OS-sandboxed worker was killed by signal {}",
+            status.signal().unwrap_or(0)
+        )),
+    }
 }
 
 /// Re-exec this worker through the operator-supplied hypervisor launcher,
@@ -268,6 +462,18 @@ fn main() {
             }
             return;
         }
+    }
+    let sandbox_active = std::env::var_os("AVM_UMBRELLA_WORKER_OS_SANDBOX_ACTIVE").is_some();
+    if options.os_sandbox && !sandbox_active {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Err(e) = run_os_sandboxed(&args) {
+            eprintln!("umbrella_worker: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if options.os_sandbox {
+        eprintln!("umbrella_worker: sandbox=os");
     }
     // Authority first: a manifest that cannot be installed is a failure before
     // anything is mapped or compiled.

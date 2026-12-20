@@ -6,7 +6,8 @@
 `EGISON_CERTIFIED_REWRITES=1` mode of `scripts/egison-conformance` (both modes
 agree on all conformance cases and all 34 frozen checksums). `EX5` adds
 `scripts/check-ultrafinitist-usmk` and `scripts/check-lfi-x86-diff` (out-of-process
-`ANTT_CORE_BIN`/`x86-run`, zero forbidden linkage; `[gap]` when the tool is absent).
+`ANTT_CORE_BIN`/`x86-run`, zero forbidden linkage; `[gap]` when the tool is absent),
+which `verify-invariants` runs as four `EX5:` checks (two selftests plus two probes).
 `EX4` packaging adds `scripts/egison-cell`: an `Egison.Rules.*` slice builds a signed
 `.avm` cell, passes `lfi-verify`, refuses a tampered signature, and runs inside
 `cps_worker --image` with `x0` equal to the CPS/JIT reference (`x0=217` for the
@@ -148,7 +149,7 @@ Grounded inspection of `` `../rattle/` `` (`3237c1496`, Apache-2.0, Copyright 20
 
 ## 3. Planned Execution Packets (`EX1`–`EX5`)
 
-All packets below are **planned (not yet implemented)** and carry mandatory negative controls before admission:
+All packets below are **implemented** (`EX1`–`EX5`, status at the top of this file) and each carries mandatory negative controls:
 
 1. **`EX1` — Opaque Declaration-Level `LiquidWhy3` Cache:**
    - *Files:* `lib/liquid/LiquidWhy3.ml`, `umbrella/src/cache.rs` (pattern alignment), `test/liquid/`.

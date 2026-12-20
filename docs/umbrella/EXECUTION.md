@@ -6346,9 +6346,52 @@ returns `entry=main x0=42` and `sandbox=os`; the same image passed as
 read still returns `x0=11` inside the sandbox); `cargo test --offline --test
 isolation` → **7 passed** (the new case runs the L7 handoff through
 `AUSTRALVM_CPS_WORKER_OS_SANDBOX=1`); `--lib -- sandbox::tests` → **3 passed**.
-**Limit:** the OS sandbox is opt-in; its empty network namespace has no
-reachable endpoint, so guest network verbs are unavailable under it;
-OS-sandbox wrapping of legacy native workers remains open.
+**Limit:** the OS sandbox is opt-in; without a network grant its empty network
+namespace has no reachable endpoint. Legacy native worker OS wrapping landed
+below (2026-12-19); the separate VM extension point landed for `cps_worker`
+(2026-12-19) and `umbrella_worker` (2026-12-20), with no VMM launcher shipped
+in this tree.
+
+## U26 — network grants inside the OS sandbox (2026-12-19)
+
+`SandboxProfile` now carries `share_network`. It defaults to `false` in
+`ecma.rs` (the empty network namespace stays the default), and
+`cps_worker --os-sandbox` sets it only when `--cap-net-endpoint` is present,
+so an explicit `NetPolicy` can reach its granted endpoint through the host
+network namespace while a worker with no grant still unshares `CLONE_NEWNET`.
+The `NetPolicy` checks remain the authority for every dial.
+
+Measured (2026-12-19, host aarch64): `cargo test --offline --test
+cps_worker_image` → **28 passed**, adding
+`the_os_sandbox_option_keeps_a_granted_network_exchange_working` (the guest
+dials loopback through the host capability, writes `ping`, half-closes and
+reads the 4-byte `pong` reply with `x0=4` and `sandbox=os`); `cargo test
+--offline --test isolation` → **7 passed**. **Limit:** this requires
+unprivileged user namespaces on the host; VM/hypervisor wrapping remains open.
+
+## U26 — OS sandbox wrapper for the legacy native worker (2026-12-19)
+
+`umbrella_worker --os-sandbox` re-execs the worker under the same
+`sandbox.rs` profile (user/network/IPC namespaces, `no_new_privs`, seccomp and
+Landlock) before authority parsing, mapping or compilation; the outer process
+waits and propagates the child's exit. The driver adds the flag when
+`AUSTRALVM_UMBRELLA_WORKER_OS_SANDBOX=1` is set. The profile allows reading the
+runtime, library and executable directories, the input file directories, and
+the project document's capability roots. Only capability roots whose rights
+include a mutating operation are writable. A private `TMPDIR` scratch directory
+is writable for temporary descriptor-mapping files and is removed when the
+worker exits. An explicit `--os-sandbox` on a host without unprivileged user
+namespaces refuses with `--os-sandbox needs unprivileged user namespaces`.
+The inner worker prints `sandbox=os` on stderr.
+
+Measured (2026-12-19, host aarch64): `cargo test --offline --manifest-path
+umbrella/Cargo.toml --test worker_ipc --test supervised` → **30 passed** in
+`supervised` (including `the_os_sandbox_env_wraps_the_supervised_worker` and
+a provider/capability project run under the sandbox) and **21 passed** in
+`worker_ipc` (including `the_os_sandbox_option_runs_the_worker_under_the_sandbox`).
+**Limit:** the wrapper is opt-in and needs unprivileged user namespaces; it
+was measured on this host only. The separate `--vm-sandbox` extension point is
+described below; no VMM launcher ships in this tree.
 
 **Probe fix (2026-12-20).** `sandbox::supported()` probed only
 `unshare(CLONE_NEWUSER)`, so a host that allows the unshare but refuses the
@@ -6390,14 +6433,14 @@ preserved and `AVM_VM_SANDBOX_ACTIVE=1`, strips the flag pair before
 forwarding, and exits 1 with a `--vm-sandbox` message when the launcher is
 missing or fails. The worker maps or compiles nothing before the re-exec.
 Measured on this host: `cargo test --offline -j 1 --manifest-path
-umbrella/Cargo.toml --test worker_ipc` → **22 passed** (the two new cases:
+umbrella/Cargo.toml --test worker_ipc` → **23 passed** (the OS-sandbox case plus the two VM cases:
 `the_vm_sandbox_option_refuses_when_the_wrapper_is_missing` and
 `the_vm_sandbox_option_runs_the_worker_through_the_wrapper`, where the wrapper
 sees `AVM_VM_SANDBOX_ACTIVE=1`, `--instance`, and no `--vm-sandbox` while the
 worker still answers `status`). `scripts/test-umbrella`'s
-`SUITE_UMBRELLA_WORKER_IPC` and `ASAN_UMBRELLA_WORKER_IPC` pins moved 20 → 22.
+`SUITE_UMBRELLA_WORKER_IPC` and `ASAN_UMBRELLA_WORKER_IPC` pins moved 20 → 23.
 **Limit:** still no shipped VMM launcher or guest image; OS-sandbox wrapping of
-`umbrella_worker` remains open.
+`umbrella_worker` is covered by the 2026-12-19 section above.
 
 ## U27 — native aarch64 runner in the nightly umbrella matrix (2026-12-19)
 
@@ -6425,6 +6468,134 @@ green.
 **Limit:** the workflow YAML was syntax-checked only; the hosted
 `ubuntu-24.04-arm` runner and its Nix cache build were not exercised here, and
 no `x86_64` lane result was measured.
+
+## Shared seams — EX1/EX2 Liquid cache and L3/L5 non-elision (2026-12-19)
+
+The prebuilt `./austral` was dated 2026-12-15 and predated `LiquidWhy3.ml`'s
+`EX1` cache code, so the first run of the new control failed with
+`unchanged declaration hits the cache: expected 1 prover call(s), got 2`. The
+compiler was rebuilt from the current tree with `NIX_REMOTE=daemon nix develop
+"git+file://$PWD#ocaml" -c dune build lib/ bin/` (the Makefile's
+`check-bridge-fresh` guard refused because the prebuilt bridge `.so` is older
+than a committed Rust source; no Rust source was changed here) and the binary
+was installed by the Makefile's atomic rename step.
+
+Measured (2026-12-19, host aarch64):
+
+- `bash scripts/check-liquid-cache` → **all 9 checks `[ok]`** (first build
+  proves and stores, unchanged declaration hits the cache, mutated contract /
+  `Liquid_Profile` / `trusted_edges.json` / prover version each invalidate the
+  key, emitted ledger accepted by `check-trusted-edges`, tampered ledger
+  refused), exit 0.
+- `AdjacentPair`/`AdjacentRunner` compiled with `--target-type=tc
+  --use-cps-jit --emit-cps-only --lfi-sandbox` in both modes → identical 8,759 B
+  CPS with 10 `__sandbox_load` and 1 `__sandbox_store` occurrences, with and
+  without `--egison-specialize` (**L3/L5 non-elision measured at CPS level**).
+- `umbrella/src/frontend.rs` has no `--egison-specialize` option, and
+  `safestos/{cranelift,adapter-rt,pkg}` manifests and lock files name no
+  Why3/Z3/CVC5/`antt` dependency.
+- `bash scripts/check-lockfiles` → **4/4 `[pass]`**; `python3
+  scripts/test-umbrella --census` → **59 required cases across 9 lanes —
+  pinned**; both exit 0.
+
+**Limit:** the non-elision measurement compares emitted CPS; the JIT
+`select_spectre_guard`/`csdb` lowering and `LFI-5001` audit are not separately
+instrumented in this run, and no hosted or `x86_64` result was measured.
+
+## U26/U30 — hosted-CI failures, sandbox probe, x86 stat codegen (2026-12-20)
+
+The hosted `CI` run `50528115191` on `5a1bf745d` and the `build-and-test-linux`
+and `jit-stack` jobs failed in four places that the local aarch64 host did not
+hit:
+
+- `a_guest_stats_a_file_through_the_host_capability` read the stat output
+  pointer from `rcx` after `CAP_STAT`. `rcx` is caller-saved in SysV, so the
+  host call clobbered it on x86_64. The emitted guest now saves the out pointer
+  in `r12`, a callee-saved register; the single push also leaves `rsp`
+  16-byte aligned at each call. The emitted stat code was disassembled with `objdump`
+  to check the registers and stack adjustment.
+- Three `the_os_sandbox_option_*` tests failed on `ubuntu-latest`. Ubuntu 24.04
+  (kept by the GitHub runner) allows `unshare(CLONE_NEWUSER)` under its AppArmor
+  restriction but denies the capabilities inside the new user namespace, so
+  `unshare(CLONE_NEWNET|CLONE_NEWIPC)` failed after `sandbox::supported()` had
+  said yes. `supported()` now probes the whole sequence in a forked child with
+  async-signal-safe calls only (setgroups deny, uid/gid maps, net+ipc
+  namespaces, `no_new_privs`, and creating and restricting with a Landlock ruleset with the handled
+  access bits). A restricted host is now an explained skip, and `--os-sandbox`
+  refuses with `LFI-7003`; the message names the namespace capabilities and
+  Landlock. `userns_ok`'s child uses no heap allocation or locks.
+- `residual unsafe inventory (U30)` named `umbrella/src/doctor.rs`;
+  `docs/umbrella/TROUBLESHOOTING.md` now lists its `libc::geteuid` ownership
+  site.
+- The avm-pkg census gate reported the log had 424 passed / 6 ignored / 0
+  failed over 22 binaries while the declared total was 417; the CI step name,
+  README banner and `PLAN_avm_pkg.md` §3 now say 424 passed / 6 ignored (measured
+  2026-12-19).
+
+`make lint` also found `clippy::collapsible_if` in `netstd_mod.rs` and
+formatting drift in `safestos/cranelift`; the nested check is collapsed and the
+workspace was formatted with the flake's `cargo fmt`.
+
+## U27 — hosted x86_64 lane result, arm64 bridge termination (observed 2026-12-20)
+
+The nightly `umbrella-fast-lanes` matrix in run `50525446713` (2026-12-19,
+commit `f31d8701b`) completed:
+
+- `ubuntu-latest` (x86_64): success. `make bridge` passed (step 8, 28m52s) and
+  the seven-lane step passed (step 9, 91m19s).
+- `ubuntu-24.04-arm` (aarch64): failure in `make bridge` (step 8, 30m47s,
+  `make[1]: *** [Makefile:154: bridge-build] Terminated` after the last crate's
+  warning), so the lane step was skipped. The job now sets `CARGO_JOBS=2` on the
+  arm64 runner so four bridge target crates are not linked at once; no hosted
+  run has confirmed that change yet.
+- The same job's seven-lane step includes `--lane isolated` (`ISO01`), and it
+  completed success on the `ubuntu-latest` leg (step 9), so the scheduled
+  isolated lane is observed green on hosted x86_64; the ARM leg stayed skipped.
+
+Measured locally (2026-12-20, host aarch64):
+
+- `cargo test --offline -j 2 --manifest-path safestos/cranelift/Cargo.toml
+  --test cps_worker_image` → **30 passed**, 0 failed; the sandbox tests still
+  run (the new probe returns true on this host).
+- `python3 scripts/check-umbrella-unsafe` → `[pass] ... all 9 file(s) ...`;
+  `--selftest` → **4 selftest check(s), all hold**.
+- `./scripts/avm-test-census declared` → **424 passed / 6 ignored / 0 failed**
+  across the three sites; exit 0.
+- `NIX_REMOTE=daemon make lint CARGO_JOBS=2` → clippy `-D warnings` and
+  `fmt --check` clean (`--- lint clean: ...`).
+- `cargo test --offline -j 2 --manifest-path umbrella/Cargo.toml --test
+  worker_ipc --test supervised` → `worker_ipc` **23 passed**, `supervised`
+  **30 passed**, 0 failed; both sandbox-wrapped worker tests still pass on this
+  host.
+- `qemu-x86_64` check of the x86_64 `stat` guest code (2026-12-20, Nix store
+  `qemu-11.1.2`): a no_std x86_64 harness mapped the exact bytes of
+  `cap_verb_image("stat", b"alpha.txt", b"", 16)` at `0x10000000` and stubs at
+  `CAP_ALLOC`/`CAP_STAT` that check argument registers and 16-byte stack
+  alignment, write size 10 / kind 2, and set `rcx = 0` after the call. The new
+  code returned `0x000000020000000a` with `r12`/`r13`/`rsp` intact (exit 0);
+  the old `rcx`-based image segfaulted (exit 139). This is emulated x86_64
+  codegen evidence, not a native x86_64 worker or full test-suite run.
+
+## avm-pkg workspace test count (measured 2026-12-20, host aarch64)
+
+`cargo test --offline -j 2 --manifest-path safestos/pkg/Cargo.toml --workspace
+--no-fail-fast` ran all 22 test binaries: **417 passed, 7 failed, 6 ignored**.
+The 7 failures are all hermetic-root tests (`avm-cli` 2, `avm-exec` 5) on this
+host: the hermetic root binds `/nix/store`, the program and `/bin/sh`, but this
+host's `/bin/sh` (`/usr/bin/bash`) and `/usr/bin/tar` need
+`/lib/ld-linux-aarch64.so.1`, so the child stops with "required file not found".
+The per-binary counts in `PLAN_avm_pkg.md` now read avm-cas 71, avm-cli 72,
+avm-exec 111, avm-manifest 46, avm-termux 9 (plus the unchanged 4/25/19/29/37/1)
+and sum to the CI total 424. This is a host limitation, not a change from this
+working tree; the CI run `50528115191` (Ubuntu runner) passed all 424.
+
+Re-measured the same workspace with the Nix store `bash` and `gnutar` bin
+directories first on `PATH` (so `host_shell()` resolves a store shell and
+tar inside `/nix/store`): **424 passed, 0 failed, 6 ignored**, exit 0, across
+the same 22 binaries. The earlier 7 failures came only from this host resolving
+`/usr/bin/sh` and `/usr/bin/tar`, whose loader `/lib/ld-linux-aarch64.so.1` is
+not bound in the hermetic root. The store-tool run matches the CI total and
+the per-binary counts in `PLAN_avm_pkg.md`.
 
 ## Nightly lane pin repair after the U25 doctor tests (2026-12-20)
 

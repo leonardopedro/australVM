@@ -336,10 +336,15 @@ fn os_sandbox_profile(
             }
         }
     }
+    // A worker with an explicitly granted network policy keeps the host
+    // network namespace; `NetPolicy` still gates every dial. Without a grant
+    // the empty network namespace stays in place.
+    let share_network = !repeated(args, "cap-net-endpoint").is_empty();
     Ok(austral_cranelift_bridge::sandbox::SandboxProfile {
         writable_dirs: writable,
         readable_dirs: readable,
         memory_max_bytes: None,
+        share_network,
     })
 }
 
@@ -382,7 +387,7 @@ fn run_vm_sandboxed(args: &[String], wrapper: &str) -> Result<(), String> {
 fn run_os_sandboxed(args: &[String]) -> Result<(), String> {
     if !austral_cranelift_bridge::sandbox::supported() {
         return Err(
-            "LFI-7003: --os-sandbox needs unprivileged user namespaces, which this host refuses"
+            "LFI-7003: --os-sandbox needs unprivileged user namespaces with their capabilities and Landlock, which this host refuses"
                 .into(),
         );
     }

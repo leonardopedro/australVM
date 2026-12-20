@@ -424,6 +424,7 @@ a row here):
 | Adapter binding (`adapters.rs`) | `dlopen`/`dlsym`, `transmute` to `extern "C"` fns, generation retire/drain calls | the symbol's descriptor declares its signature and the generation it belongs to; a retired generation is drained before a new table is visible |
 | Generated wrappers (`interface.rs` renders these) | the `unsafe extern "C"` blocks and `Box::from_raw` in the emitted Rust | the descriptor fixes scalar classes, buffer direction and length, and the handle destructor; a value is freed exactly once by the registry that minted it |
 | Bridge calls (`main.rs`, `umbrella_worker.rs`) | `cranelift_last_error`/`cranelift_free_string`, `safestos_load_auth_manifest` | the pointers are the bridge's own NUL-terminated/free pair and the manifest bytes live for the call |
+| Trust-store ownership (`doctor.rs`) | `libc::geteuid` | no preconditions, takes no pointer, and only compares the effective uid with the owner of a path that is already open or statted |
 
 The unsafe blocks in emitted wrapper source are text until the wrapper crate is
 compiled; `scripts/check-adapter-descriptors` pins the shape that text is

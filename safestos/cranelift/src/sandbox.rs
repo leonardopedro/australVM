@@ -38,6 +38,10 @@ pub struct SandboxProfile {
     pub readable_dirs: Vec<PathBuf>,
     /// Optional memory hard cap (bytes) applied via cgroup if a writable cgroup is available.
     pub memory_max_bytes: Option<u64>,
+    /// Keep the caller's network namespace instead of an empty one. Only set
+    /// when the caller already enforces its own network policy (`cps_worker`
+    /// with `--cap-net-endpoint`); every other user keeps the empty netns.
+    pub share_network: bool,
 }
 
 // Landlock access-right bits (linux/landlock.h). We use the subset valid for ABI >= 2.
@@ -100,7 +104,17 @@ fn deny_list() -> Vec<i64> {
     denied
 }
 
-/// Whether the kernel exposes the sandbox primitives (unprivileged user namespaces).
+/// Whether the host grants every primitive the sandbox needs: an unprivileged
+/// user namespace with a writable uid/gid map, network and IPC namespace
+/// creation with the capabilities that user namespace grants, `no_new_privs`,
+/// and Landlock.
+///
+/// `supported()` used to probe only `unshare(CLONE_NEWUSER)`. Ubuntu 24.04
+/// (including GitHub's `ubuntu-latest` runner) allows that call and then
+/// denies the capabilities inside the namespace through AppArmor, so the
+/// worker failed later at `unshare(CLONE_NEWNET)` while `supported()` still
+/// said yes. The probe now runs the same sequence as `setup_sandbox` and
+/// also checks that a Landlock ruleset can be created.
 pub fn supported() -> bool {
     userns_ok()
 }
@@ -212,10 +226,11 @@ pub fn sandboxed_command_with_io(program: &Path, profile: &SandboxProfile) -> Co
         |p: &PathBuf| -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) };
     let writable: Vec<PathBuf> = profile.writable_dirs.iter().map(resolve).collect();
     let readable: Vec<PathBuf> = profile.readable_dirs.iter().map(resolve).collect();
+    let share_network = profile.share_network;
 
     unsafe {
         cmd.pre_exec(move || {
-            setup_sandbox(&writable, &readable)?;
+            setup_sandbox(&writable, &readable, share_network)?;
             Ok(())
         });
     }
@@ -234,8 +249,13 @@ pub fn sandboxed_command(program: &Path, profile: &SandboxProfile) -> Command {
 }
 
 /// The confinement sequence, run in the forked child before `execve`:
-/// userns → uid/gid map → net+ipc ns → no_new_privs → seccomp → Landlock.
-unsafe fn setup_sandbox(writable: &[PathBuf], readable: &[PathBuf]) -> std::io::Result<()> {
+/// userns → uid/gid map → net (unless shared) + ipc ns → no_new_privs →
+/// seccomp → Landlock.
+unsafe fn setup_sandbox(
+    writable: &[PathBuf],
+    readable: &[PathBuf],
+    share_network: bool,
+) -> std::io::Result<()> {
     // Capture the caller's ids BEFORE unsharing — after CLONE_NEWUSER getuid()/getgid()
     // report the overflow id (65534), but the map must reference the parent-namespace ids.
     let uid = libc::getuid();
@@ -256,8 +276,14 @@ unsafe fn setup_sandbox(writable: &[PathBuf], readable: &[PathBuf]) -> std::io::
     write_map("/proc/self/uid_map", uid)?;
     write_map("/proc/self/gid_map", gid)?;
 
-    // 2. network + ipc namespaces (empty netns; no ambient sockets).
-    if libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) != 0 {
+    // 2. network + ipc namespaces (empty netns; no ambient sockets). A
+    // caller that already enforces its own policy may keep the host netns.
+    let namespaces = if share_network {
+        libc::CLONE_NEWIPC
+    } else {
+        libc::CLONE_NEWNET | libc::CLONE_NEWIPC
+    };
+    if libc::unshare(namespaces) != 0 {
         return Err(std::io::Error::last_os_error());
     }
 

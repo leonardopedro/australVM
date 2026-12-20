@@ -297,7 +297,7 @@ NIGHTLY = {
         "manifest": os.path.join(ROOT, "umbrella", "Cargo.toml"),
         "miri": False,
         "args": ["--no-default-features", "--test", "worker_ipc"],
-        "passed": 22,
+        "passed": 23,
         "asan_options": "detect_leaks=1:verbosity=1:handle_segv=0",
     },
 }
@@ -588,7 +588,7 @@ SUITES = {
     "SUITE_UMBRELLA_WORKER_IPC": (
         os.path.join(ROOT, "umbrella", "Cargo.toml"),
         ["--test", "worker_ipc"],
-        22,
+        23,
         False,
     ),
     # U23 driver wiring: the real `umbrella` binary runs a plain module's entry

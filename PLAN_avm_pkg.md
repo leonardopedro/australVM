@@ -208,11 +208,17 @@ Sprint 7's manifest/trait seams added 8 — see §9.2 and §9.3. Earlier runs:
 158 after Sprint 6, 142 on 2026-11-26 (avm-vmm had gained the `EINTR`
 retry test), 141 on 2026-11-21, 137 on 2026-11-18. Per test binary now
 (22 of them):
-avm-cas 70, avm-cli 70 (the `avm_pkg` binary), avm-exec 110 + its
-`avce_from_object` binary 4, avm-manifest 40, avm-eval 25, avm-virtio 19,
-avm-vmm 29, avm-termux 7, the ten `pack_*` suites 37, and the
+avm-cas 71, avm-cli 72 (the `avm_pkg` binary), avm-exec 111 + its
+`avce_from_object` binary 4, avm-manifest 46, avm-eval 25, avm-virtio 19,
+avm-vmm 29, avm-termux 9, the ten `pack_*` suites 37, and the
 `bootstrap_recipes` binary (1 passed, 1 ignored); `lfi_verify` and
 `termux2avm` run no tests yet and still report `ok`;
+(re-measured locally on Linux `aarch64` 2026-12-20 with the Nix store
+`bash`/`gnutar` first on `PATH`: **424 passed, 0 failed, 6 ignored**, matching
+CI and the per-binary counts above, which sum to 424. Without those store tools
+on `PATH` the same run read 417 passed / 7 failed: the hermetic root bound
+`/usr/bin/sh` and `/usr/bin/tar`, which need `/lib/ld-linux-aarch64.so.1`,
+not `/nix/store`, so the 7 hermetic-root tests failed on this host);
 the six ignored
 are the heavy/timing acceptances: hot-store ×4, the 5,000-node warm-eval,
 and the real-payload Bootstrap round trip, each exercised separately in
