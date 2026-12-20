@@ -1131,10 +1131,7 @@ impl ModuleHost {
                             }
                             None => Vec::new(),
                         };
-                        let client = match (
-                            &handle.manifest.net_cert,
-                            &handle.manifest.net_key,
-                        ) {
+                        let client = match (&handle.manifest.net_cert, &handle.manifest.net_key) {
                             (Some(cert_name), Some(key_name)) => {
                                 let cert_path = module_dir.join(cert_name);
                                 let cert_bytes = std::fs::read(&cert_path).map_err(|e| {
@@ -1151,7 +1148,8 @@ impl ModuleHost {
                                     )
                                 })?;
                                 Some(crate::netstd_mod::ClientIdentity::from_bytes(
-                                    &cert_bytes, &key_bytes,
+                                    &cert_bytes,
+                                    &key_bytes,
                                 )?)
                             }
                             (None, None) => None,

@@ -108,16 +108,42 @@ pub fn supported() -> bool {
 /// Probe unprivileged user-namespace support WITHOUT mutating the caller. `unshare(CLONE_NEWUSER)`
 /// puts the calling process into a fresh userns — calling it on a live process (e.g. a test
 /// binary) would strand the caller in an unmapped namespace. Probe inside a forked child instead:
-/// the child attempts the unshare and exits 0/1, the parent only reads the exit status. Only
-/// async-signal-safe calls are used between fork and _exit (unshare, _exit).
+/// the child runs the same sequence `setup_sandbox` needs (userns, uid/gid maps, net+ipc ns) and
+/// exits 0/1, the parent only reads the exit status. A host that allows the unshare but refuses
+/// the map write (e.g. a namespace-restricted CI runner) is therefore reported unsupported rather
+/// than letting the worker fail during spawn. Only async-signal-safe calls are used between fork
+/// and _exit (open, write, close, unshare, _exit); the map strings are formatted before the fork.
 fn userns_ok() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let uid_map = format!("0 {uid} 1\n");
+    let gid_map = format!("0 {gid} 1\n");
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return false;
     }
     if pid == 0 {
-        // Child: try the unshare and report via exit status.
-        let ok = unsafe { libc::unshare(libc::CLONE_NEWUSER) == 0 };
+        // Child: run the namespace/map sequence and report via exit status.
+        let ok = unsafe {
+            libc::unshare(libc::CLONE_NEWUSER) == 0
+                && {
+                    let fd = libc::open(
+                        c"/proc/self/setgroups".as_ptr(),
+                        libc::O_WRONLY | libc::O_CLOEXEC,
+                    );
+                    if fd >= 0 {
+                        let deny = b"deny";
+                        let _ = libc::write(fd, deny.as_ptr().cast(), deny.len());
+                        libc::close(fd);
+                    }
+                    true
+                }
+                && raw_map_write(c"/proc/self/uid_map".as_ptr(), uid_map.as_bytes())
+                && raw_map_write(c"/proc/self/gid_map".as_ptr(), gid_map.as_bytes())
+                && libc::unshare(libc::CLONE_NEWNET | libc::CLONE_NEWIPC) == 0
+                && libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && raw_landlock_ok()
+        };
         unsafe { libc::_exit(if ok { 0 } else { 1 }) };
     }
     let mut status = 0;
@@ -125,6 +151,34 @@ fn userns_ok() -> bool {
         libc::waitpid(pid, &mut status, 0);
     }
     libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+}
+
+/// Write one id map from the forked child; no allocation, only async-signal-safe calls.
+unsafe fn raw_map_write(path: *const std::os::raw::c_char, contents: &[u8]) -> bool {
+    let fd = libc::open(path, libc::O_WRONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return false;
+    }
+    let written = libc::write(fd, contents.as_ptr().cast(), contents.len());
+    libc::close(fd);
+    written == contents.len() as isize
+}
+
+/// Probe the Landlock primitives the sandbox needs from the forked child; no allocation.
+unsafe fn raw_landlock_ok() -> bool {
+    let handled: u64 = LANDLOCK_ACCESS_FS_ALL_READ | LANDLOCK_ACCESS_FS_ALL_WRITE;
+    let ruleset = libc::syscall(
+        libc::SYS_landlock_create_ruleset,
+        &handled as *const u64,
+        std::mem::size_of::<u64>(),
+        0,
+    ) as i32;
+    if ruleset < 0 {
+        return false;
+    }
+    let restricted = libc::syscall(libc::SYS_landlock_restrict_self, ruleset, 0);
+    libc::close(ruleset);
+    restricted == 0
 }
 /// Build a `Command` whose child runs `program` confined by `profile`, leaving the
 /// child's stdin/stdout/stderr inherited. The caller then spawns it as usual;
