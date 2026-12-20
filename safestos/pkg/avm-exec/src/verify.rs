@@ -508,14 +508,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                                     let start = base_offset + offset;
                                     tracked_slot_overlap(&state, start, start + access.bytes)
                                 }
-                                None => state
-                                    .stack
-                                    .iter()
-                                    .flatten()
-                                    .next()
-                                    .map(|&(stored_at, origin, copied_at)| {
-                                        (stored_at, origin, copied_at)
-                                    }),
+                                None => state.stack.iter().flatten().next().copied(),
                             };
                             if let Some((slot, origin, copied_at)) = overlapping {
                                 let why = named_register(origin as u32)
@@ -3681,6 +3674,254 @@ mod tests {
             ),
         ];
         for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A SIMD/FP load of a tracked slot would put the spilled address into
+    /// a vector register this pass does not follow, and a later `mov`/`fmov`
+    /// back into a general register could branch through it. Refuse the load
+    /// where the tracked slot overlaps. A SIMD store through a frame-derived
+    /// base overwrites only the slots its byte range covers, so an unrelated
+    /// spill stays attributed across it.
+    #[test]
+    fn a_vector_load_of_the_spilled_slot_is_refused() {
+        let refused_loads = [
+            (
+                "q load from sp",
+                // mov x5, x21; str x5, [sp, #16]; ldr q0, [sp, #16];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3DC0_07E0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "d load from sp",
+                // str x21, [sp, #16]; ldr d0, [sp, #16]; fmov x10, d0;
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xFD40_0BE0,
+                    0x9E66_000A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "q load through a frame base",
+                // mov x5, x21; str x5, [sp, #16]; add x9, sp, #16;
+                // ldr q0, [x9]; mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_43E9,
+                    0x3DC0_0120,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "unscaled q load",
+                // mov x5, x21; str x5, [sp, #16]; ldur q0, [sp, #16];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3CC1_03E0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "pre-index q load",
+                // mov x5, x21; str x5, [sp, #16]; ldr q0, [sp, #16]!;
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3CC1_0FE0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "zero-register-offset q load",
+                // str x21, [sp]; ldr q0, [sp, xzr]; mov x10, v0.d[0];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x3CFF_6BE0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "pair q load",
+                // mov x5, x21; str x5, [sp, #16]; ldp q0, q1, [sp, #16];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xAD40_87E0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "unaligned d load overlapping the slot",
+                // mov x5, x21; str x5, [sp, #16]; ldur d0, [sp, #12];
+                // fmov x10, d0; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xFC40_C3E0,
+                    0x9E66_000A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "ldapur q load",
+                // str x21, [sp, #16]; ldapur q0, [sp, #16];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x1DC1_0BE0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_loads {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a vector load must not read the spilled slot into a vector register"),
+                Err(refused) => refused,
+            };
+            assert!(
+                refused.contains("vector load") && refused.contains("copied from x21"),
+                "{label}: {refused}"
+            );
+        }
+
+        let kept_spill = [
+            (
+                "q store to another slot keeps the spill",
+                // mov x5, x21; str x5, [sp, #16]; str q0, [sp, #32];
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3D80_0BE0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "d store through a frame base keeps the spill",
+                // mov x5, x21; str x5, [sp, #24]; add x9, sp, #16;
+                // str d0, [x9]; ldr x10, [sp, #24]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0FE5,
+                    0x9100_43E9,
+                    0xFD00_0120,
+                    0xF940_0FEA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in kept_spill {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a SIMD store must not clear an unrelated tracked slot"),
+                Err(refused) => refused,
+            };
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted = [
+            (
+                "q load from another slot",
+                // mov x5, x21; str x5, [sp, #16]; ldr q0, [sp, #32];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3DC0_0BE0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "pair q load from another slot",
+                // mov x5, x21; str x5, [sp, #16]; ldp q0, q1, [sp, #64];
+                // mov x10, v0.d[0]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xAD42_07E0,
+                    0x4E08_3C0A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "q store overwrites its own slot",
+                // mov x5, x21; str x5, [sp, #16]; str q0, [sp, #16];
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x3D80_07E0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in admitted {
             let doc = avce(
                 "aarch64",
                 vec![AvceFn {

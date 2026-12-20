@@ -101,6 +101,10 @@ type walk = {
      `(name, bytes, first)`; flushed with the declaration's end because the
      arena owns them until the function returns. *)
   mutable allocs: (string * int * int) list;
+  (* EX6b strict mode: allocations whose byte size is not a static constant,
+     `(name, first)`. Charged by nothing today; a module that claims
+     `Liquid_Hw_Strict` refuses them instead of leaving them unbounded. *)
+  mutable dynamic_allocs: (string * int) list;
 }
 
 let new_walk ?(allocators = []) () =
@@ -115,6 +119,7 @@ let new_walk ?(allocators = []) () =
     tile_temps = Hashtbl.create 8;
     allocators;
     allocs = [];
+    dynamic_allocs = [];
   }
 
 (* The declaration's tiles, installed before its body is walked. A tile's
@@ -126,6 +131,7 @@ let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   Hashtbl.reset w.tiles;
   Hashtbl.reset w.tile_temps;
   w.allocs <- [];
+  w.dynamic_allocs <- [];
   let tiles = RegTile.tiles ~allocators body in
   List.iter
     (fun (tile: RegTile.tile) ->
@@ -175,14 +181,14 @@ let checked_product (a: int64) (b: int64) : int option =
     let bytes = Int64.mul a b in
     if bytes > Int64.of_int max_int then None else Some (Int64.to_int bytes)
 
-let allocation_bytes (w: walk) (e: mexpr) : int option =
+let allocation_bytes (allocators: RegTile.allocators) (e: mexpr) : int option =
   match e with
   | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" -> (
       match const_bytes size, const_bytes count with
       | Some s, Some c -> checked_product s c
       | _ -> None)
   | MGenericFuncall (id, [count], _rt) -> (
-      match List.assoc_opt id w.allocators, const_bytes count with
+      match List.assoc_opt id allocators, const_bytes count with
       | Some pointer_ty, Some c -> (
           match RegTile.element_of pointer_ty with
           | Some element ->
@@ -193,10 +199,24 @@ let allocation_bytes (w: walk) (e: mexpr) : int option =
       | _ -> None)
   | _ -> None
 
+(* EX6b strict mode: an allocation call whose size (or count) is not a
+   compile-time constant. It is the shape `allocateBuffer(count)` or
+   `allocateExact((count * 3) + 16)` takes, and it cannot be charged against a
+   declared capacity until the module bounds it. *)
+let allocation_is_dynamic (allocators: RegTile.allocators) (e: mexpr) : bool =
+  match e with
+  | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" ->
+      Option.is_none (const_bytes size) || Option.is_none (const_bytes count)
+  | MGenericFuncall (id, [count], _rt) when List.mem_assoc id allocators ->
+      Option.is_none (const_bytes count)
+  | _ -> false
+
 let charge_allocation (w: walk) ~(name: string) ~(first: int) (e: mexpr) : unit =
-  match allocation_bytes w e with
+  match allocation_bytes w.allocators e with
   | Some bytes -> w.allocs <- (name, bytes, first) :: w.allocs
-  | None -> ()
+  | None ->
+      if allocation_is_dynamic w.allocators e then
+        w.dynamic_allocs <- (name, first) :: w.dynamic_allocs
 
 let flush_allocations (w: walk) ~(last: int) : unit =
   List.iter
@@ -452,6 +472,519 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
         ("arena_bytes", `Int (w.nodes * arena_per_node));
         ("steps", `Int steps);
         ("depth", `Int depth) ])
+
+(* ── EX6b: cross-call peaks, host ceilings, strict dynamic sizes ─────────
+   The per-function walk above charges one module-wide placement stream. This
+   slice adds the interprocedural half `../Vx/docs/cross_call_capacity_implementation_plan.md`
+   describes: each function exports its own peak and the bytes still resident
+   at each call; the summaries fold bottom-up over the call graph (sequential
+   calls compose by max, bytes held across a call compose by +), an allocating
+   SCC refuses `E6028`, and a path over capacity refuses `E6027`. The host
+   profile's declared `step_max`/`stack_max` are charged against the plan's own
+   `steps`/`depth` (`E6047`), and a module that declares `Liquid_Hw_Strict`
+   refuses an allocation whose byte size is not a compile-time constant
+   (`E6048`) instead of leaving it uncharged. *)
+
+let alignment_up bytes granule =
+  if granule <= 1 then bytes
+  else
+    let rem = bytes mod granule in
+    if rem = 0 then bytes else bytes + (granule - rem)
+
+(* The module-wide dynamic-size allocations, named with the first statement
+   step that reaches them. `set_tiles` resets the per-declaration list, so the
+   list is collected after each declaration's walk. *)
+let dynamic_allocations (MonoModule (_, decls) : mono_module) : string list =
+  let allocators = RegTile.allocators_of_decls decls in
+  let w = new_walk ~allocators () in
+  let collect () =
+    let found = List.rev_map (fun (name, _step) -> name) w.dynamic_allocs in
+    w.dynamic_allocs <- [];
+    found
+  in
+  let out =
+    List.concat_map
+      (fun decl ->
+        match decl with
+        | MFunction (_, _, _, _, body) | MFunctionMonomorph (_, _, _, body)
+        | MMethodMonomorph (_, _, _, body) ->
+            set_tiles ~allocators w body;
+            ignore (walk_stmt w body);
+            collect ()
+        | MConstant (_, _, _, value) ->
+            w.dynamic_allocs <- [];
+            ignore (walk_expr w value);
+            collect ()
+        | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
+        | MForeignFunction _ | MConcreteInstance _ -> [])
+      decls
+  in
+  out
+
+let profile_member key (json: Yojson.Basic.t) =
+  match json with `Assoc fields -> List.assoc_opt key fields | _ -> None
+
+(* The `cpu_dram` capacity and granule from a machine profile's JSON. `None`
+   when the profile has no such space, so the cross-call fold only runs when
+   the SKU actually declares a bound. *)
+let machine_dram_limits (text: string) : (int * int) option =
+  try
+    let json = Yojson.Basic.from_string text in
+    match profile_member "spaces" json with
+    | Some (`List spaces) ->
+        List.find_map
+          (fun item ->
+            match item with
+            | `Assoc fields ->
+                let str key =
+                  match List.assoc_opt key fields with
+                  | Some (`String s) -> Some s
+                  | _ -> None
+                in
+                let positive key =
+                  match List.assoc_opt key fields with
+                  | Some (`Int n) when n > 0 -> Some n
+                  | _ -> None
+                in
+                (match str "space", positive "capacity" with
+                | Some "cpu_dram", Some capacity ->
+                    let granule = Option.value ~default:1 (positive "granule") in
+                    Some (capacity, granule)
+                | _ -> None)
+            | _ -> None)
+          spaces
+    | _ -> None
+  with _ -> None
+
+let host_ceilings (text: string) : int option * int option =
+  try
+    let json = Yojson.Basic.from_string text in
+    let nonneg key =
+      match profile_member key json with
+      | Some (`Int n) when n >= 0 -> Some n
+      | _ -> None
+    in
+    (nonneg "step_max", nonneg "stack_max")
+  with _ -> (None, None)
+
+type cap_summary = {
+  cs_name: string;
+  cs_self_peak: int;
+  cs_calls: (string * int) list;
+}
+
+type cap_walk = {
+  cw_allocators: RegTile.allocators;
+  cw_known: (string, unit) Hashtbl.t;
+  cw_decl_names: (decl_id, string) Hashtbl.t;
+  cw_tiles: (string, unit) Hashtbl.t;
+  cw_tile_temps: (string, unit) Hashtbl.t;
+  cw_granule: int;
+  mutable cw_live: int;
+  mutable cw_peak: int;
+  mutable cw_calls: (string * int) list;
+}
+
+let cap_charge (cw: cap_walk) (value: mexpr) : unit =
+  match allocation_bytes cw.cw_allocators value with
+  | Some bytes ->
+      let aligned = alignment_up bytes cw.cw_granule in
+      cw.cw_live <- cw.cw_live + aligned;
+      cw.cw_peak <- max cw.cw_peak cw.cw_live
+  | None -> ()
+
+let cap_record_call (cw: cap_walk) (name: string) : unit =
+  cw.cw_calls <- (name, cw.cw_live) :: cw.cw_calls
+
+let resolve_concrete_call (cw: cap_walk) (decl_id: decl_id) (q: qident) : string option =
+  match Hashtbl.find_opt cw.cw_decl_names decl_id with
+  | Some name -> Some name
+  | None ->
+      let name = ident_string (original_name q) in
+      if Hashtbl.mem cw.cw_known name then Some name else None
+
+let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
+  match s with
+  | MSkip -> ()
+  | MLet (_, _, body) -> cap_walk_stmt cw body
+  | MDestructure (_, value, body) ->
+      cap_walk_expr cw value;
+      cap_walk_stmt cw body
+  | MAssign (left, right) ->
+      cap_walk_expr cw left;
+      cap_walk_expr cw right
+  | MAssignVar (name, value) | MInitialAssign (name, value) ->
+      let key = ident_string (original_name name) in
+      if not (Hashtbl.mem cw.cw_tiles key || Hashtbl.mem cw.cw_tile_temps key) then
+        cap_charge cw value;
+      cap_walk_expr cw value
+  | MIf (condition, then_branch, else_branch) ->
+      cap_walk_expr cw condition;
+      cap_walk_stmt cw then_branch;
+      cap_walk_stmt cw else_branch
+  | MCase (scrutinee, whens, _) ->
+      cap_walk_expr cw scrutinee;
+      List.iter (fun (MTypedWhen (_, _, branch)) -> cap_walk_stmt cw branch) whens
+  | MWhile (condition, body) ->
+      cap_walk_expr cw condition;
+      cap_walk_stmt cw body
+  | MFor (_, from_value, to_value, body) ->
+      cap_walk_expr cw from_value;
+      cap_walk_expr cw to_value;
+      cap_walk_stmt cw body
+  | MBorrow { body; _ } -> cap_walk_stmt cw body
+  | MBlock (first, second) ->
+      cap_walk_stmt cw first;
+      cap_walk_stmt cw second
+  | MDiscarding value | MReturn value -> cap_walk_expr cw value
+  | MLetTmp (name, _ty, value) ->
+      let key = ident_string name in
+      if not (Hashtbl.mem cw.cw_tile_temps key) then cap_charge cw value;
+      cap_walk_expr cw value
+  | MAssignTmp (_, value) -> cap_walk_expr cw value
+
+and cap_walk_expr (cw: cap_walk) (e: mexpr) : unit =
+  match e with
+  | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
+  | MStringConstant _ | MConstVar _ | MParamVar _ | MLocalVar _ | MTemporary _
+  | MGenericFunVar _ | MConcreteFunVar _ | MSizeOf _ -> ()
+  | MConcreteFuncall (decl_id, q, args, _) ->
+      List.iter (cap_walk_expr cw) args;
+      (match resolve_concrete_call cw decl_id q with
+      | Some name -> cap_record_call cw name
+      | None -> ())
+  | MGenericFuncall (id, args, _) ->
+      List.iter (cap_walk_expr cw) args;
+      if not (List.mem_assoc id cw.cw_allocators) then begin
+        let name = mono_label id in
+        if Hashtbl.mem cw.cw_known name then cap_record_call cw name
+      end
+  | MConcreteMethodCall (_, q, args, _) ->
+      List.iter (cap_walk_expr cw) args;
+      let name = ident_string (original_name q) in
+      if Hashtbl.mem cw.cw_known name then cap_record_call cw name
+  | MGenericMethodCall (_, id, args, _) ->
+      List.iter (cap_walk_expr cw) args;
+      let name = mono_label id in
+      if Hashtbl.mem cw.cw_known name then cap_record_call cw name
+  | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+      List.iter (cap_walk_expr cw) args
+  | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _)
+  | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
+      cap_walk_expr cw inner
+  | MComparison (_, left, right) | MConjunction (left, right)
+  | MDisjunction (left, right) | MArrayIndex (left, right, _)
+  | MSpanIndex (left, right, _) ->
+      cap_walk_expr cw left;
+      cap_walk_expr cw right
+  | MIfExpression (condition, then_value, else_value) ->
+      cap_walk_expr cw condition;
+      cap_walk_expr cw then_value;
+      cap_walk_expr cw else_value
+  | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
+      List.iter (fun (_, field) -> cap_walk_expr cw field) fields
+
+let call_summaries ~granule (MonoModule (_, decls) : mono_module) : cap_summary list =
+  let allocators = RegTile.allocators_of_decls decls in
+  let known = Hashtbl.create 16 in
+  let decl_names = Hashtbl.create 16 in
+  List.iter
+    (function
+      | MFunction (id, name, _, _, _) ->
+          let label = ident_string name in
+          Hashtbl.replace known label ();
+          Hashtbl.replace decl_names id label
+      | MFunctionMonomorph (id, _, _, _) | MMethodMonomorph (id, _, _, _) ->
+          Hashtbl.replace known (mono_label id) ()
+      | _ -> ())
+    decls;
+  let bodies =
+    List.filter_map
+      (function
+        | MFunction (_, name, _, _, body) -> Some (ident_string name, body)
+        | MFunctionMonomorph (id, _, _, body) -> Some (mono_label id, body)
+        | MMethodMonomorph (id, _, _, body) -> Some (mono_label id, body)
+        | _ -> None)
+      decls
+  in
+  List.map
+    (fun (name, body) ->
+      let cw =
+        { cw_allocators = allocators;
+          cw_known = known;
+          cw_decl_names = decl_names;
+          cw_tiles = Hashtbl.create 8;
+          cw_tile_temps = Hashtbl.create 8;
+          cw_granule = granule;
+          cw_live = 0;
+          cw_peak = 0;
+          cw_calls = [] }
+      in
+      let tiles = RegTile.tiles ~allocators body in
+      List.iter
+        (fun (tile: RegTile.tile) ->
+          if tile.RegTile.t_name <> "" then
+            Hashtbl.replace cw.cw_tiles tile.RegTile.t_name ();
+          if tile.RegTile.t_tmp <> "" then
+            Hashtbl.replace cw.cw_tile_temps tile.RegTile.t_tmp ())
+        tiles;
+      cap_walk_stmt cw body;
+      { cs_name = name;
+        cs_self_peak = cw.cw_peak;
+        cs_calls = List.rev cw.cw_calls })
+    bodies
+
+let tarjan_sccs (count: int) (edges: (int * int) list array) : int list list =
+  let index = Array.make count (-1) in
+  let low = Array.make count 0 in
+  let onstack = Array.make count false in
+  let stack = ref [] in
+  let next = ref 0 in
+  let out = ref [] in
+  let rec strong v =
+    index.(v) <- !next;
+    low.(v) <- !next;
+    incr next;
+    stack := v :: !stack;
+    onstack.(v) <- true;
+    List.iter
+      (fun (w, _) ->
+        if index.(w) = -1 then begin
+          strong w;
+          low.(v) <- min low.(v) low.(w)
+        end
+        else if onstack.(w) then low.(v) <- min low.(v) index.(w))
+      edges.(v);
+    if low.(v) = index.(v) then begin
+      let comp = ref [] in
+      let more = ref true in
+      while !more do
+        match !stack with
+        | w :: rest ->
+            stack := rest;
+            onstack.(w) <- false;
+            comp := w :: !comp;
+            if w = v then more := false
+        | [] -> more := false
+      done;
+      out := !comp :: !out
+    end
+  in
+  for v = 0 to count - 1 do
+    if index.(v) = -1 then strong v
+  done;
+  List.rev !out
+
+let fold_cross_call ~capacity ~space (summaries: cap_summary list) : refusal list =
+  let index = Hashtbl.create 16 in
+  let nodes_rev = ref [] in
+  List.iter
+    (fun summary ->
+      if not (Hashtbl.mem index summary.cs_name) then begin
+        Hashtbl.add index summary.cs_name (List.length !nodes_rev);
+        nodes_rev := summary :: !nodes_rev
+      end)
+    summaries;
+  let nodes = Array.of_list (List.rev !nodes_rev) in
+  let count = Array.length nodes in
+  if count = 0 then []
+  else begin
+    let edges = Array.make count [] in
+    Array.iteri
+      (fun i node ->
+        let per_callee = Hashtbl.create 4 in
+        List.iter
+          (fun (callee, live) ->
+            match Hashtbl.find_opt index callee with
+            | Some j -> (
+                match Hashtbl.find_opt per_callee j with
+                | Some old when old >= live -> ()
+                | _ -> Hashtbl.replace per_callee j live)
+            | None -> ())
+          node.cs_calls;
+        edges.(i) <-
+          Hashtbl.fold (fun j live acc -> (j, live) :: acc) per_callee [])
+      nodes;
+    let total = Array.make count 0 in
+    let peak_edge = Array.make count None in
+    let reported = Array.make count false in
+    Array.iteri
+      (fun i node -> if node.cs_self_peak > capacity then reported.(i) <- true)
+      nodes;
+    let refusals = ref [] in
+    List.iter
+      (fun scc ->
+        let in_scc i = List.mem i scc in
+        let cyclic =
+          List.length scc > 1
+          || List.exists
+               (fun i -> List.exists (fun (j, _) -> j = i) edges.(i))
+               scc
+        in
+        let per_activation =
+          List.fold_left
+            (fun peak i -> max peak nodes.(i).cs_self_peak)
+            0 scc
+        in
+        List.iter
+          (fun i ->
+            let best = ref nodes.(i).cs_self_peak in
+            let best_edge = ref None in
+            List.iter
+              (fun (j, live) ->
+                if not (in_scc j) then begin
+                  let reach = live + total.(j) in
+                  if reach > !best then begin
+                    best := reach;
+                    best_edge := Some (j, live)
+                  end
+                end)
+              edges.(i);
+            total.(i) <- !best;
+            peak_edge.(i) <- !best_edge)
+          scc;
+        if cyclic && per_activation > 0 then begin
+          let names =
+            List.map (fun i -> nodes.(i).cs_name) scc |> List.sort String.compare
+          in
+          let cycle =
+            match names with
+            | [one] -> Printf.sprintf "'%s' calls itself" one
+            | _ ->
+                Printf.sprintf "the cycle '%s' recurses"
+                  (String.concat " -> " names)
+          in
+          let what =
+            Printf.sprintf
+              "%s and places up to %d bytes in memory space '%s' per activation; \
+               the recursion depth is not known at compile time, so its working \
+               set is unbounded"
+              cycle per_activation space
+          in
+          refusals := { r_code = "E6028"; r_what = what } :: !refusals;
+          List.iter (fun i -> reported.(i) <- true) scc
+        end
+        else
+          List.iter
+            (fun i ->
+              if total.(i) > capacity && nodes.(i).cs_self_peak <= capacity
+                 && not reported.(i)
+              then begin
+                let path_rev = ref [i] in
+                let hops_rev = ref [] in
+                let cur = ref i in
+                let more = ref true in
+                let already = ref false in
+                while !more do
+                  match peak_edge.(!cur) with
+                  | Some (next, live) ->
+                      if reported.(next) then already := true;
+                      hops_rev := (!cur, live) :: !hops_rev;
+                      path_rev := next :: !path_rev;
+                      cur := next
+                  | None -> more := false
+                done;
+                (if not !already then begin
+                   let path =
+                     List.rev_map (fun idx -> nodes.(idx).cs_name) !path_rev
+                   in
+                   let terminal = !cur in
+                   let held =
+                     List.rev_map
+                       (fun (idx, live) ->
+                         Printf.sprintf "'%s' holds %d bytes across its call"
+                           nodes.(idx).cs_name live)
+                       !hops_rev
+                     @ [ Printf.sprintf "'%s' itself peaks at %d bytes"
+                           nodes.(terminal).cs_name
+                           nodes.(terminal).cs_self_peak ]
+                   in
+                   let what =
+                     Printf.sprintf
+                       "the working set along call path '%s' in memory space '%s' \
+                        peaks at %d bytes, over its %d byte capacity: %s"
+                       (String.concat " -> " path)
+                       space total.(i) capacity (String.concat ", " held)
+                   in
+                   refusals := { r_code = "E6027"; r_what = what } :: !refusals
+                 end);
+                List.iter (fun idx -> if in_scc idx then reported.(idx) <- true) scc
+              end)
+            scc)
+      (tarjan_sccs count edges);
+    List.rev !refusals
+  end
+
+let strict_requested (pragmas: pragma list) : bool =
+  List.exists
+    (function
+      | LiquidPragma (kind, value)
+        when String.lowercase_ascii (String.trim kind) = "hw_strict"
+             && String.trim value = "" -> true
+      | _ -> false)
+    pragmas
+
+let precheck_refusals ~(plan: string) ~(mono: mono_module)
+    ~(machine_json: string option) ~(host_json: string option)
+    ~(strict: bool) : refusal list =
+  let plan_json = try Some (Yojson.Basic.from_string plan) with _ -> None in
+  let plan_int key =
+    match plan_json with
+    | Some json -> (
+        match profile_member key json with Some (`Int n) -> n | _ -> 0)
+    | None -> 0
+  in
+  let refusals = ref [] in
+  (match host_json with
+  | Some text ->
+      let step_max, stack_max = host_ceilings text in
+      let steps = plan_int "steps" and depth = plan_int "depth" in
+      (match step_max with
+      | Some budget when steps > budget ->
+          refusals :=
+            { r_code = "E6047";
+              r_what =
+                Printf.sprintf
+                  "the gate's own walk took %d step(s), over the host profile's \
+                   StepMax of %d"
+                  steps budget }
+            :: !refusals
+      | _ -> ());
+      (match stack_max with
+      | Some budget when depth > budget ->
+          refusals :=
+            { r_code = "E6047";
+              r_what =
+                Printf.sprintf
+                  "the deepest declaration is %d deep, over the host profile's \
+                   StackMax of %d"
+                  depth budget }
+            :: !refusals
+      | _ -> ())
+  | None -> ());
+  (if strict then
+     let dynamic = dynamic_allocations mono in
+     if dynamic <> [] then
+       refusals :=
+         { r_code = "E6048";
+           r_what =
+             Printf.sprintf
+               "`Liquid_Hw_Strict` refuses dynamic-size allocation(s) (%s): a \
+                capacity check needs a statically known byte size or a bounded \
+                capacity contract"
+               (String.concat ", " dynamic) }
+         :: !refusals);
+  (match machine_json with
+  | Some text -> (
+      match machine_dram_limits text with
+      | Some (capacity, granule) ->
+          let summaries = call_summaries ~granule mono in
+          List.iter
+            (fun refusal -> refusals := refusal :: !refusals)
+            (List.rev (fold_cross_call ~capacity ~space:"cpu_dram" summaries))
+      | None -> ())
+  | None -> ());
+  List.rev !refusals
 
 (* ── UL5's refinement rows ─────────────────────────────────────────────────
    `docs/UL5_REFINEMENT.md` §8 says the relation reaches MM0 as a *ledger*: one
@@ -921,8 +1454,15 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
       | None -> env_profile "AUSTRAL_HW_MACHINE" "AUSTRAL_HW_MACHINE"
     in
     let host_profile = env_profile "AUSTRAL_HW_HOST" "AUSTRAL_HW_HOST" in
+    let plan = plan_json ~lane mono in
+    let machine_json = Option.map (fun p -> p.pe_json) machine_profile in
+    let host_json = Option.map (fun p -> p.pe_json) host_profile in
+    let extra_refusals =
+      precheck_refusals ~plan ~mono ~machine_json ~host_json
+        ~strict:(strict_requested pragmas)
+    in
     let answer () =
-      CamlCompiler_rust_bridge.hardware_gate (plan_json ~lane mono) outdir
+      CamlCompiler_rust_bridge.hardware_gate plan outdir
     in
     let answer =
       match module_machine with
@@ -933,10 +1473,23 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
     | None -> None
     | Some json -> (
         try
-          Some
-            (verify_certificate
-               (verdict_of_json ?machine_profile ?host_profile
-                  (Yojson.Basic.from_string json)))
+          let verdict =
+            verify_certificate
+              (verdict_of_json ?machine_profile ?host_profile
+                 (Yojson.Basic.from_string json))
+          in
+          let verdict =
+            if extra_refusals = [] then verdict
+            else
+              { verdict with
+                v_admitted = false;
+                v_refusals = verdict.v_refusals @ extra_refusals;
+                v_sha256 = None;
+                v_dimacs = None;
+                v_lrat = None;
+                v_lrat_checked = None }
+          in
+          Some verdict
         with _ -> None)
 
 (** The refusal text a compiler can print: the codes and what each one refused. *)

@@ -333,7 +333,7 @@ let make_pragma name args =
               liquid_with_contract ()
            | "Family" | "Indexed" | "Eq" | "Assume" | "Law" | "Rule" ->
               liquid_with_index ()
-           | "Measure" | "Fold" | "Descent" ->
+           | "Measure" | "Fold" | "Descent" | "Hw_Strict" ->
               liquid_marker ()
            | "Profile" ->
               liquid_with_profile "Lane"

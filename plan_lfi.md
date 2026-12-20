@@ -562,7 +562,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed load forms (`ldrsb`/`ldrsh`/`ldrsw`, unscaled, pre/post-index, unprivileged and register offset) in the copy pass | done in this revision (§L4) |
-| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-20: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores and direct spills alias tracked slots); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-20: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores, direct spills, and SIMD/FP scalar/pair/unprivileged loads refused on tracked slots with slot-limited stores); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
 | device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
@@ -2744,11 +2744,22 @@ Done (elevated, 2026-12-05):
   admitted, 153 refused)** (no selftest fixture changed). The shape pin in
   `scripts/verify-invariants` now names the ten new cases and the five new
   effect arms (`LoadFrame`, `AdjustFrame`, `LoadFrameWriteback`, `StoreFrame`,
-  `LoadPairFrame`). **What still stays the general gap:** an address computed by
-  arithmetic the pass does not follow (a nonzero register offset, an arbitrary
-  base, or a value loaded from the cell's own data) can still name a slot or a
-  branch target without attribution; closing that needs the full memory model
-  or cell-format guarantee named below.
+  `LoadPairFrame`).
+  The SIMD/FP scalar, pair and unprivileged load/store classes now use
+  `Effect::VectorMemory`: a load that overlaps a tracked slot is refused before
+  a later `mov`/`fmov` into a general register could branch through it, a
+  store through a frame-derived base clears only the tracked slots its byte
+  range covers (an unrelated spill survives), and the real write-back of the
+  indexed and pair forms is followed instead of clearing the base. Measured:
+  `cargo test --offline -p avm-exec --lib` → **123 passed** (one new case,
+  `a_vector_load_of_the_spilled_slot_is_refused`, with nine refused loads, two
+  kept-spill stores and three admitted controls), and
+  `./target/debug/lfi-verify --selftest` → **211 case(s) held (58 admitted,
+  153 refused)** (no selftest fixture changed). **What still stays the general
+  gap:** an address computed by arithmetic the pass does not follow (a nonzero
+  register offset, an arbitrary base, or a value loaded from the cell's own
+  data) can still name a slot or a branch target without attribution; closing
+  that needs the full memory model or cell-format guarantee named below.
 Blocked:
 - **HARD STOP RULE (2026-12-19):** Exotic ARMv8.5–v9.4 opcode-by-opcode
   decoding (SME/SME2/ZT0/SVE/MTE/MOPs/etc.) is **CLOSED / FROZEN at 211
@@ -2767,9 +2778,11 @@ Blocked:
   registers cannot reach memory by a store it can name or by a GPR-to-vector or
   GPR-to-ZT0 move it names. What is
   left is the general case: a value the pass never attributed (loaded from
-  the cell's own data), a store form the decode does not name (the SIMD/FP
-  and SVE loads and stores, including the advanced SIMD structure forms, are
-  decoded as writing no general-purpose register,
+  the cell's own data), a store form the decode does not name (the remaining
+  SIMD/FP and SVE memory forms, including the advanced SIMD structure forms
+  and SVE loads/stores, are still decoded as writing no general-purpose
+  register, while the scalar, pair and unprivileged SIMD/FP loads and stores
+  are followed by the memory model since 2026-12-20,
   the non-memory SVE scalar forms are decoded as writing bits 4:0 or
   copying a zero-immediate address source, the non-memory SVE vector and
   predicate forms are decoded as writing no general-purpose register, the
@@ -2835,7 +2848,9 @@ Blocked:
   2026-12-20 the pass follows `sp`-derived base registers, 64-bit pair loads
   and zero-register-offset loads, so copying `sp` into a register, adding or
   subtracting an immediate, or indexing by `xzr` no longer launders a spilled
-  address; addresses computed in any other way remain the stated gap.
+  address; SIMD/FP scalar, pair and unprivileged loads that overlap a tracked
+  slot are refused and their stores clear only the slots they cover; addresses
+  computed in any other way remain the stated gap.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own

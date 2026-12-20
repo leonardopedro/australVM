@@ -538,6 +538,10 @@ let gate_probe_in_child ?machine ?host ~pragmas mono =
                 Printf.fprintf oc "%s_name=%s\n%s_sha256=%s\n%s_provenance=%s\n"
                   label p.pe_name label p.pe_sha256 label p.pe_provenance
           in
+          List.iter
+            (fun (r: HardwareBoundsGate.refusal) ->
+              Printf.fprintf oc "refusal=%s %s\n" r.r_code r.r_what)
+            v.HardwareBoundsGate.v_refusals;
           profile "machine_profile" v.HardwareBoundsGate.v_machine_profile;
           profile "host_profile" v.HardwareBoundsGate.v_host_profile);
       close_out oc;
@@ -667,6 +671,111 @@ let test_an_explicit_host_profile_is_recorded _ =
     (contains out ("host_profile_sha256=" ^ sha256_of host));
   assert_bool ("the verdict did not carry host provenance: " ^ out)
     (contains out "host_profile_provenance={\"kind\":\"spec\"")
+
+(* EX6b: cross-call peaks. Each function fits the 48-byte space by itself
+   (32-byte allocation), but the caller holds its 32 bytes across the call and
+   the callee's own peak is another 32: the folded path is 64 > 48 (E6027). *)
+let cross_call_bodies =
+  [ "function callee(): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        return peek(t);\n\
+      end;";
+    "function caller(): Float64 is\n\
+     \        var u: Address[Float64] := allocateBuffer(4);\n\
+     \        u[0] := 2.5;\n\
+     \        return peek(u) + callee();\n\
+      end;" ]
+
+let test_a_cross_call_peak_is_refused _ =
+  let mono = allocation_fixture ~bodies:cross_call_bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 60) ~pragmas mono in
+  assert_bool ("the cross-call peak was not refused as E6027 (got " ^ codes ^ ")")
+    (contains codes "E6027");
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 60) ~pragmas mono
+  in
+  assert_bool ("the refusal did not name the call path: " ^ out)
+    (contains out "caller -> callee");
+  assert_bool ("per-function admission failed first: " ^ out)
+    (not (contains out "E6010"))
+
+let test_sequential_calls_compose_by_max _ =
+  let bodies =
+    cross_call_bodies
+    @ [ "function wrap(): Float64 is\n\
+         \        return callee() + callee();\n\
+          end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono in
+  assert_equal "admitted" codes
+
+(* EX6b: an allocating recursion cycle is unbounded (E6028). *)
+let test_allocating_recursion_is_refused _ =
+  let body =
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        if n > 0 then\n\
+     \            return peek(t) + spin(n - 1);\n\
+     \        end if;\n\
+     \        return peek(t);\n\
+      end;"
+  in
+  let mono = allocation_fixture ~bodies:[ body ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono in
+  assert_bool ("the allocating recursion was not refused as E6028: " ^ out)
+    (contains out "codes=E6028");
+  assert_bool ("the recursion refusal did not name the cycle: " ^ out)
+    (contains out "'spin' calls itself")
+
+(* EX6b strict mode: `Liquid_Hw_Strict` refuses an allocation whose size is not
+   a compile-time constant, while the same module without the pragma is still
+   admitted (the existing uncharged-dynamic behaviour is the control). *)
+let dynamic_allocation_body =
+  "function dyn(n: Index): Float64 is\n\
+   \        var t: Address[Float64] := allocateBuffer(n);\n\
+   \        t[0] := 1.5;\n\
+   \        return peek(t);\n\
+    end;"
+
+let test_strict_mode_refuses_dynamic_allocations _ =
+  let mono, all_pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ dynamic_allocation_body ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas:all_pragmas mono
+  in
+  assert_bool ("the dynamic allocation was not refused as E6048: " ^ out)
+    (contains out "codes=E6048");
+  assert_bool ("the strict refusal did not name the allocation: " ^ out)
+    (contains out "alloc t");
+  let control = gate_in_child ~machine:(tiny_machine_profile 256) ~pragmas:[] mono in
+  assert_equal "admitted" control
+
+(* EX6b: explicit host `step_max`/`stack_max` ceilings refuse the gate's own
+   `steps`/`depth` figures (E6047). *)
+let test_host_ceilings_refuse_the_walk_and_depth _ =
+  let host =
+    {|{"name":"host_tight","compiler_arena":4096,"stack_max":1,"step_max":1,"provenance":{"kind":"spec","source":"EX6 tight fixture"}}|}
+  in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out = gate_probe_in_child ~host ~pragmas mono in
+  assert_bool ("the host step ceiling was not refused as E6047: " ^ out)
+    (contains out "codes=E6047");
+  assert_bool ("the step ceiling refusal did not name StepMax: " ^ out)
+    (contains out "StepMax");
+  assert_bool ("the stack ceiling refusal did not name StackMax: " ^ out)
+    (contains out "StackMax")
 
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
@@ -1317,6 +1426,16 @@ let suite =
         >:: test_an_unreadable_module_sku_is_refused;
       "an explicit host profile is recorded with its digest"
         >:: test_an_explicit_host_profile_is_recorded;
+      "a cross-call peak is refused as E6027"
+        >:: test_a_cross_call_peak_is_refused;
+      "sequential calls compose by max"
+        >:: test_sequential_calls_compose_by_max;
+      "an allocating recursion is refused as E6028"
+        >:: test_allocating_recursion_is_refused;
+      "strict mode refuses dynamic-size allocations"
+        >:: test_strict_mode_refuses_dynamic_allocations;
+      "host StepMax and StackMax refuse the walk and depth"
+        >:: test_host_ceilings_refuse_the_walk_and_depth;
       "the refinement rows report the tile's spans and the pass's three bounds"
       >:: test_the_refinement_rows_report_the_tile;
       "a host with no StepMax or StackMax gets no bound stated"

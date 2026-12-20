@@ -5153,12 +5153,14 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn an_indexed_base_update_names_the_next_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_zero_register_offset_load_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn an_exclusive_or_ordered_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_vector_load_of_the_spilled_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_through_a_frame_base_touches_only_its_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_frame_base_does_not_attribute_another_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::LoadPairFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::LoadFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::LoadFrameWriteback {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::StoreFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::VectorMemory {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::AdjustFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
