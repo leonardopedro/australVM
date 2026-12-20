@@ -5,7 +5,7 @@
 emitted obligations, active pragmas/`Liquid_Profile`, `mm0/trusted_edges.json`
 digest and Why3/alt-ergo versions); `EX2` emits `<module>.verdict.axioms` and
 `scripts/check-trusted-edges` verifies it (`ledger` mode plus selftest cases).
-`scripts/check-liquid-cache` is the ex1/ex2 negative control. `EX3`'s forgery
+`scripts/check-liquid-cache` is the ex1/ex2 negative control, and `verify-invariants` runs it as the `EX1:` check (a missing `./austral` is an explained gap). `EX3`'s forgery
 controls are `test/LiquidVCTest.ml` (`test_gram_witness_recheck_refuses_a_forgery`)
 and `test/lrat_bv_check/LratBvCheckTest.ml` (`test_a_tampered_cnf_is_rejected`).
 This document was the planned architecture & adaptation roadmap (2026-12-19). This document

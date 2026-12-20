@@ -5911,6 +5911,15 @@ check_py "UL5: trusted_edges.json names the pass-emission edge, paths present" \
     python3 "$repo_root/scripts/check-trusted-edges"
 check_py "UL5: trusted_edges.json's gate refuses a wrong edge (selftest)" \
     python3 "$repo_root/scripts/check-trusted-edges" selftest
+# EX1 (`extended.md`) is a cache whose whole point is that a hit is safe, so the
+# claim that needs measuring is the *invalidation*: every input the key names has
+# to force a new prover call, and an unchanged declaration has to hit. The control
+# compiles six times with a fake prover and counts the invocations, then reads the
+# emitted `verdict.axioms` ledger back through `check-trusted-edges` — accepted as
+# written, refused when one edge is tampered. A host without a built `./austral`
+# is an explained gap (exit 2), never a pass.
+check_py_gap_ok "EX1: the Liquid proof cache keys every input and refuses a stale hit" \
+    bash "$repo_root/scripts/check-liquid-cache"
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do

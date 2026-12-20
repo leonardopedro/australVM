@@ -19,7 +19,10 @@ fail() {
 
 export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release:${LD_LIBRARY_PATH:-}"
 
-[ -x "$AUS" ] || fail "$AUS is not executable; run make all"
+# A missing compiler is an absent tool, not a failed control: `verify-invariants`
+# runs this through `check_py_gap_ok`, which reports exit 2 as an explained gap
+# and every other non-zero status as a failure.
+[ -x "$AUS" ] || { echo "check-liquid-cache: $AUS is not executable; run make all" >&2; exit 2; }
 
 OUT="$TMP/out"
 CACHE="$TMP/cache"
