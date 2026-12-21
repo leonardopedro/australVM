@@ -5146,7 +5146,10 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_spilled_copy_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_direct_spill_of_the_arena_base_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_moved_stack_pointer_ends_the_tracked_slots' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn shift_sp(state: &mut State, delta: i64)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_copy_of_the_stack_pointer_does_not_launder_a_spill' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_copy_into_the_stack_pointer_keeps_the_provenance' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_zero_writeback_keeps_the_tracked_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn an_offset_copy_of_the_stack_pointer_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_pair_load_reads_the_spilled_slot_back' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn indexed_loads_through_a_frame_base_name_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
@@ -5154,6 +5157,23 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'fn a_zero_register_offset_load_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn an_exclusive_or_ordered_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_vector_load_of_the_spilled_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_structure_load_of_the_spilled_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_atomic_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_unprivileged_acquire_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_ordered_pair_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_block_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_unknown_frame_offset_still_names_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_authenticated_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_unprivileged_or_non_temporal_load_reads_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_zero_destination_or_identity_sp_write_leaves_the_spilled_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_truncating_pair_load_keeps_the_tracked_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_truncating_copy_keeps_the_tracked_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_narrow_store_clears_only_its_own_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_tag_store_leaves_the_tracked_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_single_atomic_store_clears_only_its_own_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn a_pair_store_clears_only_its_own_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::AtomicStoreFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'Effect::AtomicLoadFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_through_a_frame_base_touches_only_its_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_frame_base_does_not_attribute_another_slot' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::LoadPairFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
@@ -5161,6 +5181,8 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'Effect::LoadFrameWriteback {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::StoreFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::VectorMemory {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'enum Writeback {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn structure_post_index' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'Effect::AdjustFrame {' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn a_store_of_the_arena_base_outside_the_sp_slot_is_refused' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn store_sources(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \

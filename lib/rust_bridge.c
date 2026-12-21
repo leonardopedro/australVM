@@ -30,6 +30,8 @@ extern void cranelift_free_string(char* s);
 extern char* austral_unf_translate(const char* src);
 extern char* austral_defeq_translate(const char* src_a, const char* src_b);
 extern char* hardware_bounds_gate(const char* plan_json, const char* outdir);
+extern char* hardware_default_machine_profile(void);
+extern char* hardware_default_host_profile(void);
 extern void set_allow_all(void);
 extern void set_link_time_imports(int on);
 extern int64_t safestos_load_auth_manifest(const unsigned char* ptr, size_t len);
@@ -140,6 +142,36 @@ CAMLprim value ocaml_hardware_gate(value plan_json, value outdir) {
     CAMLparam2(plan_json, outdir);
     CAMLlocal2(some, str);
     char* json = hardware_bounds_gate(String_val(plan_json), String_val(outdir));
+    if (json == NULL) {
+        CAMLreturn(Val_int(0)); /* None */
+    }
+    str = caml_copy_string(json);
+    cranelift_free_string(json);
+    some = caml_alloc(1, 0);
+    Store_field(some, 0, str);
+    CAMLreturn(some); /* Some json */
+}
+
+/* The default machine/host profiles compiled into the bridge, as raw JSON;
+   None when the bridge cannot say. */
+CAMLprim value ocaml_hardware_default_machine_profile(value unit) {
+    CAMLparam1(unit);
+    CAMLlocal2(some, str);
+    char* json = hardware_default_machine_profile();
+    if (json == NULL) {
+        CAMLreturn(Val_int(0)); /* None */
+    }
+    str = caml_copy_string(json);
+    cranelift_free_string(json);
+    some = caml_alloc(1, 0);
+    Store_field(some, 0, str);
+    CAMLreturn(some); /* Some json */
+}
+
+CAMLprim value ocaml_hardware_default_host_profile(value unit) {
+    CAMLparam1(unit);
+    CAMLlocal2(some, str);
+    char* json = hardware_default_host_profile();
     if (json == NULL) {
         CAMLreturn(Val_int(0)); /* None */
     }

@@ -352,3 +352,29 @@ pub extern "C" fn hardware_bounds_gate(
         }
     }
 }
+
+/// C ABI: the default machine and host profiles compiled into this bridge
+/// (`H100_PROFILE_JSON`/`HOST_PROFILE_JSON`), each as its own JSON text. The
+/// OCaml gate names the profiles a build was checked against when no module
+/// SKU or environment value overrides them, so a defaulted build still records
+/// their digests in its ledger. Returns a malloc'd string
+/// (`cranelift_free_string`) or NULL.
+fn default_profile_json(text: &str, what: &str) -> *mut c_char {
+    match CString::new(text) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            crate::set_last_error(&format!("{what}: the profile contains NUL"));
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn hardware_default_machine_profile() -> *mut c_char {
+    default_profile_json(H100_PROFILE_JSON, "hardware_default_machine_profile")
+}
+
+#[no_mangle]
+pub extern "C" fn hardware_default_host_profile() -> *mut c_char {
+    default_profile_json(HOST_PROFILE_JSON, "hardware_default_host_profile")
+}
