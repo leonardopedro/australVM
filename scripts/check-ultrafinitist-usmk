@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# extended.md EX5: optional out-of-process ANTT_CORE_BIN recheck.
+# extended.md EX5/EX5b: optional out-of-process ANTT_CORE_BIN recheck and the
+# pinned `../timepiece` MM0 theorem-export replay.
+# This is solely the EX5 no-linkage/subprocess seam for australVM; it is not
+# `../unfer/scripts/check-ultrafinitist-usmk`, the UL0–UL8 MM0/Rust/Why3/LRAT
+# gate. The two check different things and share only a name (EX5b).
 #
 # `../rattle/antt` is an unmaintained, unaudited research preview. It is never
 # linked into `safestos/cranelift`, `safestos/adapter-rt`, or `safestos/pkg`.
 # This script checks that no-linkage invariant (Cargo manifests/lockfiles and
-# ldd on built artifacts) and, when `ANTT_CORE_BIN` names an external binary,
+# ldd on built artifacts), replays the pinned `../timepiece` theorem export
+# (`converted/mm0/kopperman_mehler.{mm0,mm1}` through `mm0-rs` + `mm0-c` when
+# those are available), and, when `ANTT_CORE_BIN` names an external binary,
 # invokes it strictly out-of-process on a trivial probe before accepting it.
 #
-# Exit: 0 the external binary ran and no forbidden linkage exists; 1 a linkage
-# or probe failure; 2 ANTT_CORE_BIN is absent (a `[gap]`, never a silent pass).
+# Exit: 0 the pinned export replayed and the external binary ran, with no
+# forbidden linkage; 1 a linkage, digest, replay or probe failure; 2 one of the
+# external inputs (timepiece export, mm0 toolchain, ANTT_CORE_BIN) is absent —
+# a `[gap]`, never a silent pass.
 set -u
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,17 +24,29 @@ mode="${1:-check}"
 
 FORBIDDEN='antt[-_]core|antt_core|why3|^name = "z3"|cvc5|rattle'
 
+# EX5b: the committed `../timepiece/converted/mm0/kopperman_mehler.{mm0,mm1}`
+# pair replayed by this probe. The pins make a drifted export a refusal instead
+# of a different theorem set being counted as the same replay.
+TIMEPIECE_DIR="${TIMEPIECE_DIR:-$root/../timepiece}"
+TIMEPIECE_MM0="$TIMEPIECE_DIR/converted/mm0/kopperman_mehler.mm0"
+TIMEPIECE_MM1="$TIMEPIECE_DIR/converted/mm0/kopperman_mehler.mm1"
+TIMEPIECE_MM0_SHA256="3c2e3a386f5714d8622ddc37eea9a8a6897a9a11eaf0e0326db219fa5680a4d3"
+TIMEPIECE_MM1_SHA256="6cee20aa323eaa1bbb8fd0886e5c743e409285a56dae397feb15990ae4f92545"
+
 check_linkage() {
     local base="$1" bad=0
     local crates=(
         "$base/safestos/cranelift/Cargo.toml"
         "$base/safestos/adapter-rt/Cargo.toml"
         "$base/safestos/pkg/Cargo.toml"
+        "$base/umbrella/Cargo.toml"
     )
     local locks=(
         "$base/safestos/cranelift/Cargo.lock"
         "$base/safestos/adapter-rt/Cargo.lock"
         "$base/safestos/pkg/Cargo.lock"
+        "$base/umbrella/Cargo.lock"
+        "$base/../suzuri/Cargo.lock"
     )
     for f in "${crates[@]}" "${locks[@]}"; do
         [ -f "$f" ] || continue
@@ -53,6 +73,55 @@ check_linkage() {
     return "$bad"
 }
 
+# Replay one pinned `../timepiece` MM0 export: digest check first, then
+# `mm0-rs compile` (no warnings, a warning is a proof hole) and `mm0-c` against
+# the spec text. `mm0`/`mm1`/expected digests are parameters so `--selftest`
+# can run the same replay on a tampered scratch copy.
+replay_timepiece() {
+    local mm0="${1:-$TIMEPIECE_MM0}"
+    local mm1="${2:-$TIMEPIECE_MM1}"
+    local want0="${3:-$TIMEPIECE_MM0_SHA256}"
+    local want1="${4:-$TIMEPIECE_MM1_SHA256}"
+    if [ ! -f "$mm0" ] || [ ! -f "$mm1" ]; then
+        echo "[gap] check-ultrafinitist-usmk: pinned timepiece export is absent ($mm0; set TIMEPIECE_DIR); MM0 replay did not run" >&2
+        return 2
+    fi
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "[gap] check-ultrafinitist-usmk: sha256sum is absent; cannot pin the timepiece export" >&2
+        return 2
+    fi
+    local got0 got1
+    got0="$(sha256sum "$mm0" | awk '{print $1}')"
+    got1="$(sha256sum "$mm1" | awk '{print $1}')"
+    if [ "$got0" != "$want0" ] || [ "$got1" != "$want1" ]; then
+        echo "[FAIL] check-ultrafinitist-usmk: timepiece export digest mismatch (mm0=$got0 want=$want0, mm1=$got1 want=$want1)" >&2
+        return 1
+    fi
+    if ! command -v mm0-rs >/dev/null 2>&1 || ! command -v mm0-c >/dev/null 2>&1; then
+        echo "[gap] check-ultrafinitist-usmk: mm0-rs/mm0-c is absent; pinned timepiece export did not replay" >&2
+        return 2
+    fi
+    local work out rc
+    work="$(mktemp -d)"
+    out="$(mm0-rs compile "$mm1" "$work/replay.mmb" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ] || printf '%s\n' "$out" | grep -q '^warning:'; then
+        echo "[FAIL] check-ultrafinitist-usmk: mm0-rs refused the pinned timepiece export (exit $rc): $out" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    out="$(mm0-c "$work/replay.mmb" < "$mm0" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "[FAIL] check-ultrafinitist-usmk: mm0-c rejected the pinned timepiece export (exit $rc): $out" >&2
+        rm -rf "$work"
+        return 1
+    fi
+    rm -rf "$work"
+    echo "[ok] check-ultrafinitist-usmk: pinned ../timepiece MM0 export replayed (mm0-rs + mm0-c, kopperman_mehler.mm0)"
+    return 0
+}
+
 selftest() {
     local tmp rc=0
     tmp="$(mktemp -d)"
@@ -68,8 +137,21 @@ selftest() {
         echo "[FAIL] selftest: an antt-core dependency was accepted" >&2
         rc=1
     fi
+    # The pinned replay's negative control: a tampered export must be refused by
+    # its digest, not accepted as a different set of theorems. Needs the real
+    # export for the scratch copy; without it the pin check is not exercised.
+    if [ -f "$TIMEPIECE_MM0" ] && [ -f "$TIMEPIECE_MM1" ] && command -v sha256sum >/dev/null 2>&1; then
+        cp "$TIMEPIECE_MM0" "$tmp/tampered.mm0"
+        printf '\n' >>"$tmp/tampered.mm0"
+        if replay_timepiece "$tmp/tampered.mm0" "$TIMEPIECE_MM1" >/dev/null 2>&1; then
+            echo "[FAIL] selftest: a tampered timepiece export was accepted" >&2
+            rc=1
+        fi
+    else
+        echo "[note] selftest: timepiece export or sha256sum absent; tampered-export control skipped" >&2
+    fi
     if [ "$rc" = 0 ]; then
-        echo "[ok] check-ultrafinitist-usmk selftest: clean accepted, antt-core linkage refused"
+        echo "[ok] check-ultrafinitist-usmk selftest: clean accepted, antt-core linkage refused, tampered timepiece export refused"
     fi
     return "$rc"
 }
@@ -80,6 +162,15 @@ if [ "$mode" = "--selftest" ] || [ "$mode" = "selftest" ]; then
 fi
 
 check_linkage "$root" || exit 1
+
+gap=0
+replay_timepiece
+tp_rc=$?
+if [ "$tp_rc" -eq 1 ]; then
+    exit 1
+elif [ "$tp_rc" -eq 2 ]; then
+    gap=1
+fi
 
 bin="${ANTT_CORE_BIN:-}"
 if [ -z "$bin" ]; then
@@ -113,4 +204,8 @@ else
     digest="unavailable"
 fi
 echo "[ok] check-ultrafinitist-usmk: out-of-process ANTT probe ran; output sha256=$digest; no forbidden linkage"
+if [ "$gap" -ne 0 ]; then
+    echo "[gap] check-ultrafinitist-usmk: the pinned timepiece replay did not run (see above)" >&2
+    exit 2
+fi
 exit 0

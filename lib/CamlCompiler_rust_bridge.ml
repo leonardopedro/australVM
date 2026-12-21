@@ -21,6 +21,8 @@ external c_last_error : unit -> string option = "ocaml_cranelift_last_error"
 external c_austral_unf : string -> string option = "ocaml_austral_unf"
 external c_austral_defeq : string -> string -> string option = "ocaml_austral_defeq"
 external c_hardware_gate : string -> string -> string option = "ocaml_hardware_gate"
+external c_hardware_default_machine_profile : unit -> string option = "ocaml_hardware_default_machine_profile"
+external c_hardware_default_host_profile : unit -> string option = "ocaml_hardware_default_host_profile"
 external c_lookup_function : string -> int64 = "ocaml_lookup_function"
 external c_list_function_names : unit -> string = "ocaml_list_function_names"
 external c_set_allow_all : unit -> unit = "ocaml_set_allow_all"
@@ -181,3 +183,13 @@ let austral_defeq_json (src_a: string) (src_b: string) : string option =
     means the bridge did not answer, which is a refusal. *)
 let hardware_gate (plan_json: string) (outdir: string) : string option =
   c_hardware_gate plan_json outdir
+
+(** The default machine and host profiles compiled into the bridge, as raw
+    JSON text, or None when the bridge cannot answer. The OCaml gate reads them
+    to record which profiles a build without an explicit SKU was checked
+    against. *)
+let hardware_default_machine_profile () : string option =
+  c_hardware_default_machine_profile ()
+
+let hardware_default_host_profile () : string option =
+  c_hardware_default_host_profile ()

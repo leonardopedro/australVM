@@ -111,6 +111,13 @@ module Egison.Core is
     function allocate(count: Index): Target;
 
     """
+    Allocate `count` cells with the byte count in the first argument of
+    `au_calloc(bytes, 1)`, so the cps_worker image allocator (which answers
+    one-argument allocation) and the JIT server both get the full size.
+    """
+    function allocateExact(count: Index): Target;
+
+    """
     The raw base address of a target's cells, for an unsafe module that
     indexes the target directly instead of calling `get` and `put`.
     """

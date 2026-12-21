@@ -13,3 +13,27 @@
   lhs: 0 - 1
   rhs: -1
   site: examples/egison/FockOrderRunner.aum
+
+# EX4b: liquid-scope rules are applied to LiquidConstraints goals before Why3,
+# not to a source site. `tent2m_commutator_cancel` and `tent2m_fock_zero_minus_one`
+# are the 2M ±1-commutator/Fock sign identities; `tent2m_mehler_*` are the
+# M = 8, order-6 Mehler/Bernoulli cross-multiplied constants.
+@certified_rewrite tent2m_commutator_cancel
+  scope: liquid
+  lhs: 1 - 1
+  rhs: 0
+
+@certified_rewrite tent2m_fock_zero_minus_one
+  scope: liquid
+  lhs: 0 - 1
+  rhs: -1
+
+@certified_rewrite tent2m_mehler_numerator
+  scope: liquid
+  lhs: 1 * 262144
+  rhs: 262144
+
+@certified_rewrite tent2m_mehler_scale
+  scope: liquid
+  lhs: 117649 * 4
+  rhs: 470596

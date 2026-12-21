@@ -289,6 +289,7 @@ let dump (m : typed_module) =
      (match LiquidConstraints.generate m with
       | None -> ()
       | Some c ->
+         let c = LiquidCanon.canonicalize_constraints c in
          let path = Filename.concat dir (c.LiquidConstraints.module_name ^ ".mlw") in
          let oc = open_out path in
          output_string oc (LiquidConstraints.to_mlw c);

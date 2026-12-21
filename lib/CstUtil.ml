@@ -289,24 +289,28 @@ let make_pragma name args =
                LiquidPragma (liquid_kind, "")
             | _ ->
                raise_err ()
-          and liquid_with_profile () =
+          and liquid_with_profile argument =
             (* UL1: the module's hardware lane, declared where it is true of
                the module rather than in the environment of whoever runs the
                compiler. One positional argument, a bare lane name
                (`Liquid_Profile(Sirk)`) or the same name quoted. The
                vocabulary is checked by the gate — the one place that knows
                what a lane means — so a misspelling is an `E6001` at the
-               build rather than a parse error here. *)
+               build rather than a parse error here.
+
+               EX6b: `Liquid_Sku(<profile>)` has the same shape and names the
+               machine SKU the module claims to be certified against. The
+               gate resolves it as a JSON path or JSON text. *)
             let raise_err () =
               Errors.pragma_argument_error
                 ~pragma_name:s
-                ~argument:(Some "Lane")
+                ~argument:(Some argument)
             in
             match args with
-            | ConcretePositionalArgs [ CVariable (_, lane) ] ->
-               LiquidPragma (liquid_kind, ident_string lane)
-            | ConcretePositionalArgs [ CStringConstant (_, lane) ] ->
-               LiquidPragma (liquid_kind, lane)
+            | ConcretePositionalArgs [ CVariable (_, value) ] ->
+               LiquidPragma (liquid_kind, ident_string value)
+            | ConcretePositionalArgs [ CStringConstant (_, value) ] ->
+               LiquidPragma (liquid_kind, value)
             | _ ->
                raise_err ()
           and liquid_with_index () =
@@ -323,16 +327,86 @@ let make_pragma name args =
                  raise_err ()
             | _ ->
                raise_err ()
+          and liquid_with_capacity_contract () =
+            (* EX6b: a declared working-set capacity contract for a function,
+               the cut point a recursive group needs. It takes the named string
+               arguments `Function => "<name>"`, `Bytes => "<n>"` and the
+               optional `Depth => "<d>"` and `Allocation => "<m>"`; the gate
+               carries them as `name=bytes` with optional `;depth=d` and
+               `;alloc=m` suffixes and checks the function's own peak and its
+               recursive call's held bytes against the bound. A `Depth` turns a
+               constant bound into a depth-parameterized one: the recursion may
+               grow per activation, and `Bytes` is the peak reachable at that
+               declared depth. An `Allocation` bound charges each dynamic-size
+               allocation in the function as `m` bytes. *)
+            let raise_err () =
+              Errors.pragma_argument_error
+                ~pragma_name:s
+                ~argument:(Some "Function")
+            in
+            let fields =
+              match args with
+              | ConcreteNamedArgs args ->
+                 List.map
+                   (fun (a, v) ->
+                     match v with
+                     | CStringConstant (_, str) -> (ident_string a, str)
+                     | _ -> raise_err ())
+                   args
+              | _ -> raise_err ()
+            in
+            let known = [ "Function"; "Bytes"; "Depth"; "Allocation" ] in
+            List.iter
+              (fun (k, _) -> if not (List.mem k known) then raise_err ())
+              fields;
+            if List.length fields < 2 || List.length fields > 4 then
+              raise_err ();
+            let field name =
+              match List.assoc_opt name fields with
+              | Some v -> v
+              | None -> raise_err ()
+            in
+            let fn = String.trim (field "Function") in
+            let bytes_text = String.trim (field "Bytes") in
+            if fn = "" || String.contains fn '=' || String.contains fn ';' then
+              raise_err ();
+            let depth_suffix =
+              match List.assoc_opt "Depth" fields with
+              | None -> ""
+              | Some text ->
+                  (match int_of_string_opt (String.trim text) with
+                  | Some d when d >= 1 -> ";depth=" ^ string_of_int d
+                  | _ -> raise_err ())
+            in
+            let allocation_suffix =
+              match List.assoc_opt "Allocation" fields with
+              | None -> ""
+              | Some text ->
+                  (match int_of_string_opt (String.trim text) with
+                  | Some a when a >= 0 -> ";alloc=" ^ string_of_int a
+                  | _ -> raise_err ())
+            in
+            (match int_of_string_opt bytes_text with
+            | Some n when n >= 0 ->
+               LiquidPragma
+                 (liquid_kind,
+                  fn ^ "=" ^ string_of_int n ^ depth_suffix
+                  ^ allocation_suffix)
+            | _ -> raise_err ())
           in
           (match liquid_kind with
            | "Requires" | "Ensures" | "Invariant" | "Trusted" ->
               liquid_with_contract ()
            | "Family" | "Indexed" | "Eq" | "Assume" | "Law" | "Rule" ->
               liquid_with_index ()
-           | "Measure" | "Fold" | "Descent" ->
+           | "Measure" | "Fold" | "Descent" | "Hw_Strict" ->
               liquid_marker ()
+           | "Hw_Requires" ->
+              liquid_with_capacity_contract ()
            | "Profile" ->
-              liquid_with_profile ()
+              liquid_with_profile "Lane"
+           | "Sku" ->
+              liquid_with_profile "Sku"
            | _ ->
               Errors.unknown_pragma s)
 

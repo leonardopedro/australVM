@@ -26,10 +26,10 @@
  (name austral_liquid)
  (public_name austral.austral_liquid)
  (synopsis "Liquid Austral: refinement types for the Total Austral Subset.")
- (libraries austral_core zarith str yojson)
+ (libraries austral_core zarith str yojson digestif)
  (wrapped false)
  (flags :standard -w -39-50)
- (modules LiquidTypes LiquidParse LiquidConstraints LiquidInfer LiquidWhy3
+ (modules LiquidTypes LiquidParse LiquidConstraints LiquidCanon LiquidInfer LiquidWhy3
           TotalityCheck UltrafinitistGate LiquidIndexClosure LiquidIndex
           LiquidSplitPilot LiquidCheck LiquidMeasure LiquidSubset LiquidDescent
           LiquidFamily GramDecide Tent2mGolden CrtGolden TrlUGoalGolden))

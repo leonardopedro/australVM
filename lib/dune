@@ -76,7 +76,7 @@
   ; `unix` is for `Unix.getpid` in HardwareBoundsGate: the default certificate
   ; directory is per process, so parallel compilers cannot truncate each
   ; other's DIMACS/LRAT pair.
-  (libraries unix yojson austral_core austral_liquid austral_rust_bridge austral_gpu)
+  (libraries unix yojson digestif austral_core austral_liquid austral_rust_bridge austral_gpu)
   (wrapped false)
   (flags :standard -w -39-50)
   ; S36: the WhyML cycle. authorize_gate.ml (the Why3 extraction, source in
