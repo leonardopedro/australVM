@@ -510,12 +510,13 @@ let allocation_fixture ~bodies =
 
 (* EX6b: a module's `Liquid_Sku` pragma wins over `AUSTRAL_HW_MACHINE`, and the
    gate's verdict names the selected profile with the digest of its JSON bytes. *)
-let gate_probe_in_child ?machine ?host ~pragmas mono =
+let gate_probe_in_child ?machine ?host ?(sandbox = false) ~pragmas mono =
   let file = Filename.temp_file "avm-ex6-probe-" ".txt" in
   match Unix.fork () with
   | 0 ->
       Unix.putenv "AUSTRAL_HW_MACHINE" (Option.value ~default:"" machine);
       Unix.putenv "AUSTRAL_HW_HOST" (Option.value ~default:"" host);
+      if sandbox then Compiler_cps.sandbox_enabled := true;
       let verdict = HardwareBoundsGate.gate ~pragmas mono in
       let oc = open_out_bin file in
       (match verdict with
@@ -574,6 +575,130 @@ let test_a_constant_allocation_is_a_memory_placement _ =
   assert_bool ("the allocation placement was not named: " ^ json)
     (contains json "\"name\":\"alloc ")
 
+(* EX6b: an allocation in a module `constant` initializer is charged into the
+   placement plan like any other allocation, so it is not dropped (or carried
+   into the next declaration's flush) and an oversized one refuses E6009. *)
+let test_a_constant_initializer_allocation_is_charged _ =
+  let open Stages.Mtast in
+  let constant =
+    MConstant
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "BUF",
+        tile_ty,
+        MEmbed
+          ( tile_ty,
+            "au_calloc($1, $2)",
+            [ MSizeOf MonoType.MonoDoubleFloat; MIntConstant "4" ] ) )
+  in
+  let mono =
+    MonoModule (Identifier.make_mod_name "ConstAlloc", [ constant ])
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the constant initializer's allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  assert_bool ("the constant initializer's placement was not named: " ^ json)
+    (contains json "\"name\":\"allocation\"");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 16) ~pragmas mono in
+  assert_bool ("the oversized constant allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
+(* EX6b: a constant-size allocation whose byte product overflows is still a
+   static oversized allocation, not an ignored one. It saturates to the largest
+   byte figure so the placement gate refuses it (E6009) instead of admitting a
+   module whose allocation size it could not compute. *)
+let test_an_overflowing_constant_allocation_is_refused _ =
+  let body =
+    "function huge(): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(2000000000000000000);\n\
+     \        t[0] := 1.5;\n\
+     \        return peek(t);\n\
+      end;"
+  in
+  let mono = allocation_fixture ~bodies:[ body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the overflowing allocation was not charged: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the overflowing allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
+(* EX6b: a negative constant allocation count is charged as an oversized
+   allocation, not dropped as a zero-byte one. *)
+let test_a_negative_constant_allocation_is_refused _ =
+  let open Stages.Mtast in
+  let constant =
+    MConstant
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "BUF",
+        tile_ty,
+        MEmbed
+          ( tile_ty,
+            "au_calloc($1, $2)",
+            [ MSizeOf MonoType.MonoDoubleFloat; MIntConstant "-1" ] ) )
+  in
+  let mono =
+    MonoModule (Identifier.make_mod_name "NegAlloc", [ constant ])
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the negative allocation was not saturated: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the negative allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
+(* EX6b: a constant-bound loop whose byte count times the trip count
+   overflows is still an oversized allocation. The total saturates to the
+   largest byte figure, so the placement gate refuses it (E6009) instead of
+   charging one iteration's bytes. *)
+let test_an_overflowing_loop_allocation_is_refused _ =
+  let body =
+    "function huge_loop(): Float64 is\n\
+     \        var total: Float64 := 0.0;\n\
+     \        for i from 0 to 1000000000000000000 do\n\
+     \            var t: Address[Float64] := allocateBuffer(1);\n\
+     \            t[0] := 1.5;\n\
+     \            total := total + peek(t);\n\
+     \        end for;\n\
+     \        return total;\n\
+      end;"
+  in
+  let mono = allocation_fixture ~bodies:[ body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the overflowing loop allocation was not saturated: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the overflowing loop allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
+(* EX6b: a constant-bound loop whose range overflows int64 is not a short
+   loop. `-2^62` to `2^62` has 2^63 + 1 iterations, so `hi - lo` wraps; without
+   the overflow check the wrapped difference plus one was truncated to `Some 1`,
+   charging one iteration and admitting the allocation. *)
+let test_an_overflowing_loop_range_is_refused _ =
+  let body =
+    "function wide_loop(): Float64 is\n\
+     \        var total: Float64 := 0.0;\n\
+     \        for i from -4611686018427387904 to 4611686018427387904 do\n\
+     \            var t: Address[Float64] := allocateBuffer(1);\n\
+     \            t[0] := 1.5;\n\
+     \            total := total + peek(t);\n\
+     \        end for;\n\
+     \        return total;\n\
+      end;"
+  in
+  let mono = allocation_fixture ~bodies:[ body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the overflowing loop allocation was not saturated: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the overflowing loop range did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
 let test_an_oversized_allocation_is_refused_at_compile_time _ =
   let mono = allocation_fixture ~bodies:[ escaping_allocation_body 16 ] in
   let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
@@ -596,6 +721,43 @@ let test_a_peak_live_allocation_set_is_refused_at_compile_time _ =
   (* Each 32-byte allocation fits 48 bytes; the two resident together do not. *)
   let codes = gate_in_child ~machine:(tiny_machine_profile 48) ~pragmas mono in
   assert_bool ("the refusal did not name E6010 (got " ^ codes ^ ")")
+    (contains codes "E6010")
+
+(* EX6b: a `case` pattern binding is live through its branch body, so an
+   allocation inside the branch coexists with it. The branch allocation fits
+   the space alone and next to the parameter and the scrutinee local; the
+   pattern binding is the last word that pushes the peak over. *)
+let test_a_case_binding_is_live_through_its_branch _ =
+  let aum =
+    "pragma Unsafe_Module;\n\n"
+    ^ "import Austral.Memory (Address, allocateBuffer);\n\n"
+    ^ "module body CaseLive is\n"
+    ^ "    function peek(p: Address[Int64]): Int64 is\n"
+    ^ "        return p[0];\n"
+    ^ "    end;\n\n"
+    ^ "    function branch(n: Int64): Int64 is\n"
+    ^ "        let outcome: Option[Int64] := Some(value => n);\n"
+    ^ "        case outcome of\n"
+    ^ "            when Some(value: Int64) do\n"
+    ^ "                var t: Address[Int64] := allocateBuffer(4);\n"
+    ^ "                t[0] := value;\n"
+    ^ "                return peek(t);\n"
+    ^ "            when None do\n"
+    ^ "                return 0;\n"
+    ^ "        end case;\n"
+    ^ "    end;\n"
+    ^ "end module body.\n"
+  in
+  let mono =
+    match prepare_source aum with
+    | _, prepared -> prepared.Compiler.prepared_mono
+    | exception Error.Austral_error e ->
+        assert_failure ("the case fixture failed the frontend:\n" ^ error_text e)
+  in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the case binding did not overlap the branch allocation (got "
+               ^ codes ^ ")")
     (contains codes "E6010")
 
 let test_a_bounded_allocation_is_admitted_under_a_tiny_sku _ =
@@ -686,6 +848,30 @@ let test_a_module_sku_wins_over_an_unreadable_environment_profile _ =
     (contains out "verdict=admitted");
   assert_bool ("the verdict did not name the module SKU: " ^ out)
     (contains out "machine_profile_name=tiny_fixture")
+
+let test_an_unreadable_environment_profile_is_recorded _ =
+  let mono, pragmas =
+    allocation_prepared ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let missing = "/nonexistent/avm-ex6-env.json" in
+  let out = gate_probe_in_child ~machine:missing ~pragmas mono in
+  assert_bool ("the unreadable environment profile was not refused as E6001: " ^ out)
+    (contains out "codes=E6001");
+  assert_bool ("the verdict did not name the unreadable env profile: " ^ out)
+    (contains out "machine_profile_name=unreadable AUSTRAL_HW_MACHINE");
+  assert_bool ("the verdict did not pin the requested env value: " ^ out)
+    (contains out ("machine_profile_sha256=" ^ sha256_of missing));
+  assert_bool ("the verdict did not record why the env value failed: " ^ out)
+    (contains out
+       "machine_profile_provenance=AUSTRAL_HW_MACHINE=/nonexistent/avm-ex6-env.json could not be read");
+  let bad = "{not json" in
+  let out = gate_probe_in_child ~machine:bad ~pragmas mono in
+  assert_bool ("malformed environment text was not refused as E6001: " ^ out)
+    (contains out "codes=E6001");
+  assert_bool ("the malformed env value was not pinned: " ^ out)
+    (contains out ("machine_profile_sha256=" ^ sha256_of bad));
+  assert_bool ("the verdict did not say the env text is not valid JSON: " ^ out)
+    (contains out "is not valid JSON")
 
 let test_an_explicit_host_profile_is_recorded _ =
   let host =
@@ -780,7 +966,7 @@ let concrete_method_bodies =
      \    end;";
     "function caller(n: Index): Address[Float64] is\n\
      \        var u: Address[Float64] := allocateBuffer(4);\n\
-     \        u[n] := 2.5;\n\
+     \        u[0] := peek(u);\n\
      \        return fill((1 : Index));\n\
      \    end;" ]
 
@@ -832,9 +1018,9 @@ let test_allocating_recursion_is_refused _ =
   assert_bool ("the recursion refusal did not name the cycle: " ^ out)
     (contains out "'spin' calls itself")
 
-(* EX6b strict mode: `Liquid_Hw_Strict` refuses an allocation whose size is not
-   a compile-time constant, while the same module without the pragma is still
-   admitted (the existing uncharged-dynamic behaviour is the control). *)
+(* EX6b strict mode: a dynamic-size allocation is refused (`E6048`) by default
+   and under `Liquid_Hw_Strict`; `Liquid_Hw_Relaxed` is the explicit opt-out
+   that keeps the uncharged-dynamic behaviour. *)
 let dynamic_allocation_body =
   "function dyn(n: Index): Float64 is\n\
    \        var t: Address[Float64] := allocateBuffer(n);\n\
@@ -854,8 +1040,21 @@ let test_strict_mode_refuses_dynamic_allocations _ =
     (contains out "codes=E6048");
   assert_bool ("the strict refusal did not name the allocation: " ^ out)
     (contains out "alloc t");
-  let control = gate_in_child ~machine:(tiny_machine_profile 256) ~pragmas:[] mono in
-  assert_equal "admitted" control
+  let default_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas:[] mono
+  in
+  assert_bool ("the default build did not refuse the dynamic allocation E6048: "
+               ^ default_out)
+    (contains default_out "codes=E6048");
+  let mono_relaxed, relaxed_pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Relaxed" ]
+      ~bodies:[ dynamic_allocation_body ] ()
+  in
+  let relaxed =
+    gate_in_child ~machine:(tiny_machine_profile 256)
+      ~pragmas:relaxed_pragmas mono_relaxed
+  in
+  assert_equal "admitted" relaxed
 
 (* EX6b: explicit host `step_max`/`stack_max` ceilings refuse the gate's own
    `steps`/`depth` figures (E6047). *)
@@ -931,6 +1130,454 @@ let test_a_capacity_contract_is_a_cut_point_for_callers _ =
   assert_bool ("the refusal did not compose against the contract: " ^ out)
     (contains out "outer -> countdown")
 
+(* EX6b: when a caller is refused E6027 against a contracted callee, the
+   refusal names the callee's declared contract, not its smaller own peak,
+   so the named figures add up to the reported peak. *)
+let test_a_contracted_terminal_is_named_by_its_contract _ =
+  let outer =
+    "function outer(): Float64 is\n\
+     \        var u: Address[Float64] := allocateBuffer(6);\n\
+     \        u[0] := 2.5;\n\
+     \        return peek(u) + countdown(2);\n\
+      end;"
+  in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires "countdown" 48 ]
+      ~bodies:[ contracted_recursive_body; outer ] ()
+  in
+  (* outer holds 48 bytes across the call and the declared contract is 48:
+     96 > 72. countdown's own peak is only 32. *)
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("a caller over the contracted bound was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the refusal did not name the call path: " ^ out)
+    (contains out "outer -> countdown");
+  assert_bool ("the refusal did not name the contract bound: " ^ out)
+    (contains out "bounded by its 48 byte capacity contract");
+  assert_bool ("the refusal still stated the smaller self peak: " ^ out)
+    (not (contains out "itself peaks at"))
+
+(* EX6b: a foreign function has no body to walk, so a declared capacity
+   contract is its whole summary. Calls to it fold against that bound (E6027
+   when the caller holds bytes across the call), and a foreign call with no
+   contract stays unknown and contributes nothing. *)
+let foreign_callee_body =
+  "pragma Foreign_Import(External_Name => \"foreign_value\");\n\
+     \        function foreign_value(): Float64 is end;"
+
+let foreign_caller_body =
+  "function outer(): Float64 is\n\
+     \        var u: Address[Float64] := allocateBuffer(6);\n\
+     \        u[0] := 2.5;\n\
+     \        return peek(u) + foreign_value();\n\
+      end;"
+
+let test_a_foreign_contract_is_a_cut_point_for_callers _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires "foreign_value" 32 ]
+      ~bodies:[ foreign_callee_body; foreign_caller_body ] ()
+  in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("a caller over the foreign contract was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("per-function admission failed first: " ^ out)
+    (not (contains out "E6010"));
+  assert_bool ("the refusal did not compose against the foreign contract: " ^ out)
+    (contains out "outer -> foreign_value");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool ("the foreign contract was not admitted under a larger space: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_free, free_pragmas =
+    allocation_prepared
+      ~bodies:[ foreign_callee_body; foreign_caller_body ] ()
+  in
+  let free_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas:free_pragmas
+      mono_free
+  in
+  assert_bool ("an uncontracted foreign call should contribute nothing: " ^ free_out)
+    (contains free_out "verdict=admitted")
+
+(* EX6b: an imported function lives in another module, so the caller module
+   has no body to walk for it. A declared capacity contract naming that
+   imported callee bounds it: the caller composes against the bound (E6027
+   when it holds bytes across the call), while an uncontracted imported call
+   stays unknown and contributes nothing. *)
+let imported_call_prepared ?(pragma_lines = []) ?(local_assist = false) () =
+  let declared =
+    String.concat ""
+      (List.map (fun pragma -> "pragma " ^ pragma ^ ";\n\n") pragma_lines)
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  let helper_source =
+    Compiler.TwoFileModuleSource
+      { int_filename = "External.aui";
+        int_code =
+          "module External is\n\
+           \    function assist(): Float64;\n\
+           end module.\n";
+        body_filename = "External.aum";
+        body_code =
+          "module body External is\n\
+           \    function assist(): Float64 is\n\
+           \        return 1.0;\n\
+           \    end;\n\
+           end module body.\n" }
+  in
+  let (env, _) = Compiler.prepare_module env helper_source in
+  let local_assist_code =
+    if local_assist then
+      "    function assist(): Float64 is\n\
+       \        return 2.0;\n\
+       \    end;\n"
+    else ""
+  in
+  let caller_code =
+    declared
+    ^ "pragma Unsafe_Module;\n\n\
+       import Austral.Memory (Address, allocateBuffer);\n\n\
+       import External (assist as help);\n\n\
+       module body Caller is\n\
+       \    function peek(p: Address[Float64]): Float64 is\n\
+       \        return p[0];\n\
+       \    end;\n"
+    ^ local_assist_code
+    ^ "    function outer(): Float64 is\n\
+       \        var u: Address[Float64] := allocateBuffer(6);\n\
+       \        u[0] := 2.5;\n\
+       \        return peek(u) + help();\n\
+       \    end;\n\
+       end module body.\n"
+  in
+  let caller_source =
+    Compiler.BodyModuleSource { body_filename = "Caller.aum";
+                                body_code = caller_code }
+  in
+  let (_, prepared) = Compiler.prepare_module env caller_source in
+  (prepared.Compiler.prepared_mono, prepared.Compiler.prepared_pragmas)
+
+let test_an_imported_contract_is_a_cut_point_for_callers _ =
+  let mono, pragmas =
+    imported_call_prepared ~pragma_lines:[ hw_requires "assist" 32 ] ()
+  in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("a caller over the imported contract was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the refusal did not compose against the imported contract: " ^ out)
+    (contains out "outer -> assist");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool ("the imported contract was not admitted under a larger space: "
+               ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_free, free_pragmas = imported_call_prepared () in
+  let free_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas:free_pragmas
+      mono_free
+  in
+  assert_bool ("an uncontracted imported call should contribute nothing: "
+               ^ free_out)
+    (contains free_out "verdict=admitted")
+
+(* EX6b: an explicit `Liquid_Hw_Strict` module refuses calls to foreign or
+   imported functions that have no declared capacity contract (`E6052`), while
+   a contracted callee is still admitted and a module without the strict
+   marker keeps the unknown-extern behaviour (the callee contributes nothing). *)
+let test_strict_mode_refuses_uncontracted_calls _ =
+  let mono_foreign, strict_foreign =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ foreign_callee_body; foreign_caller_body ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas:strict_foreign
+      mono_foreign
+  in
+  assert_bool ("the uncontracted foreign call was not refused E6052: " ^ out)
+    (contains out "E6052");
+  assert_bool ("the strict refusal did not name the caller and callee: " ^ out)
+    (contains out "'outer': foreign_value");
+  let mono_contracted, contracted_pragmas =
+    allocation_prepared
+      ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires "foreign_value" 32 ]
+      ~bodies:[ foreign_callee_body; foreign_caller_body ] ()
+  in
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:contracted_pragmas mono_contracted
+  in
+  assert_bool ("a contracted callee was not admitted under strict mode: "
+               ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_imported, strict_imported =
+    imported_call_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ] ()
+  in
+  let out_imported =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72)
+      ~pragmas:strict_imported mono_imported
+  in
+  assert_bool ("the uncontracted imported call was not refused E6052: "
+               ^ out_imported)
+    (contains out_imported "E6052");
+  assert_bool ("the strict refusal did not name the imported callee: "
+               ^ out_imported)
+    (contains out_imported "'outer': assist");
+  let mono_free, free_pragmas =
+    allocation_prepared ~bodies:[ foreign_callee_body; foreign_caller_body ] ()
+  in
+  let free_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas:free_pragmas
+      mono_free
+  in
+  assert_bool ("an uncontracted call without the strict marker was refused: "
+               ^ free_out)
+    (contains free_out "verdict=admitted")
+
+(* EX6b: a contract on an imported callee may name the function by its
+   declaration name or by the nickname the module imported it under. *)
+let test_an_imported_alias_contract_matches_either_name _ =
+  let mono, pragmas =
+    imported_call_prepared ~pragma_lines:[ hw_requires "help" 32 ] ()
+  in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("the alias-named contract was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the refusal did not compose against the alias contract: " ^ out)
+    (contains out "outer -> help");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool ("the alias-named contract was not admitted under a larger space: "
+               ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_strict, strict_pragmas =
+    imported_call_prepared ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires "help" 32 ] ()
+  in
+  let strict_admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:strict_pragmas mono_strict
+  in
+  assert_bool ("an alias-named contract did not cover the strict call: "
+               ^ strict_admitted)
+    (contains strict_admitted "verdict=admitted");
+  let mono_conflict, conflict_pragmas =
+    imported_call_prepared
+      ~pragma_lines:[ hw_requires "assist" 32; hw_requires "help" 64 ] ()
+  in
+  let conflict_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:conflict_pragmas mono_conflict
+  in
+  assert_bool ("two different bounds for one imported callee were not refused E6001: "
+               ^ conflict_out)
+    (contains conflict_out "E6001");
+  assert_bool ("the alias conflict did not name the import nickname: " ^ conflict_out)
+    (contains conflict_out "import nickname");
+  let mono_agree, agree_pragmas =
+    imported_call_prepared
+      ~pragma_lines:[ hw_requires "assist" 32; hw_requires "help" 32 ] ()
+  in
+  let agree_admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:agree_pragmas mono_agree
+  in
+  assert_bool ("matching alias bounds were refused: " ^ agree_admitted)
+    (contains agree_admitted "verdict=admitted")
+
+(* EX6b: a local declaration owns its source name. When an imported callee's
+   declaration name matches a local function, a contract on that name belongs
+   to the local function: it does not bound the imported call (which must be
+   named by its import nickname), and it does not conflict with a nickname
+   contract. *)
+let test_a_local_function_shadows_an_imported_declaration_name _ =
+  let mono_strict, strict_pragmas =
+    imported_call_prepared ~local_assist:true
+      ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires "assist" 32 ] ()
+  in
+  let strict_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:strict_pragmas mono_strict
+  in
+  assert_bool ("a local function's contract covered the shadowed imported call: "
+               ^ strict_out)
+    (contains strict_out "E6052");
+  assert_bool ("the strict refusal did not name the imported callee: " ^ strict_out)
+    (contains strict_out "'outer': assist");
+  let mono_alias_strict, alias_strict_pragmas =
+    imported_call_prepared ~local_assist:true
+      ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires "help" 32 ] ()
+  in
+  let alias_admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:alias_strict_pragmas mono_alias_strict
+  in
+  assert_bool ("the nickname contract did not cover the shadowed imported call: "
+               ^ alias_admitted)
+    (contains alias_admitted "verdict=admitted");
+  let mono_shadow, shadow_pragmas =
+    imported_call_prepared ~local_assist:true
+      ~pragma_lines:[ hw_requires "assist" 32 ] ()
+  in
+  let shadow_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72)
+      ~pragmas:shadow_pragmas mono_shadow
+  in
+  assert_bool ("a shadowed local contract bounded the imported call: " ^ shadow_out)
+    (contains shadow_out "verdict=admitted");
+  let mono_pair, pair_pragmas =
+    imported_call_prepared ~local_assist:true
+      ~pragma_lines:[ hw_requires "assist" 32; hw_requires "help" 64 ] ()
+  in
+  let pair_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:pair_pragmas mono_pair
+  in
+  assert_bool ("a local function contract conflicted with the nickname contract: "
+               ^ pair_out)
+    (not (contains pair_out "E6001"));
+  assert_bool ("the nickname contract did not compose against the imported call: "
+               ^ pair_out)
+    (contains pair_out "outer -> help")
+
+(* EX6b: an imported instance method is not a local declaration either. A
+   contract naming that method bounds callers, and strict mode refuses an
+   uncontracted imported method call. *)
+let imported_method_prepared ?(pragma_lines = []) () =
+  let declared =
+    String.concat ""
+      (List.map (fun pragma -> "pragma " ^ pragma ^ ";\n\n") pragma_lines)
+  in
+  let env = Compiler.cenv Compiler.empty_compiler in
+  let helper_source =
+    Compiler.TwoFileModuleSource
+      { int_filename = "External.aui";
+        int_code =
+          "module External is\n\
+           \    typeclass Assist(T: Type) is\n\
+           \        method assist(x: T): Float64;\n\
+           \    end;\n\
+           \    instance Assist(Index);\n\
+           end module.\n";
+        body_filename = "External.aum";
+        body_code =
+          "module body External is\n\
+           \    instance Assist(Index) is\n\
+           \        method assist(x: Index): Float64 is\n\
+           \            return 1.0;\n\
+           \        end;\n\
+           \    end;\n\
+           end module body.\n" }
+  in
+  let (env, _) = Compiler.prepare_module env helper_source in
+  let caller_code =
+    declared
+    ^ "pragma Unsafe_Module;\n\n\
+       import Austral.Memory (Address, allocateBuffer);\n\n\
+       import External (assist);\n\n\
+       module body Caller is\n\
+       \    function peek(p: Address[Float64]): Float64 is\n\
+       \        return p[0];\n\
+       \    end;\n\
+       \    function outer(): Float64 is\n\
+       \        var u: Address[Float64] := allocateBuffer(6);\n\
+       \        u[0] := 2.5;\n\
+       \        return peek(u) + assist((1 : Index));\n\
+       \    end;\n\
+       end module body.\n"
+  in
+  let caller_source =
+    Compiler.BodyModuleSource { body_filename = "Caller.aum";
+                                body_code = caller_code }
+  in
+  let (_, prepared) = Compiler.prepare_module env caller_source in
+  (prepared.Compiler.prepared_mono, prepared.Compiler.prepared_pragmas)
+
+let test_an_imported_method_contract_is_a_cut_point_for_callers _ =
+  let mono, pragmas =
+    imported_method_prepared ~pragma_lines:[ hw_requires "assist" 32 ] ()
+  in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("a caller over the imported method contract was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the method refusal did not compose against the contract: " ^ out)
+    (contains out "outer -> assist");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool ("the imported method contract was not admitted under a larger space: "
+               ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_free, free_pragmas = imported_method_prepared () in
+  let free_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas:free_pragmas
+      mono_free
+  in
+  assert_bool ("an uncontracted imported method call should stay unknown: "
+               ^ free_out)
+    (contains free_out "verdict=admitted");
+  let mono_strict, strict_pragmas =
+    imported_method_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ] ()
+  in
+  let strict_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72)
+      ~pragmas:strict_pragmas mono_strict
+  in
+  assert_bool ("strict mode did not refuse the uncontracted imported method: "
+               ^ strict_out)
+    (contains strict_out "E6052");
+  assert_bool ("the strict refusal did not name the imported method: " ^ strict_out)
+    (contains strict_out "'outer': assist");
+  let mono_strict_ok, strict_ok_pragmas =
+    imported_method_prepared
+      ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires "assist" 32 ] ()
+  in
+  let strict_admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96)
+      ~pragmas:strict_ok_pragmas mono_strict_ok
+  in
+  assert_bool ("the imported method contract did not cover the strict call: "
+               ^ strict_admitted)
+    (contains strict_admitted "verdict=admitted")
+
+(* EX6b: a capacity contract may name a local concrete instance method by its
+   source name. The contract applies to the method's own summary: callers
+   compose against the declared bound (E6027 under 96 with an 80-byte contract,
+   admitted under 128), and a bound below the method's own peak refuses E6049. *)
+let test_a_local_method_contract_binds_its_summary _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ hw_requires "fill" 80 ]
+      ~bodies:concrete_method_bodies ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool ("a caller over the local method contract was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the local method contract did not compose against the bound: " ^ out)
+    (contains out "caller -> concrete_method_");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 128) ~pragmas mono
+  in
+  assert_bool ("the local method contract was not admitted under 128: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  let mono_small, small_pragmas =
+    allocation_prepared ~pragma_lines:[ hw_requires "fill" 16 ]
+      ~bodies:concrete_method_bodies ()
+  in
+  let small_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 128)
+      ~pragmas:small_pragmas mono_small
+  in
+  assert_bool ("a method contract below the method peak was not refused E6049: "
+               ^ small_out)
+    (contains small_out "E6049");
+  assert_bool ("the local method contract name was treated as unknown: " ^ small_out)
+    (not (contains small_out "E6001"))
+
 let test_a_too_small_capacity_contract_is_refused _ =
   let mono, pragmas =
     allocation_prepared
@@ -964,6 +1611,39 @@ let test_a_capacity_contract_must_hold_across_recursion _ =
     (contains out "codes=E6049");
   assert_bool ("the refusal did not name the held-across bytes: " ^ out)
     (contains out "holds 32 bytes across its call to 'spin'");
+  assert_bool ("the violated contract still reported E6028: " ^ out)
+    (not (contains out "E6028"))
+
+(* EX6b: the contract fold's sums must not wrap on a host-int-sized bound.
+   A recursive function that holds 32 bytes across its call cannot meet a
+   contract of `max_int` bytes with a capacity of `max_int` bytes, because
+   32 + `max_int` is over the contract. Plain OCaml int addition wrapped the
+   sum negative and admitted it. *)
+let test_an_overflowing_contract_reach_is_refused _ =
+  let spin =
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        if n > 0 then\n\
+     \            return peek(t) + spin(n - 1);\n\
+     \        end if;\n\
+     \        return peek(t);\n\
+      end;"
+  in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires "spin" max_int ]
+      ~bodies:[ spin ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile max_int) ~pragmas mono
+  in
+  assert_bool ("the overflowing contract reach was not refused E6049: " ^ out)
+    (contains out "codes=E6049");
+  assert_bool ("the refusal did not name the held-across bytes: " ^ out)
+    (contains out "holds 32 bytes across its call to 'spin'");
+  assert_bool ("the refusal did not name the wrapped bound: " ^ out)
+    (contains out "contract is 4611686018427387903 bytes");
   assert_bool ("the violated contract still reported E6028: " ^ out)
     (not (contains out "E6028"))
 
@@ -1024,6 +1704,93 @@ let test_a_depth_parameterized_contract_checks_the_depth _ =
   assert_bool ("the refusal did not name the depth and working set: " ^ out)
     (contains out "for depth 3" && contains out "reaches 96 bytes")
 
+(* EX6b: a huge declared `Depth` is checked without iterating once per depth
+   step: the reach at depth 1000000000 is computed directly (32 bytes per
+   activation, so 32000000000 bytes) and the contract is refused E6049. *)
+let test_a_huge_depth_contract_does_not_stall_the_gate _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires_depth "spin" 64 1000000000 ]
+      ~bodies:[ growing_recursive_body ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the huge-depth contract was not refused E6049: " ^ out)
+    (contains out "codes=E6049");
+  assert_bool ("the refusal did not name the depth and reach: " ^ out)
+    (contains out "for depth 1000000000"
+     && contains out "reaches 32000000000 bytes")
+
+let test_a_duplicate_capacity_contract_field_is_refused _ =
+  let aum =
+    "pragma Liquid_Hw_Requires(Function => \"countdown\", \
+     Function => \"spin\", Bytes => \"32\");\n\n\
+     pragma Unsafe_Module;\n\n\
+     import Austral.Memory (Address, allocateBuffer);\n\n\
+     module body Tiles is\n\
+     \    function countdown(n: Nat64): Float64 is\n\
+     \        return 0.0;\n\
+     \    end;\n\
+     end module body.\n"
+  in
+  match prepare_source aum with
+  | _ -> assert_failure "a duplicate capacity-contract field was accepted"
+  | exception Error.Austral_error e ->
+      assert_bool
+        ("the duplicate-field refusal did not name the pragma: " ^ error_text e)
+        (contains (error_text e) "Liquid_Hw_Requires")
+
+(* EX6b: an `Allocation => "0"` bound would charge a dynamic-size
+   allocation zero bytes and admit it, so the pragma parser refuses it like a
+   zero `Depth`. *)
+let test_a_zero_allocation_bound_is_refused _ =
+  let aum =
+    "pragma Liquid_Hw_Requires(Function => \"countdown\", Bytes => \"32\", \
+     Allocation => \"0\");\n\n\
+     pragma Unsafe_Module;\n\n\
+     import Austral.Memory (Address, allocateBuffer);\n\n\
+     module body Tiles is\n\
+     \    function countdown(n: Nat64): Float64 is\n\
+     \        return 0.0;\n\
+     \    end;\n\
+     end module body.\n"
+  in
+  match prepare_source aum with
+  | _ -> assert_failure "a zero allocation bound was accepted"
+  | exception Error.Austral_error e ->
+      assert_bool
+        ("the zero-bound refusal did not name the pragma: " ^ error_text e)
+        (contains (error_text e) "Liquid_Hw_Requires")
+
+(* EX6b: `gate ~pragmas` can be called without the pragma parser, so the gate
+   validates a contract's values itself. An `Allocation => "0"`, a zero
+   `Depth` or a negative `Bytes` would otherwise charge zero bytes and admit a
+   dynamic-size allocation; the gate now refuses each as `E6001`. *)
+let test_an_invalid_gate_contract_is_refused _ =
+  let mono = allocation_fixture ~bodies:[ dynamic_allocation_body ] in
+  let probe value =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256)
+      ~pragmas:
+        [ Common.LiquidPragma ("Profile", "Emit");
+          Common.LiquidPragma ("Hw_Requires", value) ]
+      mono
+  in
+  let control = probe "dyn=64;alloc=64" in
+  assert_bool ("the valid control contract was not admitted: " ^ control)
+    (contains control "verdict=admitted");
+  List.iter
+    (fun value ->
+      let out = probe value in
+      assert_bool
+        (Printf.sprintf "the invalid contract `%s` was not refused E6001: %s"
+           value out)
+        (contains out "codes=E6001");
+      assert_bool
+        (Printf.sprintf "the refusal did not name the invalid contract: %s" out)
+        (contains out "not a valid capacity contract"))
+    [ "dyn=32;alloc=0"; "dyn=32;depth=0"; "dyn=-1" ]
+
 let test_conflicting_capacity_contract_depths_are_refused _ =
   let mono, pragmas =
     allocation_prepared
@@ -1045,6 +1812,16 @@ let hw_requires_alloc fn bytes alloc =
   Printf.sprintf
     "Liquid_Hw_Requires(Function => \"%s\", Bytes => \"%d\", Allocation => \"%d\")"
     fn bytes alloc
+
+let test_strict_and_relaxed_markers_conflict _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ "Liquid_Hw_Strict"; "Liquid_Hw_Relaxed" ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out = gate_probe_in_child ~pragmas mono in
+  assert_bool ("the contradictory markers were not refused E6001: " ^ out)
+    (contains out "codes=E6001")
 
 let test_an_allocation_bound_covers_a_dynamic_shape _ =
   let mono, pragmas =
@@ -1070,6 +1847,27 @@ let test_an_allocation_bound_is_checked_against_the_contract _ =
   assert_bool ("the refusal did not name the charged peak: " ^ out)
     (contains out "its own peak is 64 bytes")
 
+(* EX6b: a dynamic allocation covered by an `Allocation` bound is charged in
+   the placement plan at that bound, not only in the cross-call fold. The
+   placement peak includes the declared bytes, so a bounded dynamic allocation
+   plus the function's words over the SKU capacity refuses E6010. *)
+let test_an_allocation_bound_is_charged_in_the_placement_plan _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ "Liquid_Hw_Strict"; hw_requires_alloc "dyn" 64 64 ]
+      ~bodies:[ dynamic_allocation_body ] ()
+  in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono in
+  assert_bool ("a bounded dynamic allocation over the capacity was not refused: " ^ out)
+    (contains out "E6010");
+  assert_bool ("the bounded dynamic allocation hit E6049 instead: " ^ out)
+    (not (contains out "E6049"));
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 128) ~pragmas mono
+  in
+  assert_bool ("the bounded dynamic allocation was refused under 128: " ^ admitted)
+    (contains admitted "verdict=admitted")
+
 let test_conflicting_allocation_bounds_are_refused _ =
   let mono, pragmas =
     allocation_prepared
@@ -1085,8 +1883,8 @@ let test_conflicting_allocation_bounds_are_refused _ =
 
 (* EX6b: a dynamic-size allocation is seen in every expression position, not
    only when it is bound to a local. `return allocateBuffer(n)` is refused by
-   `Liquid_Hw_Strict` (`E6048`) and its `Allocation` bound is charged in the
-   function summary (`E6049` when the bound exceeds `Bytes`). *)
+   the default check and `Liquid_Hw_Strict` (`E6048`) and its `Allocation` bound
+   is charged in the function summary (`E6049` when the bound exceeds `Bytes`). *)
 let unbound_dynamic_allocation_body =
   "function dyn_return(n: Index): Address[Float64] is\n\
    \        return allocateBuffer(n);\n\
@@ -1104,8 +1902,21 @@ let test_strict_mode_refuses_an_unbound_dynamic_allocation _ =
     (contains out "codes=E6048");
   assert_bool ("the strict refusal did not name the allocation: " ^ out)
     (contains out "dynamic allocation");
-  let control = gate_in_child ~machine:(tiny_machine_profile 256) ~pragmas:[] mono in
-  assert_equal "admitted" control
+  let default_out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas:[] mono
+  in
+  assert_bool ("the default build did not refuse the returned allocation E6048: "
+               ^ default_out)
+    (contains default_out "codes=E6048");
+  let mono_relaxed, relaxed_pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Relaxed" ]
+      ~bodies:[ unbound_dynamic_allocation_body ] ()
+  in
+  let relaxed =
+    gate_in_child ~machine:(tiny_machine_profile 256)
+      ~pragmas:relaxed_pragmas mono_relaxed
+  in
+  assert_equal "admitted" relaxed
 
 let test_an_allocation_bound_charges_an_unbound_dynamic_allocation _ =
   let mono, pragmas =
@@ -1146,11 +1957,162 @@ let test_a_nonbinding_static_allocation_is_charged _ =
   assert_bool ("the returned oversized allocation did not refuse E6009: " ^ codes)
     (contains codes "E6009")
 
+(* EX6b: a module-level `constant` is a compile-time value, so an allocation
+   sized by it is static: strict mode admits it and the placement is charged
+   at the constant's byte size rather than refused `E6048`. *)
+let module_constant_allocation_body =
+  "constant CAP: Index := 4;\n\
+   function sized(): Float64 is\n\
+   \        var t: Address[Float64] := allocateBuffer(CAP);\n\
+   \        t[0] := 1.5;\n\
+   \        return peek(t);\n\
+    end;"
+
+let test_a_module_constant_sizes_an_allocation _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ module_constant_allocation_body ] ()
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the module-constant allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the module-constant allocation was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  assert_bool ("the module-constant allocation hit E6048: " ^ admitted)
+    (not (contains admitted "E6048"))
+
+(* EX6b: a local binding initialized to a compile-time constant is resolved
+   the same way, so an allocation sized by a `let` binding is static. A `var`
+   that is later reassigned loses its constant value and is refused E6048. *)
+let local_constant_allocation_body =
+  "function sized_local(): Float64 is\n\
+   \        let cap: Index := 4;\n\
+   \        var t: Address[Float64] := allocateBuffer(cap);\n\
+   \        t[0] := 1.5;\n\
+   \        return peek(t);\n\
+    end;"
+
+let test_a_local_constant_sizes_an_allocation _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ local_constant_allocation_body ] ()
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the local-constant allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the local-constant allocation was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  assert_bool ("the local-constant allocation hit E6048: " ^ admitted)
+    (not (contains admitted "E6048"))
+
+let reassigned_local_allocation_body =
+  "function reassigned(): Address[Float64] is\n\
+   \        var cap: Index := 4;\n\
+   \        let eight: Index := 8;\n\
+   \        cap := eight;\n\
+   \        return allocateBuffer(cap);\n\
+    end;"
+
+let test_a_reassigned_local_is_not_constant _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ reassigned_local_allocation_body ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the reassigned local allocation was not refused E6048: " ^ out)
+    (contains out "codes=E6048")
+
+(* EX6b: arithmetic over known constants (`trappingAdd`, `trappingSubtract`,
+   `trappingMultiply`, `trappingDivide`) is itself a compile-time constant,
+   so `allocateBuffer(two * 3)` is charged 48 bytes and strict mode admits it,
+   and a loop bound over constants gives the trip count. Overflowing results
+   are not treated as constants. *)
+let arithmetic_allocation_body =
+  "function expr_sized(): Float64 is\n\
+   \        let two: Index := 2;\n\
+   \        var t: Address[Float64] := allocateBuffer(two * 3);\n\
+   \        t[0] := 1.5;\n\
+   \        return peek(t);\n\
+    end;"
+
+let arithmetic_loop_body =
+  "function expr_loopy(): Float64 is\n\
+   \        let one: Index := 1;\n\
+   \        var total: Float64 := 0.0;\n\
+   \        for i from 0 to one + 1 do\n\
+   \            var t: Address[Float64] := allocateBuffer(4);\n\
+   \            t[0] := 1.5;\n\
+   \            total := total + peek(t);\n\
+   \        end for;\n\
+   \        return total;\n\
+    end;"
+
+let test_a_constant_expression_sizes_an_allocation _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ arithmetic_allocation_body ] ()
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the constant-expression allocation was not charged: " ^ json)
+    (contains json "\"bytes\":48");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the constant-expression allocation was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  assert_bool ("the constant-expression allocation hit E6048: " ^ admitted)
+    (not (contains admitted "E6048"));
+  let loop_mono = allocation_fixture ~bodies:[ arithmetic_loop_body ] in
+  let loop_json = HardwareBoundsGate.plan_json loop_mono in
+  assert_bool ("the constant-expression loop bound was not resolved: " ^ loop_json)
+    (contains loop_json "\"bytes\":96")
+
+(* EX6b: arithmetic folding is for `Austral.Pervasive`'s own trapping
+   methods, not for a user function whose name ends the same way. A module
+   definition named `faketrappingAdd` returns its own body's result, so a
+   call to it is not a compile-time constant: the allocation stays dynamic
+   and strict mode refuses it `E6048`. *)
+let fake_arithmetic_helper_body =
+  "function faketrappingAdd(a: Index, b: Index): Index is\n\
+   \        return a + b;\n\
+   \    end;"
+
+let fake_arithmetic_allocation_body =
+  "function expr_sized(): Float64 is\n\
+   \        var t: Address[Float64] := allocateBuffer(faketrappingAdd(2, 3));\n\
+   \        t[0] := 1.5;\n\
+   \        return peek(t);\n\
+   \    end;"
+
+let test_a_suffix_named_user_call_is_not_constant _ =
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ fake_arithmetic_helper_body;
+                fake_arithmetic_allocation_body ] ()
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("a user call with a trappingAdd suffix was folded: " ^ json)
+    (not (contains json "\"bytes\":40"));
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the suffix-named user call was treated as a constant size: "
+               ^ out)
+    (contains out "E6048")
+
 (* EX6b: a call through a function pointer has an unknown target. Under a
    declared capacity profile the fold cannot bound the callee's working set,
-   so the gate refuses it (`E6050`) instead of silently ignoring the callee; a
-   module with no capacity profile leaves the call to the producer's own
-   checks and is still admitted. *)
+   so the gate refuses it (`E6050`) instead of silently ignoring the callee;
+   the resolved profile includes the bridge default, so a module with no
+   explicit SKU also refuses the call. *)
 (* EX6b: a constant-bound `for` loop allocates once per iteration and the
    arena never frees, so the charge is the byte size times the trip count
    (`for i from 0 to 3` runs four times: 4 * 32 = 128 bytes). An unknown-trip
@@ -1170,12 +2132,14 @@ let constant_loop_allocation_body =
 let unknown_loop_allocation_body =
   "function loopy(n: Nat64): Float64 is\n\
    \        var i: Nat64 := n;\n\
+   \        var total: Float64 := 0.0;\n\
    \        while i > 0 do\n\
    \            var t: Address[Float64] := allocateBuffer(4);\n\
    \            t[0] := 1.5;\n\
+   \            total := total + peek(t);\n\
    \            i := i - 1;\n\
    \        end while;\n\
-   \        return 0.0;\n\
+   \        return total;\n\
     end;"
 
 let unknown_for_loop_allocation_body =
@@ -1216,8 +2180,7 @@ let test_an_allocation_in_an_unknown_loop_is_refused _ =
     allocation_prepared ~bodies:[ unknown_loop_allocation_body ] ()
   in
   let control = gate_probe_in_child ~pragmas:pragmas2 mono2 in
-  assert_bool ("the default-profile while-loop control was not refused E6051: "
-               ^ control)
+  assert_bool ("the default-profile control was not refused E6051: " ^ control)
     (contains control "E6051")
 
 let unknown_condition_allocation_body =
@@ -1252,6 +2215,121 @@ let test_a_while_condition_allocation_is_refused _ =
                ^ control)
     (contains control "E6051")
 
+(* EX6b: a static tile inside an unknown-trip loop is promoted to register
+   variables by the lowering, so no heap allocation is emitted for it. It must
+   not be refused as an unbounded loop allocation (`E6051`); the placement walk
+   and the fold already skip tiles. *)
+let tile_in_unknown_loop_body =
+  "function loopy(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var total: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            var t: Address[Float64] := allocateBuffer(4);\n\
+   \            t[0] := 1.5;\n\
+   \            total := total + t[0];\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return total;\n\
+    end;"
+
+let tile_profile capacity =
+  Printf.sprintf
+    {|{"name":"tile_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8","f64"]},"spaces":[{"space":"cpu_dram","capacity":%d,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
+    capacity
+
+let test_a_tile_in_an_unknown_loop_is_not_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tile_profile 256) ]
+      ~bodies:[ tile_in_unknown_loop_body ] ()
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the loop tile was not claimed as a register array: " ^ json)
+    (contains json "\"name\":\"reg t\"");
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the register tile in a while loop was refused E6051: " ^ out)
+    (not (contains out "E6051"))
+
+(* EX6b: under sandbox lowering (`--lfi-sandbox` / `AVM_LFI_SANDBOX=1`) the
+   lowering does not promote a static tile to registers, so the allocation is
+   a real heap block: the gate must report no registers, charge the block and
+   refuse the unknown-trip loop `E6051` (skipping it as a tile would miss an
+   allocation the emitted code really performs each iteration). *)
+let test_a_tile_in_a_sandboxed_unknown_loop_is_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tile_profile 256) ]
+      ~bodies:[ tile_in_unknown_loop_body ] ()
+  in
+  let saved = !Compiler_cps.sandbox_enabled in
+  Compiler_cps.sandbox_enabled := true;
+  let json = HardwareBoundsGate.plan_json mono in
+  Compiler_cps.sandbox_enabled := saved;
+  assert_bool ("the sandboxed loop tile was still claimed as a register array: " ^ json)
+    (contains json "\"registers\":[]");
+  let out =
+    gate_probe_in_child ~sandbox:true
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the sandboxed loop allocation was not refused E6051: " ^ out)
+    (contains out "E6051")
+
+(* EX6b: a module `constant` initializer runs at startup and can hold bytes
+   across a call. Its call is a root of the cross-call fold like a function
+   body, so a buffer allocated in the initializer and passed to a callee
+   composes against the callee's peak. *)
+let test_a_constant_initializer_call_composes_in_the_fold _ =
+  let open Stages.Mtast in
+  (* Built at the monomorphic level: the frontend restricts a module
+     `constant` initializer to a constant expression, so a startup call with an
+     allocation argument cannot be written in source. *)
+  let callee_id = Id.fresh_decl_id () in
+  let alloc count =
+    MEmbed
+      ( tile_ty,
+        "au_calloc($1, $2)",
+        [ MSizeOf MonoType.MonoDoubleFloat; MIntConstant count ] )
+  in
+  let outer =
+    MFunction
+      ( callee_id,
+        Identifier.make_ident "outer",
+        [ MValueParameter (Identifier.make_ident "p", tile_ty) ],
+        MonoType.MonoDoubleFloat,
+        MBlock
+          ( MLetTmp (Identifier.make_ident "tmp", tile_ty, alloc "4"),
+            MReturn (MIntConstant "0") ) )
+  in
+  let constant =
+    MConstant
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "C",
+        MonoType.MonoDoubleFloat,
+        MConcreteFuncall
+          (callee_id, qid "outer", [ alloc "6" ], MonoType.MonoDoubleFloat) )
+  in
+  let mono =
+    MonoModule (Identifier.make_mod_name "Tiles", [ constant; outer ])
+  in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 72) ~pragmas mono
+  in
+  assert_bool ("the constant initializer's call was not refused E6027: " ^ out)
+    (contains out "E6027");
+  assert_bool ("the refusal did not name the constant root and callee: " ^ out)
+    (contains out "constant C -> outer");
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono
+  in
+  assert_bool
+    ("the constant initializer's call was not admitted under a larger space: "
+     ^ admitted)
+    (contains admitted "verdict=admitted")
+
 let test_an_allocation_in_a_non_constant_for_loop_is_refused _ =
   let mono, pragmas =
     allocation_prepared
@@ -1271,7 +2349,8 @@ let test_an_allocation_in_a_non_constant_for_loop_is_refused _ =
     allocation_prepared ~bodies:[ unknown_for_loop_allocation_body ] ()
   in
   let control = gate_probe_in_child ~pragmas:pragmas2 mono2 in
-  assert_bool ("the default-profile for-loop control was not refused E6051: " ^ control)
+  assert_bool ("the default-profile for-loop control was not refused E6051: "
+               ^ control)
     (contains control "E6051")
 
 (* EX6b: sibling `if`/`case` branches execute one at a time, so the capacity
@@ -1348,9 +2427,29 @@ let test_an_indirect_call_is_refused_under_capacity _ =
   assert_bool ("the refusal did not name the caller and pointer: " ^ out)
     (contains out "'indirect' calls through function pointer 'fptr'");
   let control = gate_probe_in_child ~pragmas mono in
-  assert_bool ("the default-profile indirect-call control was not refused E6050: "
-               ^ control)
+  assert_bool ("the default-profile control was not refused E6050: " ^ control)
     (contains control "codes=E6050")
+
+(* EX6b: the OCaml-side fold and the E6050/E6051 scanners run against the
+   resolved machine profile, including the bridge's compiled-in default SKU,
+   not only an explicit `Liquid_Sku` or environment value. *)
+let test_the_default_profile_runs_the_capacity_fold _ =
+  let body =
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        if n > 0 then\n\
+     \            return peek(t) + spin(n - 1);\n\
+     \        end if;\n\
+     \        return peek(t);\n\
+      end;"
+  in
+  let mono, pragmas = allocation_prepared ~bodies:[ body ] () in
+  let out = gate_probe_in_child ~pragmas mono in
+  assert_bool ("the default profile did not refuse the allocating recursion: " ^ out)
+    (contains out "codes=E6028");
+  assert_bool ("the default-profile fold did not name the cycle: " ^ out)
+    (contains out "'spin' calls itself")
 
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
@@ -1958,6 +3057,390 @@ let test_the_enclosure_denominator_is_the_goal_list _ =
   | _ -> assert_failure "a row set shorter than the leg's goal list was stated"
   | exception RefinementRows.Incomplete _ -> ()
 
+let test_loop_call_before_allocation_is_refused _ =
+  let bodies =
+    [ "function calm(): Float64 is\n\
+       \        var c: Address[Float64] := allocateBuffer(8);\n\
+       \        c[0] := 1.5;\n\
+       \        return peek(c);\n\
+        end;";
+      "function loopy(): Float64 is\n\
+       \        var acc: Float64 := 0.0;\n\
+       \        for i from 0 to 3 do\n\
+       \            acc := acc + calm();\n\
+       \            var t: Address[Float64] := allocateBuffer(4);\n\
+       \            t[0] := 2.5;\n\
+       \            acc := acc + peek(t);\n\
+       \        end for;\n\
+       \        return acc;\n\
+        end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let tight =
+    gate_probe_in_child ~machine:(tiny_machine_profile 160) ~pragmas mono
+  in
+  assert_bool ("the loop call was not refused E6027: " ^ tight)
+    (contains tight "codes=E6027");
+  assert_bool ("the refusal did not name the loop caller and callee: " ^ tight)
+    (contains tight "loopy -> calm");
+  (* The loop runs four times, so the callee's 64-byte allocation repeats:
+     128 bytes of loop allocations + 4 * 64 = 384 bytes, not 128 + 64. *)
+  let over = gate_probe_in_child ~machine:(tiny_machine_profile 192) ~pragmas mono in
+  assert_bool ("the loop call was not multiplied by the trip count: " ^ over)
+    (contains over "codes=E6027");
+  assert_bool ("the multiplied refusal did not name the loop caller and callee: "
+               ^ over)
+    (contains over "loopy -> calm");
+  let roomy = gate_in_child ~machine:(tiny_machine_profile 384) ~pragmas mono in
+  assert_equal "admitted" roomy
+
+(* EX6b: a recursion whose activation allocates through a callee outside the
+   cycle is unbounded too (E6028). The arena never frees, so bytes an
+   allocating callee leaves behind grow with the recursion depth even when the
+   recursive function allocates nothing itself. *)
+let test_a_recursion_through_an_allocating_callee_is_refused _ =
+  let bodies =
+    [ "function calm(): Float64 is\n\
+       \        var c: Address[Float64] := allocateBuffer(4);\n\
+       \        c[0] := 1.5;\n\
+       \        return peek(c);\n\
+        end;";
+      "function spin(n: Nat64): Float64 is\n\
+       \        if n > 0 then\n\
+       \            return calm() + spin(n - 1);\n\
+       \        end if;\n\
+       \        return 0.0;\n\
+        end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool
+    ("the recursion through an allocating callee was not refused E6028: " ^ out)
+    (contains out "codes=E6028");
+  assert_bool ("the refusal did not name the cycle: " ^ out)
+    (contains out "'spin' calls itself")
+
+(* EX6b: `au_realloc` is the other heap allocator `Austral.Memory` uses. Its
+   total byte count is charged like `au_calloc`'s product: a constant one is a
+   placement (E6009 when oversized), a dynamic one is refused E6048, and one
+   inside a non-constant loop is refused E6051. *)
+let realloc_static_body =
+  "function resized(): Address[Float64] is\n\
+   \        var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, 32);\n\
+   \        return p;\n\
+    end;"
+
+let realloc_dynamic_body =
+  "function resized(n: Index): Address[Float64] is\n\
+   \        var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, n);\n\
+   \        return p;\n\
+    end;"
+
+let realloc_loop_body =
+  "function resized(n: Index): Float64 is\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        for i from 0 to n do\n\
+   \            var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, 32);\n\
+   \            p[0] := 1.5;\n\
+   \            acc := acc + peek(p);\n\
+   \        end for;\n\
+   \        return acc;\n\
+    end;"
+
+let test_a_realloc_allocation_is_charged _ =
+  let mono = allocation_fixture ~bodies:[ realloc_static_body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the realloc allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 16) ~pragmas mono in
+  assert_bool ("the oversized realloc did not refuse E6009: " ^ codes)
+    (contains codes "E6009");
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ realloc_dynamic_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the dynamic realloc was not refused E6048: " ^ out)
+    (contains out "E6048");
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ realloc_loop_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the realloc in an unknown loop was not refused E6051: " ^ out)
+    (contains out "E6051")
+
+(* EX6b: a call through a function pointer is an unknown callee. Under a
+   capacity profile with no `cpu_dram` space the E6050 capacity refusal does
+   not run, so a `Liquid_Hw_Strict` module must still refuse the indirect call
+   as an uncontracted callee (`E6052`) rather than admitting it. *)
+let npu_only_profile =
+  {|{"name":"npu_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8"]},"spaces":[{"space":"npu_sram","capacity":256,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
+
+let test_a_strict_indirect_call_is_refused _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "indirect",
+        [],
+        MonoType.MonoDoubleFloat,
+        MReturn
+          (MFptrCall
+             (Identifier.make_ident "fptr", [], MonoType.MonoDoubleFloat)) )
+  in
+  let mono = MonoModule (Identifier.make_mod_name "Indirect", [ decl ]) in
+  let pragmas =
+    [ Common.LiquidPragma ("Profile", "Emit");
+      Common.LiquidPragma ("Hw_Strict", "") ]
+  in
+  let out =
+    gate_probe_in_child ~machine:npu_only_profile ~pragmas mono
+  in
+  assert_bool ("the strict indirect call was not refused E6052: " ^ out)
+    (contains out "codes=E6052");
+  assert_bool ("the strict refusal did not name the caller and pointer: " ^ out)
+    (contains out "'indirect': function pointer 'fptr'");
+  let control =
+    gate_probe_in_child ~machine:npu_only_profile
+      ~pragmas:[ Common.LiquidPragma ("Profile", "Emit") ] mono
+  in
+  assert_bool ("the non-strict indirect call control was refused: " ^ control)
+    (contains control "verdict=admitted")
+
+(* EX6b: calling an allocating local callee inside an unknown-trip loop is an
+   unbounded allocation too: each iteration runs the callee and the arena never
+   frees its block. The scanner follows local callees, including a callee that
+   allocates only through another local callee, and the E6051 refusal names the
+   call site. A call to the same callee outside a loop is still admitted. *)
+let loop_callee_allocates_body =
+  "function calm(): Float64 is\n\
+   \        var c: Address[Float64] := allocateBuffer(4);\n\
+   \        c[0] := 1.5;\n\
+   \        return peek(c);\n\
+   \    end;"
+
+let loop_callee_via_other_body =
+  "function calm2(): Float64 is\n\
+   \        return calm();\n\
+   \    end;"
+
+let loop_call_allocating_body =
+  "function loopy(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            acc := acc + calm2();\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let test_a_loop_call_to_an_allocating_callee_is_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ loop_callee_allocates_body; loop_callee_via_other_body;
+                loop_call_allocating_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool
+    ("the call to an allocating callee in a while loop was not refused E6051: "
+     ^ out)
+    (contains out "codes=E6051");
+  assert_bool ("the refusal did not name the call site: " ^ out)
+    (contains out "call to calm2");
+  let mono_control, pragmas_control =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ loop_callee_allocates_body; loop_callee_via_other_body ] ()
+  in
+  let admitted =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas_control)
+      mono_control
+  in
+  assert_bool ("the allocating callee control was refused: " ^ admitted)
+    (contains admitted "verdict=admitted")
+
+(* EX6b: a call inside a constant-bound loop whose range is empty never runs,
+   so it is not a call edge. Before this fix the zero-multiplicity edge still
+   made the caller look recursive and refused E6028. *)
+let zero_trip_loop_call_body tripped =
+  Printf.sprintf
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            var v: Float64 := spin(n - 1);\n\
+     \            acc := acc + v;\n\
+     \            acc := acc + peek(t);\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    tripped
+
+let test_a_zero_trip_loop_call_is_not_an_edge _ =
+  let mono = allocation_fixture ~bodies:[ zero_trip_loop_call_body "1 to 0" ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the zero-trip loop self-call was refused: " ^ out)
+    (contains out "verdict=admitted");
+  (* Control: the same loop with two real iterations is still a recursion. *)
+  let mono = allocation_fixture ~bodies:[ zero_trip_loop_call_body "0 to 1" ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the real loop self-call was not refused E6028: " ^ out)
+    (contains out "codes=E6028")
+
+(* EX6b: a callee whose only allocation sits in a `for` loop with an empty
+   constant range (`from 1 to 0`) never allocates. It must not be marked as
+   an allocating callee by the fixed point, and its own empty loop inside a
+   `while` must not be refused `E6051` either. *)
+let zero_trip_helper_body range =
+  Printf.sprintf
+    "function calm(): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            var t: Address[Float64] := allocateBuffer(4);\n\
+     \            t[0] := 1.5;\n\
+     \            acc := acc + peek(t);\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    range
+
+let loop_call_zero_trip_callee_body =
+  "function loopy(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            acc := acc + calm();\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let zero_trip_loop_in_while_body =
+  "function loopy2(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            for j from 1 to 0 do\n\
+   \                var t: Address[Float64] := allocateBuffer(4);\n\
+   \                t[0] := 1.5;\n\
+   \                acc := acc + peek(t);\n\
+   \            end for;\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let test_a_zero_trip_loop_body_allocates_nothing _ =
+  let run bodies =
+    let mono, pragmas =
+      allocation_prepared
+        ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+        ~bodies ()
+    in
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  let admitted =
+    run [ zero_trip_helper_body "1 to 0"; loop_call_zero_trip_callee_body;
+          zero_trip_loop_in_while_body ]
+  in
+  assert_bool ("the zero-trip loop allocation was refused E6051: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: a one-iteration loop really allocates, so the call in the
+     unknown loop is still refused E6051. *)
+  let control =
+    run [ zero_trip_helper_body "0 to 0"; loop_call_zero_trip_callee_body ]
+  in
+  assert_bool ("the allocating callee control was not refused E6051: " ^ control)
+    (contains control "codes=E6051");
+  assert_bool ("the refusal did not name the call site: " ^ control)
+    (contains control "call to calm")
+
+(* EX6b: a record or union constructor lowers to `__record_new`/`__union_new`,
+   which allocate the constructed value through `au_alloc` in the module
+   arena. The gate must charge that allocation: a 16-field record is 128 bytes,
+   and an `Option` union's widest case has one field, so it is 16 bytes. *)
+let constructor_fixture ?(extra = "") body =
+  let aum =
+    "pragma Unsafe_Module;\n\n"
+    ^ "module body Constructors is\n"
+    ^ "    record Big: Free is\n"
+    ^ "        a: Int64;\n        b: Int64;\n        c: Int64;\n        d: Int64;\n"
+    ^ "        e: Int64;\n        f: Int64;\n        g: Int64;\n        h: Int64;\n"
+    ^ "        i: Int64;\n        j: Int64;\n        k: Int64;\n        l: Int64;\n"
+    ^ "        m: Int64;\n        n: Int64;\n        o: Int64;\n        p: Int64;\n"
+    ^ "    end;\n\n"
+    ^ "    " ^ extra ^ "\n"
+    ^ "    " ^ body ^ "\n"
+    ^ "end module body.\n"
+  in
+  match prepare_source aum with
+  | _, prepared -> prepared.Compiler.prepared_mono
+  | exception Error.Austral_error e ->
+      assert_failure ("the constructor fixture failed the frontend:\n" ^ error_text e)
+
+let constructor_record_body =
+  "function make(): Int64 is\n\
+   \        let r: Big := Big(a => 1, b => 2, c => 3, d => 4, e => 5, f => 6,\n\
+   \                        g => 7, h => 8, i => 9, j => 10, k => 11, l => 12,\n\
+   \                        m => 13, n => 14, o => 15, p => 16);\n\
+   \        return r.a;\n\
+   \    end;"
+
+let constructor_union_body =
+  "function some(n: Int64): Int64 is\n\
+   \        let opt: Option[Int64] := Some(value => n);\n\
+   \        case opt of\n\
+   \            when Some(value: Int64) do\n\
+   \                return value;\n\
+   \            when None do\n\
+   \                return 0;\n\
+   \        end case;\n\
+   \    end;"
+
+let test_a_constructor_allocation_is_charged _ =
+  let mono = constructor_fixture constructor_record_body in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the record constructor was not charged: " ^ json)
+    (contains json "\"name\":\"alloc r\"");
+  assert_bool ("the record constructor was not charged 128 bytes: " ^ json)
+    (contains json "\"bytes\":128");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono in
+  assert_bool ("the oversized record constructor was not refused E6009: " ^ out)
+    (contains out "codes=E6009");
+  let mono_union = constructor_fixture constructor_union_body in
+  let json_union = HardwareBoundsGate.plan_json mono_union in
+  assert_bool ("the union constructor was not charged: " ^ json_union)
+    (contains json_union "\"name\":\"alloc opt\"");
+  assert_bool ("the union constructor was not charged 16 bytes: " ^ json_union)
+    (contains json_union "\"bytes\":16")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -1987,11 +3470,21 @@ let suite =
       >:: test_an_escaping_allocator_buffer_is_not_a_tile;
       "a constant allocation is a memory placement"
       >:: test_a_constant_allocation_is_a_memory_placement;
+            "a constant initializer allocation is charged"
+        >:: test_a_constant_initializer_allocation_is_charged;
+      "an overflowed constant allocation is refused at compile time"
+        >:: test_an_overflowing_constant_allocation_is_refused;
+            "an overflowed loop allocation is refused at compile time"
+      >:: test_an_overflowing_loop_allocation_is_refused;
+      "an overflowed loop range is refused at compile time"
+      >:: test_an_overflowing_loop_range_is_refused;
       "an oversized allocation is refused at compile time"
-      >:: test_an_oversized_allocation_is_refused_at_compile_time;
+        >:: test_an_oversized_allocation_is_refused_at_compile_time;
       "a peak live allocation set is refused at compile time"
       >:: test_a_peak_live_allocation_set_is_refused_at_compile_time;
-            "a bounded allocation is admitted under a tiny SKU"
+            "a case binding overlaps an allocation in its branch"
+        >:: test_a_case_binding_is_live_through_its_branch;
+      "a bounded allocation is admitted under a tiny SKU"
         >:: test_a_bounded_allocation_is_admitted_under_a_tiny_sku;
       "a module-declared SKU selects the profile and records its digest"
         >:: test_a_module_declared_sku_selects_the_profile;
@@ -2003,6 +3496,8 @@ let suite =
         >:: test_an_unreadable_explicit_env_profile_is_refused;
       "a module SKU wins over an unreadable environment profile"
         >:: test_a_module_sku_wins_over_an_unreadable_environment_profile;
+      "an unreadable environment profile is recorded"
+        >:: test_an_unreadable_environment_profile_is_recorded;
       "an explicit host profile is recorded with its digest"
         >:: test_an_explicit_host_profile_is_recorded;
       "a default profile is recorded"
@@ -2023,30 +3518,72 @@ let suite =
         >:: test_a_capacity_contract_cuts_recursive_admission;
       "a capacity contract is a cut point for callers"
         >:: test_a_capacity_contract_is_a_cut_point_for_callers;
+      "a contracted terminal is named by its contract"
+        >:: test_a_contracted_terminal_is_named_by_its_contract;
+      "a foreign contract is a cut point for callers"
+        >:: test_a_foreign_contract_is_a_cut_point_for_callers;
+      "an imported contract is a cut point for callers"
+        >:: test_an_imported_contract_is_a_cut_point_for_callers;
+      "strict mode refuses uncontracted external calls"
+        >:: test_strict_mode_refuses_uncontracted_calls;
+      "an imported alias contract matches either name"
+        >:: test_an_imported_alias_contract_matches_either_name;
+      "a local function shadows an imported declaration name"
+        >:: test_a_local_function_shadows_an_imported_declaration_name;
+      "an imported method contract is a cut point for callers"
+        >:: test_an_imported_method_contract_is_a_cut_point_for_callers;
+      "a local method contract binds the method summary"
+        >:: test_a_local_method_contract_binds_its_summary;
       "a too-small capacity contract is refused as E6049"
         >:: test_a_too_small_capacity_contract_is_refused;
       "a capacity contract must hold across recursion"
         >:: test_a_capacity_contract_must_hold_across_recursion;
       "conflicting capacity contracts are refused"
         >:: test_conflicting_capacity_contracts_are_refused;
+      "a duplicate capacity contract field is refused"
+        >:: test_a_duplicate_capacity_contract_field_is_refused;
       "a depth-parameterized contract admits growing recursion"
         >:: test_a_depth_parameterized_contract_admits_growing_recursion;
       "a depth-parameterized contract checks the declared depth"
         >:: test_a_depth_parameterized_contract_checks_the_depth;
+      "a huge depth contract does not stall the gate"
+        >:: test_a_huge_depth_contract_does_not_stall_the_gate;
+      "an overflowing contract reach is refused"
+        >:: test_an_overflowing_contract_reach_is_refused;
       "conflicting capacity contract depths are refused"
         >:: test_conflicting_capacity_contract_depths_are_refused;
       "an allocation bound covers a dynamic shape"
         >:: test_an_allocation_bound_covers_a_dynamic_shape;
       "an allocation bound is checked against the contract"
         >:: test_an_allocation_bound_is_checked_against_the_contract;
+      "an allocation bound is charged in the placement plan"
+        >:: test_an_allocation_bound_is_charged_in_the_placement_plan;
       "conflicting allocation bounds are refused"
         >:: test_conflicting_allocation_bounds_are_refused;
+      "a zero allocation bound is refused"
+        >:: test_a_zero_allocation_bound_is_refused;
+      "an invalid gate contract is refused"
+        >:: test_an_invalid_gate_contract_is_refused;
+      "strict and relaxed mode markers conflict"
+        >:: test_strict_and_relaxed_markers_conflict;
       "strict mode refuses an unbound dynamic allocation"
         >:: test_strict_mode_refuses_an_unbound_dynamic_allocation;
       "an allocation bound charges an unbound dynamic allocation"
         >:: test_an_allocation_bound_charges_an_unbound_dynamic_allocation;
       "a non-binding static allocation is charged"
         >:: test_a_nonbinding_static_allocation_is_charged;
+      "a module constant sizes an allocation"
+        >:: test_a_module_constant_sizes_an_allocation;
+      "a local constant sizes an allocation"
+        >:: test_a_local_constant_sizes_an_allocation;
+      "a reassigned local is not constant"
+        >:: test_a_reassigned_local_is_not_constant;
+      "a constant expression sizes an allocation and a loop"
+        >:: test_a_constant_expression_sizes_an_allocation;
+      "a suffix-named user call is not constant arithmetic"
+        >:: test_a_suffix_named_user_call_is_not_constant;
+      "a negative constant allocation is refused"
+        >:: test_a_negative_constant_allocation_is_refused;
       "a constant loop allocation is charged per iteration"
         >:: test_a_constant_loop_allocation_is_charged_per_iteration;
       "an allocation in an unknown loop is refused"
@@ -2055,10 +3592,18 @@ let suite =
         >:: test_an_allocation_in_a_non_constant_for_loop_is_refused;
       "an allocation in a while condition is refused"
         >:: test_a_while_condition_allocation_is_refused;
+      "a register tile in an unknown loop is not refused"
+        >:: test_a_tile_in_an_unknown_loop_is_not_refused;
+      "a sandboxed tile in an unknown loop is refused"
+        >:: test_a_tile_in_a_sandboxed_unknown_loop_is_refused;
+      "a constant initializer call composes in the fold"
+        >:: test_a_constant_initializer_call_composes_in_the_fold;
       "sibling branches compose by max"
         >:: test_sibling_branches_compose_by_max;
       "an indirect call is refused under capacity"
         >:: test_an_indirect_call_is_refused_under_capacity;
+      "the default profile runs the capacity fold"
+        >:: test_the_default_profile_runs_the_capacity_fold;
       "the refinement rows report the tile's spans and the pass's three bounds"
       >:: test_the_refinement_rows_report_the_tile;
       "a host with no StepMax or StackMax gets no bound stated"
@@ -2075,6 +3620,22 @@ let suite =
       >:: test_the_erasure_denominator_is_the_build;
       "the enclosure denominator is the leg's goal list"
       >:: test_the_enclosure_denominator_is_the_goal_list;
+      "a call before a loop allocation sees earlier iterations"
+        >:: test_loop_call_before_allocation_is_refused;
+      "a recursion through an allocating callee is refused"
+        >:: test_a_recursion_through_an_allocating_callee_is_refused;
+      "a realloc allocation is charged"
+        >:: test_a_realloc_allocation_is_charged;
+      "a strict indirect call is refused"
+        >:: test_a_strict_indirect_call_is_refused;
+      "a loop call to an allocating callee is refused"
+        >:: test_a_loop_call_to_an_allocating_callee_is_refused;
+      "a zero-trip loop call is not an edge"
+        >:: test_a_zero_trip_loop_call_is_not_an_edge;
+      "a zero-trip loop body allocates nothing"
+        >:: test_a_zero_trip_loop_body_allocates_nothing;
+      "a constructor allocation is charged"
+        >:: test_a_constructor_allocation_is_charged;
     ]
 
 let () = run_test_tt_main suite

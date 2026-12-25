@@ -4853,7 +4853,9 @@ version = "0.1.0"
 dependencies = [
  "austral_cranelift_bridge",
  "avm-manifest",
+ "curve25519-dalek",
  "libc",
+ "rand 0.8.8",
  "rcgen",
  "rustls",
  "serde",

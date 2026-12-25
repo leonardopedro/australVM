@@ -337,8 +337,8 @@ let make_pragma name args =
                recursive call's held bytes against the bound. A `Depth` turns a
                constant bound into a depth-parameterized one: the recursion may
                grow per activation, and `Bytes` is the peak reachable at that
-               declared depth. An `Allocation` bound charges each dynamic-size
-               allocation in the function as `m` bytes. *)
+               declared depth. An `Allocation` bound (positive bytes) charges each
+               dynamic-size allocation in the function as `m` bytes. *)
             let raise_err () =
               Errors.pragma_argument_error
                 ~pragma_name:s
@@ -356,8 +356,12 @@ let make_pragma name args =
               | _ -> raise_err ()
             in
             let known = [ "Function"; "Bytes"; "Depth"; "Allocation" ] in
+            let seen = Hashtbl.create 4 in
             List.iter
-              (fun (k, _) -> if not (List.mem k known) then raise_err ())
+              (fun (k, _) ->
+                if not (List.mem k known) then raise_err ();
+                if Hashtbl.mem seen k then raise_err ();
+                Hashtbl.add seen k ())
               fields;
             if List.length fields < 2 || List.length fields > 4 then
               raise_err ();
@@ -382,8 +386,8 @@ let make_pragma name args =
               match List.assoc_opt "Allocation" fields with
               | None -> ""
               | Some text ->
-                  (match int_of_string_opt (String.trim text) with
-                  | Some a when a >= 0 -> ";alloc=" ^ string_of_int a
+                                      (match int_of_string_opt (String.trim text) with
+                  | Some a when a >= 1 -> ";alloc=" ^ string_of_int a
                   | _ -> raise_err ())
             in
             (match int_of_string_opt bytes_text with
@@ -399,7 +403,8 @@ let make_pragma name args =
               liquid_with_contract ()
            | "Family" | "Indexed" | "Eq" | "Assume" | "Law" | "Rule" ->
               liquid_with_index ()
-           | "Measure" | "Fold" | "Descent" | "Hw_Strict" ->
+           | "Measure" | "Fold" | "Descent" | "Hw_Strict"
+           | "Hw_Relaxed" ->
               liquid_marker ()
            | "Hw_Requires" ->
               liquid_with_capacity_contract ()

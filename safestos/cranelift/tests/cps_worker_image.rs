@@ -421,11 +421,11 @@ fn the_vm_sandbox_option_runs_the_worker_through_the_wrapper() {
         "the wrapper's first argument must be the worker executable: {lines:?}"
     );
     assert!(
-        lines.iter().any(|a| *a == "--image"),
+        lines.contains(&"--image"),
         "the wrapper did not receive the worker args: {lines:?}"
     );
     assert!(
-        !lines.iter().any(|a| *a == "--vm-sandbox"),
+        !lines.contains(&"--vm-sandbox"),
         "the wrapper saw its own flag, which would recurse: {lines:?}"
     );
 }
