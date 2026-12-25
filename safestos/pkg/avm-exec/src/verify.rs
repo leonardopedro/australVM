@@ -223,12 +223,20 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
             // branch target keeps its origin when every path into that word
             // agrees on it, and loses it where two paths disagree. The graph
             // has one node per decoded word. A conditional branch carries an
-            // edge to its target and to its fall-through; an unconditional
-            // `b` only to its target; `bl` leaves for its callee and no edge
-            // comes back (a return is not this pass's to follow); and
-            // `br`/`blr`/`ret` end a path, because what they reach is not in
-            // the encoding. A target the scan cannot decode has no successor,
-            // and the word it lands on is scanned on its own terms.
+            // edge to its target and to its fall-through, except that `b`
+            // and the always-taken conditions (`b.al` and `b.nv`) only carry
+            // an edge to the target: a fall-through edge no execution can
+            // take adds a state to the join that would drop a fact the real
+            // path proves. A call (`bl` or `blr`) also carries an edge to its
+            // fall-through: the callee returns to the next word, and dropping
+            // the state there would forget a live copy across the call. A
+            // `ret` state is sent to every call fall-through below, so a copy
+            // a callee creates or spills is not lost when it returns. `ret` is
+            // also an indirect branch: its state reaches every landing pad
+            // just like `br`/`blr`, because a cell can move x30 to a `bti c`
+            // pad and return there. `br` ends a path, because what it reaches
+            // is not in the encoding. A target the scan cannot decode has no
+            // successor, and the word it lands on is scanned on its own terms.
             let successors: Vec<Vec<usize>> = words
                 .iter()
                 .enumerate()
@@ -240,14 +248,70 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             let lands =
                                 (target >= 0 && (target as usize) < code.len() && target % 4 == 0)
                                     .then_some(target as usize / 4);
-                            match name {
-                                "b" | "bl" => lands.into_iter().collect(),
-                                _ => lands.into_iter().chain(fallthrough).collect(),
+                            let zero_register_test = word & 0x1F == 31
+                                && (word & 0x7E00_0000 == 0x3400_0000
+                                    || word & 0x7E00_0000 == 0x3600_0000);
+                            // A compare-and-branch on the same register tests
+                            // a known relation: register conditions 1/3/6 are
+                            // ge/hs/eq (always taken) and 0/2/7 are gt/hi/ne
+                            // (never taken). The immediate form's condition 3
+                            // is `lo`, and `cblo x, #0` is never taken. An
+                            // immediate comparison against the zero register
+                            // (bits 4:0 = 31) is also constant: `eq #0`,
+                            // `ne #n` and `lo #n` are always taken, while
+                            // `eq #n`, `ne #0`, `lo #0`, `gt #n` and `hi #n`
+                            // are never taken for the 0..63 immediates.
+                            let compare_branch = compare_branch_delta(word).is_some();
+                            let compare_condition = (word >> 21) & 7;
+                            let compare_immediate = word & 0x0100_0000 != 0;
+                            let compare_immediate_value = (word >> 15) & 0x3F;
+                            let registers_equal = !compare_immediate
+                                && (word & 0x1F) == ((word >> 16) & 0x1F);
+                            let compare_zero = compare_branch
+                                && compare_immediate
+                                && word & 0x1F == 31;
+                            let compare_always = compare_branch
+                                && ((registers_equal
+                                    && matches!(compare_condition, 1 | 3 | 6))
+                                    || (compare_zero
+                                        && ((compare_condition == 6
+                                            && compare_immediate_value == 0)
+                                            || (matches!(compare_condition, 3 | 7)
+                                                && compare_immediate_value != 0))));
+                            let compare_never = compare_branch
+                                && ((registers_equal
+                                    && matches!(compare_condition, 0 | 2 | 7))
+                                    || (compare_immediate
+                                        && compare_condition == 3
+                                        && compare_immediate_value == 0)
+                                    || (compare_zero
+                                        && (matches!(compare_condition, 0 | 2)
+                                            || (compare_condition == 6
+                                                && compare_immediate_value != 0)
+                                            || (compare_condition == 7
+                                                && compare_immediate_value == 0))));
+                            let always_taken = name == "b"
+                                || (word & 0xFF00_0000 == 0x5400_0000
+                                    && matches!(word & 0xF, 0xE | 0xF))
+                                || (zero_register_test && word & 0x0100_0000 == 0)
+                                || compare_always;
+                            let never_taken = (zero_register_test
+                                && word & 0x0100_0000 != 0)
+                                || compare_never;
+                            if never_taken {
+                                fallthrough.into_iter().collect()
+                            } else if always_taken {
+                                lands.into_iter().collect()
+                            } else {
+                                lands.into_iter().chain(fallthrough).collect()
                             }
+                        }
+                        None if word & 0xFFFF_FC1F == 0xD63F_0000 => {
+                            fallthrough.into_iter().collect()
                         }
                         None if matches!(
                             word & 0xFFFF_FC1F,
-                            0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
+                            0xD61F_0000 | 0xD65F_0000
                         ) =>
                         {
                             Vec::new()
@@ -256,32 +320,178 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     }
                 })
                 .collect();
+            // A `ret` ends a path in the graph above. Its state is still the
+            // state a caller receives when the callee returns, so a return edge
+            // links it to every call fall-through. The fall-through index is
+            // where the caller continues after `bl` or `blr`.
+            let call_fallthroughs: Vec<usize> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    let is_call = word & 0xFC00_0000 == 0x9400_0000
+                        || word & 0xFFFF_FC1F == 0xD63F_0000;
+                    (is_call && index + 1 < words.len()).then_some(index + 1)
+                })
+                .collect();
+            let return_words: Vec<usize> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    (word & 0xFFFF_FC1F == 0xD65F_0000).then_some(index)
+                })
+                .collect();
+            let mut is_entry = vec![false; words.len()];
+            for symdef in &view.symdefs {
+                let at = symdef.offset as usize;
+                if at < code.len() && at % 4 == 0 {
+                    is_entry[at / 4] = true;
+                }
+            }
+            // Only ordinary branch joins intersect facts. A call, a branch or
+            // fall-through that enters a function entry, and an indirect
+            // transfer (`br`, `blr` or `ret`) to a landing pad, keep the
+            // caller's facts instead:
+            // intersecting them with an entry's empty seed dropped a copy the
+            // caller proved, so `mov x5, x21; bl helper` with helper `br x5`
+            // was admitted. Keeping extra facts can only make a branch check
+            // refuse more.
+            let mut predecessors: Vec<Vec<(usize, bool)>> = vec![Vec::new(); words.len()];
+            for (index, targets) in successors.iter().enumerate() {
+                let word = u32::from_le_bytes(words[index]);
+                let is_call = word & 0xFC00_0000 == 0x9400_0000;
+                for &target in targets {
+                    let keep_facts = is_call || is_entry[target];
+                    predecessors[target].push((index, keep_facts));
+                }
+            }
+            let landing_pads: Vec<usize> = words
+                .iter()
+                .enumerate()
+                .filter_map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    (word == BTI_C || is_entry[index]).then_some(index)
+                })
+                .collect();
+            let mut owner_of = vec![None; words.len()];
+            for (owner, symdef) in view.symdefs.iter().enumerate() {
+                let start = symdef.offset as usize / 4;
+                let end = (symdef.offset as usize + symdef.len as usize) / 4;
+                for slot in owner_of
+                    .iter_mut()
+                    .take(end.min(words.len()))
+                    .skip(start.min(words.len()))
+                {
+                    *slot = Some(owner);
+                }
+            }
+            for (index, word) in words.iter().enumerate() {
+                let word = u32::from_le_bytes(*word);
+                let is_indirect = matches!(
+                    word & 0xFFFF_FC1F,
+                    0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
+                );
+                if is_indirect {
+                    for &pad in &landing_pads {
+                        if is_entry[pad]
+                            && owner_of[index].is_some()
+                            && owner_of[index] == owner_of[pad]
+                        {
+                            continue;
+                        }
+                        predecessors[pad].push((index, true));
+                    }
+                }
+            }
+            for &return_word in &return_words {
+                for &return_site in &call_fallthroughs {
+                    predecessors[return_site].push((return_word, true));
+                }
+            }
             // `states[i]` is the state entering word `i`; `None` is "no path on
             // this graph has reached it yet". Every entry is seeded with the
             // empty state, because a function may be called from anywhere and
             // starts with nothing proven.
             let mut states: Vec<Option<State>> = vec![None; words.len()];
             let mut work: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-            for symdef in &view.symdefs {
-                let at = symdef.offset as usize;
-                if at < code.len() && at % 4 == 0 && states[at / 4].is_none() {
-                    states[at / 4] = Some(State::empty());
-                    work.push_back(at / 4);
+            for (index, entry) in is_entry.iter().enumerate() {
+                if *entry {
+                    states[index] = Some(State::empty());
+                    work.push_back(index);
                 }
             }
-            while let Some(index) = work.pop_front() {
-                let state = states[index].expect("a queued word has a state");
-                let out = transfer(u32::from_le_bytes(words[index]), index * 4, state);
-                for &successor in &successors[index] {
-                    let merged = match states[successor] {
-                        // Only what every predecessor agrees on survives a
-                        // join; anything else is not proven.
-                        Some(existing) => merge(existing, out),
-                        None => out,
+            // Recompute a word's input from every predecessor output. A later
+            // update can add a fact (a callee return adding provenance), so
+            // intersecting the new output with the old state would erase that
+            // fact again; recomputing from predecessor outputs keeps the join
+            // correct while the worklist runs.
+            let mut outputs: Vec<Option<State>> = vec![None; words.len()];
+            let recompute = |target: usize,
+                             outputs: &[Option<State>],
+                             states: &mut [Option<State>],
+                             work: &mut std::collections::VecDeque<usize>| {
+                let mut normal: Option<State> = None;
+                let mut returned: Option<State> = None;
+                for &(predecessor, is_return) in &predecessors[target] {
+                    let Some(out) = outputs[predecessor].as_ref() else {
+                        continue;
                     };
-                    if states[successor] != Some(merged) {
-                        states[successor] = Some(merged);
-                        work.push_back(successor);
+                    if is_return {
+                        returned = Some(match returned {
+                            Some(existing) => return_merge(existing, out.clone()),
+                            None => out.clone(),
+                        });
+                    } else {
+                        normal = Some(match normal {
+                            // Only what every predecessor agrees on survives a
+                            // join; anything else is not proven.
+                            Some(existing) => merge(existing, out.clone()),
+                            None => out.clone(),
+                        });
+                    }
+                }
+                let merged = match (normal, returned) {
+                    (Some(caller), Some(callee)) => return_merge(caller, callee),
+                    (Some(caller), None) => caller,
+                    (None, Some(callee)) => callee,
+                    (None, None) => return,
+                };
+                if states[target].as_ref() != Some(&merged) {
+                    states[target] = Some(merged);
+                    work.push_back(target);
+                }
+            };
+            while let Some(index) = work.pop_front() {
+                let Some(state) = states[index].clone() else {
+                    continue;
+                };
+                let word = u32::from_le_bytes(words[index]);
+                let out = transfer(word, index * 4, state);
+                if outputs[index].as_ref() == Some(&out) {
+                    continue;
+                }
+                outputs[index] = Some(out);
+                for &successor in &successors[index] {
+                    recompute(successor, &outputs, &mut states, &mut work);
+                }
+                if matches!(
+                    word & 0xFFFF_FC1F,
+                    0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
+                ) {
+                    for &pad in &landing_pads {
+                        if is_entry[pad]
+                            && owner_of[index].is_some()
+                            && owner_of[index] == owner_of[pad]
+                        {
+                            continue;
+                        }
+                        recompute(pad, &outputs, &mut states, &mut work);
+                    }
+                }
+                if word & 0xFFFF_FC1F == 0xD65F_0000 {
+                    for &return_site in &call_fallthroughs {
+                        recompute(return_site, &outputs, &mut states, &mut work);
                     }
                 }
             }
@@ -390,7 +600,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         // read here too — through a spill and a reload as well
                         // as through a `mov` chain.
                         let provenance =
-                            states[index].unwrap_or(State::empty()).regs[register as usize];
+                            states[index].clone().unwrap_or_else(State::empty).regs[register as usize];
                         if let Some((origin, copied_at)) = provenance {
                             let why = named_register(origin as u32).unwrap_or("a named register");
                             return Err(refuse(format!(
@@ -441,7 +651,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             count += 1;
                         }
                     }
-                    let state = states[index].unwrap_or(State::empty());
+                    let state = states[index].clone().unwrap_or_else(State::empty);
                     for &src in &sources[..count] {
                         // The register itself, or the register it copied.
                         let (named, copy) = match state.regs[src] {
@@ -463,6 +673,40 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         )));
                     }
                 }
+                // A memory copy moves bytes between memory addresses without
+                // naming a general register as the stored value, so the store
+                // check above does not see it. A copy whose source or
+                // destination may overlap a tracked slot can move a spilled
+                // named register into another slot or into unrelated memory,
+                // so refuse it at the copy.
+                if let Some((destination, source)) = memory_copy_pointers(word) {
+                    let state = states[index].clone().unwrap_or_else(State::empty);
+                    if let Some((slot, _, _)) = state.stack.first().copied() {
+                        let slots = state.stack.clone();
+                        let overlap = |register: usize| -> Option<i64> {
+                            let start = if register == 31 {
+                                Some(0)
+                            } else if let Some(offset) = state.frames[register] {
+                                Some(offset)
+                            } else if state.affine & (1u32 << register) != 0 {
+                                return Some(slot);
+                            } else {
+                                None
+                            };
+                            let start = start?;
+                            slots
+                                .iter()
+                                .find(|&&(slot, _, _)| start < slot + 8)
+                                .map(|&(slot, _, _)| slot)
+                        };
+                        if let Some(hit) = overlap(destination).or_else(|| overlap(source)) {
+                            return Err(refuse(format!(
+                                "{} contains a memory copy at offset {offset} that may touch the tracked slot at {hit}, which holds an address this scan never admitted, and this scan does not follow memory-to-memory copies",
+                                owner(offset)
+                            )));
+                        }
+                    }
+                }
                 // A vector register is the other place an address can leave
                 // the general registers the pass follows: a move into one is
                 // refused here, because a later SIMD store reads a register
@@ -470,7 +714,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // scalar moves (`fmov`), `ins (general)` and `dup (general)`,
                 // and the SVE scalar `dup`/`insr`.
                 if let Some((src, form)) = vector_copy_source(word) {
-                    let state = states[index].unwrap_or(State::empty());
+                    let state = states[index].clone().unwrap_or_else(State::empty);
                     let (named, copy) = match state.regs[src] {
                         Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
                         None => (src as u32, None),
@@ -496,7 +740,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // or base stays admitted.
                 if let Some(access) = vector_memory_access(word) {
                     if access.load {
-                        let state = states[index].unwrap_or(State::empty());
+                        let state = states[index].clone().unwrap_or_else(State::empty);
                         let base_offset = if access.base == 31 {
                             Some(0)
                         } else {
@@ -506,7 +750,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             && state.frames[access.base].is_none()
                             && state.affine & (1u32 << access.base) != 0;
                         let overlapping = if affine_base {
-                            state.stack.iter().flatten().next().copied()
+                            state.stack.first().copied()
                         } else {
                             match base_offset {
                                 Some(base_offset) => match access.offset {
@@ -514,7 +758,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                                         let start = base_offset + offset;
                                         tracked_slot_overlap(&state, start, start + access.bytes)
                                     }
-                                    None => state.stack.iter().flatten().next().copied(),
+                                    None => state.stack.first().copied(),
                                 },
                                 None => None,
                             }
@@ -535,25 +779,49 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         }
                     }
                 }
+                // SVE, SME and ZT0 memory loads are not followed by the
+                // vector model. Their base is still in bits 9:5, so a load
+                // through `sp` or a frame-derived base can read the tracked
+                // slot into a vector or ZT0 that a later `umov`, `lasta` or
+                // `movt` moves back into a general register. Refuse the load
+                // while a tracked slot is live.
+                if let Some(base) = unmodelled_vector_load_base(word) {
+                    let state = states[index].clone().unwrap_or_else(State::empty);
+                    let base_known = base == 31
+                        || state.frames[base].is_some()
+                        || state.affine & (1u32 << base) != 0;
+                    if base_known {
+                        if let Some((slot, origin, copied_at)) = state.stack.first().copied() {
+                            let why = named_register(origin as u32)
+                                .unwrap_or("a named register");
+                            return Err(refuse(format!(
+                                "{} contains an SVE, SME or ZT0 load through a tracked base at offset {offset}: the base could alias the tracked slot at {slot}, which holds an address this scan never admitted (it was copied from x{origin} at offset {copied_at} ({why})), and this scan does not follow vector or ZT0 registers, so a later move into a general register could branch to it",
+                                owner(offset)
+                            )));
+                        }
+                    }
+                }
                 // A scalar load through a frame-derived base whose offset is
                 // no longer known can alias any tracked slot as well. Refuse
                 // it instead of letting the load drop the tracked fact.
                 let affine_load_base = match effect(word) {
                     Some(Effect::LoadFrame { base, .. })
                     | Some(Effect::LoadFrameWriteback { base, .. })
+                    | Some(Effect::LoadTruncatedWriteback { base, .. })
                     | Some(Effect::LoadPairFrame { base, .. })
+                    | Some(Effect::LoadNarrowPairFrame { base, .. })
                     | Some(Effect::LoadBlockFrame { base, .. })
                     | Some(Effect::AtomicLoadFrame { base, .. }) => Some(base),
                     _ => None,
                 };
                 if let Some(base) = affine_load_base {
                     if base != 31 {
-                        let state = states[index].unwrap_or(State::empty());
+                        let state = states[index].clone().unwrap_or_else(State::empty);
                         if state.frames[base].is_none()
                             && state.affine & (1u32 << base) != 0
                         {
                             if let Some((slot, origin, copied_at)) =
-                                state.stack.iter().flatten().next().copied()
+                                state.stack.first().copied()
                             {
                                 let why = named_register(origin as u32)
                                     .unwrap_or("a named register");
@@ -565,12 +833,50 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         }
                     }
                 }
+                // If a write to `sp` uses a value or offset this scan does not
+                // know, the new `sp` can still equal the old one at runtime (if
+                // the unknown part is zero). Clearing the tracked slots there
+                // would drop a live slot fact, and a later load through `sp`
+                // could branch through the address it still holds. Refuse the
+                // unproven `sp` write while a tracked slot is live. A write
+                // from a known frame offset or a known immediate shifts the
+                // slots in `transfer` and stays admitted.
+                let state = states[index].clone().unwrap_or_else(State::empty);
+                let unknown_sp_write = match effect(word) {
+                    Some(Effect::Copy { dst: 31, src }) => {
+                        src != 31 && state.frames[src].is_none()
+                    }
+                    Some(Effect::AdjustFrame {
+                        dst: 31,
+                        base,
+                        ..
+                    }) => base != 31 && state.frames[base].is_none(),
+                    Some(Effect::CopyTruncated { dst: 31, .. })
+                    | Some(Effect::AdjustFrameByRegister { dst: 31, .. })
+                    | Some(Effect::Writes { dst: 31 })
+                    | Some(Effect::WritesSp { .. }) => true,
+                    Some(Effect::Registers { mask, .. }) => mask & (1 << 31) != 0,
+                    Some(Effect::VectorMemory {
+                        base: 31,
+                        writeback: Some(Writeback::Unknown),
+                        ..
+                    }) => true,
+                    _ => false,
+                };
+                if unknown_sp_write {
+                    if let Some((slot, origin, copied_at)) = state.stack.first().copied() {
+                        return Err(refuse(format!(
+                            "{} contains a write to `sp` at offset {offset} by an offset this scan does not know while the tracked slot at {slot} holds an address this scan never admitted (it was copied from x{origin} at offset {copied_at}): the new `sp` could equal the old one, so the slot cannot be dropped",
+                            owner(offset)
+                        )));
+                    }
+                }
                 // ZT0 is the same kind of unmodelled destination: `movt
                 // zt0[...], Xt` moves a general register into ZT0, and a
                 // later `movt Xt, zt0[...]` can move it back into a general
                 // register the branch check does not see.
                 if let Some(src) = zt0_copy_source(word) {
-                    let state = states[index].unwrap_or(State::empty());
+                    let state = states[index].clone().unwrap_or_else(State::empty);
                     let (named, copy) = match state.regs[src] {
                         Some((origin, copied_at)) => (origin as u32, Some(copied_at)),
                         None => (src as u32, None),
@@ -643,6 +949,17 @@ fn named_register(register: u32) -> Option<&'static str> {
     }
 }
 
+/// The provenance a source register carries into the word at `at`: a direct
+/// named register is recorded at this word, and any copied origin is read from
+/// the state.
+fn provenance_from(state: &State, register: usize, at: usize) -> Option<(usize, usize)> {
+    if named_register(register as u32).is_some() {
+        Some((register, at))
+    } else {
+        state.regs[register]
+    }
+}
+
 /// What each register is known to hold, per word of the scan: the register a
 /// `mov` chain copied it from and the offset of the first copy. `None` is "not
 /// known to hold a named register", which admits the branch.
@@ -651,17 +968,16 @@ type Provenance = [Option<(usize, usize)>; 32];
 /// The stack slots a `str` whose base is `sp` has written, as
 /// `(offset, origin, first copy)`. A spill is the one way a copied value
 /// outlives the register it was copied into, so a `ldr` from the same offset
-/// reads the fact back. The table is small and hashed rather than keyed by
-/// every offset a frame could name, because one state is carried per word of
-/// the graph; a slot only answers a load that names its offset *exactly*, so
-/// two offsets that collide can only drop a fact (the load is then unattributed
-/// and admitted), never attribute one slot's value to another.
-const STACK_SLOTS: usize = 64;
-
+/// reads the fact back. The table keeps every slot's exact offset in a list
+/// rather than hashing offsets into a fixed number of buckets: a hash
+/// collision between two offsets would drop a tracked fact when the other
+/// slot is written, and a later reload from the first slot would then branch
+/// through a copy the scan had already followed.
+///
 /// The whole must-analysis state at one word: what the registers hold, what
 /// each register is known to equal relative to `sp` (a frame-derived base,
 /// `Some(offset)` means `sp + offset`), and what the `sp`-relative slots hold.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct State {
     regs: Provenance,
     frames: [Option<i64>; 32],
@@ -669,7 +985,7 @@ struct State {
     /// constant (a register-offset post-index moved a frame-derived base).
     /// Bit N is xN; a register with a known `frames` offset does not set it.
     affine: u32,
-    stack: [Option<(i64, usize, usize)>; STACK_SLOTS],
+    stack: Vec<(i64, usize, usize)>,
 }
 
 impl State {
@@ -679,16 +995,30 @@ impl State {
             regs: [None; 32],
             frames: [None; 32],
             affine: 0,
-            stack: [None; STACK_SLOTS],
+            stack: Vec::new(),
         }
     }
-}
 
-/// The bucket a `sp`-relative byte offset hashes to. Spills sit within a few
-/// hundred bytes of each other, and `STACK_SLOTS` buckets cover 512 bytes of
-/// offsets, so a collision needs two slots a whole 512 bytes apart.
-fn stack_slot(offset: i64) -> usize {
-    ((offset >> 3).rem_euclid(STACK_SLOTS as i64)) as usize
+    /// Drop every slot that a store covering `[start, end)` overwrites
+    /// completely. A slot the store only partly overlaps keeps its fact: the
+    /// untouched bytes remain, and the written bytes could equal the old ones
+    /// (a 32-bit store of the slot's own low half leaves the full address in
+    /// memory), so the old address may still be reloaded from that slot.
+    fn stack_overwrite(&mut self, start: i64, end: i64) {
+        self.stack
+            .retain(|&(stored_at, _, _)| !(stored_at >= start && stored_at + 8 <= end));
+    }
+
+    /// Record what an 8-byte store at `offset` leaves there. The store
+    /// replaces any fact whose bytes it covers, and a store with no
+    /// provenance leaves no fact behind (a later load must not inherit an
+    /// older one).
+    fn stack_write(&mut self, offset: i64, provenance: Option<(usize, usize)>) {
+        self.stack_overwrite(offset, offset + 8);
+        if let Some((origin, copied_at)) = provenance {
+            self.stack.push((offset, origin, copied_at));
+        }
+    }
 }
 
 /// How a pre- or post-index vector access updates its base register. A
@@ -889,32 +1219,138 @@ fn vector_memory_access(word: u32) -> Option<VectorMemory> {
     None
 }
 
-/// The tracked slot whose 8-byte range overlaps `[start, end)`, if any.
-fn tracked_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usize, usize)> {
-    state.stack.iter().flatten().find_map(|&(stored_at, origin, copied_at)| {
-        (stored_at < end && stored_at + 8 > start).then_some((stored_at, origin, copied_at))
-    })
+/// The base register of an SVE, SME or ZT0 memory load, whose address this
+/// scan does not follow and whose destination is a vector, predicate or ZT0
+/// register. A store returns `None` (it cannot carry a loaded address into a
+/// register). Prefetches share the SVE non-store space and are refused with
+/// the loads, which is conservative because they write no register.
+fn unmodelled_vector_load_base(word: u32) -> Option<usize> {
+    let load = (word & 0x9E00_0000 == 0x8400_0000 && word & 0x6000_0000 != 0x6000_0000)
+        || (word & 0xFF00_0010 == 0xE000_0000 && word & 0x0020_0000 == 0)
+        || ((word & 0xFFDF_9C10 == 0xE100_0000 || word & 0xFFC0_0010 == 0xE1C0_0000)
+            && word & 0x0020_0000 == 0)
+        || (word & 0xFEC0_0000 == 0xA040_0000 && word & 0x0020_0000 == 0)
+        || (word & 0xFFDF_FC1F == 0xE11F_8000 && word & 0x0020_0000 == 0);
+    load.then_some(((word >> 5) & 0x1F) as usize)
 }
 
-/// Join two states where two control-flow paths meet: keep only the entries
-/// both agree on, which is what makes the branch check a must-analysis instead
-/// of a guess about which path ran.
+/// The tracked slot whose 8-byte range overlaps `[start, end)`, if any.
+fn tracked_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usize, usize)> {
+    state
+        .stack
+        .iter()
+        .find_map(|&(stored_at, origin, copied_at)| {
+            (stored_at < end && stored_at + 8 > start).then_some((stored_at, origin, copied_at))
+        })
+}
+
+/// Join two states where two control-flow paths meet: keep every fact
+/// either path proves. A fact that holds on one path can still hold at
+/// runtime when that path runs, so dropping it at the join would admit a
+/// branch through a copy or spill the other path never made.
 fn merge(a: State, b: State) -> State {
     let mut out = State::empty();
     for register in 0..32 {
-        if a.regs[register].is_some() && a.regs[register] == b.regs[register] {
-            out.regs[register] = a.regs[register];
-        }
+        out.regs[register] = match (a.regs[register], b.regs[register]) {
+            (Some((a_origin, a_at)), Some((b_origin, b_at))) => {
+                // Every provenance origin is a named register. Two paths that
+                // copied the same named register from different sites still
+                // agree on what the register holds; even different named
+                // origins both name an address this scan never admitted.
+                if a_origin == b_origin {
+                    Some((a_origin, a_at.min(b_at)))
+                } else {
+                    Some((a_origin, a_at))
+                }
+            }
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
     }
     for register in 0..32 {
-        if a.frames[register].is_some() && a.frames[register] == b.frames[register] {
-            out.frames[register] = a.frames[register];
+        let spare = 1u32 << register;
+        let a_derived = a.frames[register].is_some() || a.affine & spare != 0;
+        let b_derived = b.frames[register].is_some() || b.affine & spare != 0;
+        if !a_derived && !b_derived {
+            continue;
+        }
+        if a_derived != b_derived {
+            // One arm derives the register from sp and the other does not.
+            // At runtime it can still hold the derived base, so keep it as an
+            // affine base instead of dropping the derivation and admitting a
+            // load through it at the join.
+            out.affine |= spare;
+            continue;
+        }
+        match (a.frames[register], b.frames[register]) {
+            (Some(a_offset), Some(b_offset)) if a_offset == b_offset => {
+                out.frames[register] = Some(a_offset);
+            }
+            // The base is sp-derived on both paths, but not at a single known
+            // offset: it stays an affine frame base so a load through it is
+            // still refused instead of losing the derivation at the join.
+            _ => out.affine |= spare,
         }
     }
-    out.affine = a.affine & b.affine;
-    for slot in 0..STACK_SLOTS {
-        if a.stack[slot].is_some() && a.stack[slot] == b.stack[slot] {
-            out.stack[slot] = a.stack[slot];
+    // A slot fact from either path survives the join. Keeping both paths'
+    // slots and both entries when they spill to overlapping-but-different
+    // offsets (for example [sp] and [sp, #4]) ensures a later load across the
+    // overlap still sees the provenance either path stored.
+    let mut stack = a.stack;
+    for &(offset, origin, copied_at) in &b.stack {
+        if !stack.iter().any(|&(kept, _, _)| kept == offset) {
+            stack.push((offset, origin, copied_at));
+        }
+    }
+    out.stack = stack;
+    out
+}
+
+/// Join a caller state with a state returning from a callee at a call
+/// fall-through. A normal branch join keeps only facts both paths prove, but
+/// a return edge is an over-approximation of the call/return pairing: a callee
+/// is not tied to one call site, and the caller's live copies must survive a
+/// callee that leaves them alone. This join therefore keeps every fact either
+/// side carries instead of dropping facts the caller proved. Keeping extra
+/// provenance can only make a later branch check refuse more, not admit a
+/// branch through a named register.
+fn return_merge(a: State, b: State) -> State {
+    let mut out = State::empty();
+    for register in 0..32 {
+        out.regs[register] = match (a.regs[register], b.regs[register]) {
+            (Some((a_origin, a_at)), Some((b_origin, b_at))) if a_origin == b_origin => {
+                Some((a_origin, a_at.min(b_at)))
+            }
+            (Some(value), Some(_)) => Some(value),
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
+    }
+    for register in 0..32 {
+        let spare = 1u32 << register;
+        let a_derived = a.frames[register].is_some() || a.affine & spare != 0;
+        let b_derived = b.frames[register].is_some() || b.affine & spare != 0;
+        if !a_derived && !b_derived {
+            continue;
+        }
+        match (a.frames[register], b.frames[register]) {
+            (Some(a_offset), Some(b_offset))
+                if a_offset == b_offset && a.affine & spare == 0 && b.affine & spare == 0 =>
+            {
+                out.frames[register] = Some(a_offset);
+            }
+            // Keep a known offset only when both sides prove it. A callee
+            // state that no longer derives the register (or derives it at
+            // another offset) makes the register affine: treating it as the
+            // caller's offset would let a store through it clear a tracked
+            // slot the callee path may never touch.
+            _ => out.affine |= spare,
+        }
+    }
+    out.stack = a.stack;
+    for &(offset, origin, copied_at) in &b.stack {
+        if !out.stack.iter().any(|&(kept, _, _)| kept == offset) {
+            out.stack.push((offset, origin, copied_at));
         }
     }
     out
@@ -939,18 +1375,30 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     state.frames[src].is_none() && state.affine & (1u32 << src) != 0,
                 )
             };
-            clear_write(&mut state, dst);
-            if dst != 31 {
+            if dst == 31 {
+                // A copy into `sp` from a frame-derived base moves the base by
+                // that known offset, so the tracked slots shift instead of
+                // dropping. Any other copy into `sp` drops every `sp`-relative
+                // slot and frame offset, while keeping the source's provenance
+                // in `regs[31]`.
+                // `mov sp, sp` leaves the base in place.
+                if src != 31 {
+                    let old_provenance = state.regs[31];
+                    if let Some(offset) = state.frames[src] {
+                        shift_sp(&mut state, offset);
+                        state.regs[31] = copy.or(old_provenance);
+                    } else {
+                        clear_write(&mut state, 31);
+                        state.regs[31] = copy;
+                    }
+                }
+            } else {
+                clear_write(&mut state, dst);
                 state.regs[dst] = copy;
                 state.frames[dst] = frame;
                 if affine {
                     state.affine |= 1u32 << dst;
                 }
-            } else {
-                // A copy into `sp` still carries the source's provenance,
-                // while `clear_write` already dropped every `sp`-relative
-                // slot and frame offset.
-                state.regs[31] = copy;
             }
         }
         Some(Effect::CopyTruncated { dst, src }) => {
@@ -972,12 +1420,32 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 state.regs[31] = copy;
             }
         }
+        Some(Effect::BitfieldInsert { dst, src }) => {
+            let source = if named_register(src as u32).is_some() {
+                Some((src, at))
+            } else {
+                state.regs[src]
+            };
+            let previous = state.regs[dst];
+            clear_write(&mut state, dst);
+            if dst != 31 {
+                state.regs[dst] = source.or(previous);
+            }
+        }
         Some(Effect::AdjustFrame { dst, base, delta }) => {
             if dst == 31 {
                 if base == 31 {
                     shift_sp(&mut state, delta);
+                } else if let Some(offset) = state.frames[base] {
+                    let old_provenance = state.regs[31];
+                    let source = provenance_from(&state, base, at);
+                    shift_sp(&mut state, offset + delta);
+                    state.regs[31] = old_provenance.or(source);
                 } else {
+                    let old_provenance = state.regs[31];
+                    let source = provenance_from(&state, base, at);
                     clear_write(&mut state, dst);
+                    state.regs[31] = old_provenance.or(source);
                 }
             } else {
                 // A zero immediate is the identity copy the later ADD/SUB
@@ -1032,13 +1500,38 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 || (!subtract
                     && sp_relative(&state, index, false)
                     && untracked(&state, base));
+            let old_sp = state.regs[31];
+            let base_source = provenance_from(&state, base, at);
+            let index_source = provenance_from(&state, index, at);
             clear_write(&mut state, dst);
             if dst != 31 && affine {
+                state.affine |= 1u32 << dst;
+            }
+            if dst == 31 {
+                state.regs[31] = old_sp.or(base_source).or(index_source);
+            }
+        }
+        Some(Effect::FrameAffine { dst, base }) => {
+            let derived = base == 31
+                || state.frames[base].is_some()
+                || state.affine & (1u32 << base) != 0;
+            clear_write(&mut state, dst);
+            if dst != 31 && derived {
                 state.affine |= 1u32 << dst;
             }
         }
         Some(Effect::Writes { dst }) => {
             clear_write(&mut state, dst);
+        }
+        Some(Effect::WritesSp { sources }) => {
+            let mut provenance = state.regs[31];
+            for register in 0..32 {
+                if sources & (1u32 << register) != 0 {
+                    provenance = provenance.or(provenance_from(&state, register, at));
+                }
+            }
+            clear_write(&mut state, 31);
+            state.regs[31] = provenance;
         }
         Some(Effect::StoreStack { offset, src }) => {
             // The slot holds whatever `src` held *here*: a store of a register
@@ -1050,16 +1543,30 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             } else {
                 state.regs[src]
             };
-            let slot = stack_slot(offset);
-            state.stack[slot] =
-                provenance.map(|(origin, copied_at)| (offset, origin, copied_at));
+            state.stack_write(offset, provenance);
         }
         Some(Effect::LoadStack { dst, offset }) => {
-            let provenance = match state.stack[stack_slot(offset)] {
-                Some((stored_at, origin, copied_at)) if stored_at == offset => {
-                    Some((origin, copied_at))
-                }
-                _ => None,
+            let provenance = tracked_slot_overlap(&state, offset, offset + 8)
+                .map(|(_, origin, copied_at)| (origin, copied_at));
+            clear_write(&mut state, dst);
+            state.regs[dst] = provenance;
+        }
+        Some(Effect::LoadRegisterOffsetFrame { dst, base }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let affine = base != 31
+                && state.frames[base].is_none()
+                && state.affine & (1u32 << base) != 0;
+            let provenance = if base_offset.is_some() || affine {
+                state
+                    .stack
+                    .first()
+                    .map(|&(_, origin, copied_at)| (origin, copied_at))
+            } else {
+                None
             };
             clear_write(&mut state, dst);
             state.regs[dst] = provenance;
@@ -1070,14 +1577,13 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             } else {
                 state.frames[base]
             };
+            // Any overlap with a tracked slot can expose its bytes: a narrow
+            // load of one half, or an unaligned load, must keep the named
+            // origin so a later store cannot rebuild the address unattributed.
             let provenance = base_offset.and_then(|base_offset| {
-                let slot = base_offset + offset;
-                match state.stack[stack_slot(slot)] {
-                    Some((stored_at, origin, copied_at)) if stored_at == slot => {
-                        Some((origin, copied_at))
-                    }
-                    _ => None,
-                }
+                let start = base_offset + offset;
+                tracked_slot_overlap(&state, start, start + 8)
+                    .map(|(_, origin, copied_at)| (origin, copied_at))
             });
             clear_write(&mut state, dst);
             state.regs[dst] = provenance;
@@ -1093,29 +1599,129 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             } else {
                 state.frames[base]
             };
+            let base_was_affine = base != 31
+                && state.frames[base].is_none()
+                && state.affine & (1u32 << base) != 0;
+            let old_base_provenance = if base != 31 {
+                state.regs[base]
+            } else {
+                None
+            };
+            let overlaps_base = dst != 31 && dst == base;
             let provenance = base_offset.and_then(|base_offset| {
-                let slot = base_offset + address_offset;
-                match state.stack[stack_slot(slot)] {
-                    Some((stored_at, origin, copied_at)) if stored_at == slot => {
-                        Some((origin, copied_at))
-                    }
-                    _ => None,
-                }
+                let start = base_offset + address_offset;
+                tracked_slot_overlap(&state, start, start + 8)
+                    .map(|(_, origin, copied_at)| (origin, copied_at))
             });
             if dst != 31 {
                 clear_write(&mut state, dst);
                 state.regs[dst] = provenance;
             }
-            if base_delta != 0 {
+            if base == 31 {
+                if base_delta != 0 {
+                    shift_sp(&mut state, base_delta);
+                }
+            } else if base_delta != 0 || overlaps_base {
+                // A load that writes its own base is unpredictable: the
+                // write-back may be suppressed, so the base may hold the
+                // loaded value, or it may hold the updated address. Keep
+                // both: the loaded provenance stays in `regs` and the
+                // updated offset stays in `frames`.
                 let final_base = base_offset.map(|offset| offset + base_delta);
+                let writeback_provenance = if overlaps_base && base_delta == 0 {
+                    old_base_provenance
+                } else {
+                    None
+                };
+                state.regs[base] = if overlaps_base {
+                    provenance.or(writeback_provenance)
+                } else {
+                    None
+                };
+                state.frames[base] = final_base;
+                if final_base.is_some() || !base_was_affine {
+                    state.affine &= !(1u32 << base);
+                } else {
+                    state.affine |= 1u32 << base;
+                }
+            }
+        }
+        Some(Effect::LoadTruncatedWriteback {
+            dst,
+            dst2,
+            base,
+            base_delta,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let base_was_affine = base != 31
+                && state.frames[base].is_none()
+                && state.affine & (1u32 << base) != 0;
+            let old_base_provenance = if base != 31 {
+                state.regs[base]
+            } else {
+                None
+            };
+            // The post-index form reads at `base` and the pre-index form at
+            // `base + base_delta`; checking both windows keeps the origin when
+            // either effective address overlaps a tracked slot. The truncated
+            // value cannot name the full address on its own, but storing the
+            // two halves back or moving one into a vector can rebuild it.
+            let tracked_load = base_offset.and_then(|base_offset| {
+                for address in [base_offset, base_offset + base_delta] {
+                    if let Some((_, origin, copied_at)) =
+                        tracked_slot_overlap(&state, address, address + 8)
+                    {
+                        return Some((origin, copied_at));
+                    }
+                }
+                None
+            });
+            if dst != 31 {
+                clear_write(&mut state, dst);
+                state.regs[dst] = tracked_load;
+            }
+            if let Some(dst2) = dst2 {
+                if dst2 != 31 {
+                    clear_write(&mut state, dst2);
+                    state.regs[dst2] = tracked_load;
+                }
+            }
+            let loads_into_base = (dst != 31 && dst == base)
+                || matches!(dst2, Some(dst2) if dst2 != 31 && dst2 == base);
+            if loads_into_base {
+                // A load that writes its own base is unpredictable: the
+                // write-back may be suppressed, so the base may hold the
+                // loaded value or the updated address. Keep both outcomes:
+                // the loaded provenance and the updated frame offset.
+                let final_base = base_offset.map(|offset| offset + base_delta);
+                let loaded_provenance = if loads_into_base {
+                    tracked_load
+                } else {
+                    None
+                };
+                state.regs[base] = loaded_provenance.or(if base_delta == 0 {
+                    old_base_provenance
+                } else {
+                    None
+                });
+                state.frames[base] = final_base;
+                if final_base.is_some() || !base_was_affine {
+                    state.affine &= !(1u32 << base);
+                } else {
+                    state.affine |= 1u32 << base;
+                }
+            } else if base_delta != 0 {
                 if base == 31 {
                     shift_sp(&mut state, base_delta);
                 } else {
-                    let was_affine = state.frames[base].is_none()
-                        && state.affine & (1u32 << base) != 0;
+                    let final_base = base_offset.map(|value| value + base_delta);
                     state.regs[base] = None;
                     state.frames[base] = final_base;
-                    if final_base.is_some() || !was_affine {
+                    if final_base.is_some() || !base_was_affine {
                         state.affine &= !(1u32 << base);
                     }
                 }
@@ -1140,9 +1746,7 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     } else {
                         state.regs[register]
                     };
-                    let slot = base_offset + slot_offset;
-                    state.stack[stack_slot(slot)] =
-                        provenance.map(|(origin, copied_at)| (slot, origin, copied_at));
+                    state.stack_write(base_offset + slot_offset, provenance);
                 };
                 write(&mut state, offset, src);
                 if let Some(src2) = src2 {
@@ -1160,7 +1764,9 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     }
                 }
             } else {
-                state.stack = [None; STACK_SLOTS];
+                // The base's offset is unknown, so the store may miss the
+                // tracked slot or cover only part of it. Keep the slot rather
+                // than dropping a fact the load could still read.
                 if matches!(writeback, Some(delta) if delta != 0) {
                     state.regs[base] = None;
                 }
@@ -1181,16 +1787,11 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 Some(base_offset) => {
                     let start = base_offset + offset;
                     let end = start + bytes;
-                    for slot in &mut state.stack {
-                        if let Some((stored_at, _, _)) = *slot {
-                            if stored_at < end && stored_at + 8 > start {
-                                *slot = None;
-                            }
-                        }
-                    }
+                    state.stack_overwrite(start, end);
                 }
                 None => {
-                    state.stack = [None; STACK_SLOTS];
+                    // Unknown offset: the store may not cover the slot, or may
+                    // cover only some of its bytes, so keep the fact.
                 }
             }
             if let Some(delta) = writeback {
@@ -1224,20 +1825,13 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             if load {
                 apply_vector_writeback(&mut state, base, base_offset, writeback);
             } else {
-                match (base_offset, offset) {
-                    (Some(base_offset), Some(offset)) => {
-                        let start = base_offset + offset;
-                        let end = start + bytes;
-                        for slot in &mut state.stack {
-                            if let Some((stored_at, _, _)) = *slot {
-                                if stored_at < end && stored_at + 8 > start {
-                                    *slot = None;
-                                }
-                            }
-                        }
-                    }
-                    _ => state.stack = [None; STACK_SLOTS],
+                if let (Some(base_offset), Some(offset)) = (base_offset, offset) {
+                    let start = base_offset + offset;
+                    let end = start + bytes;
+                    state.stack_overwrite(start, end);
                 }
+                // An unknown or register-offset store may miss the slot or
+                // cover only some of it, so keep the fact.
                 apply_vector_writeback(&mut state, base, base_offset, writeback);
             }
         }
@@ -1246,51 +1840,67 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             dst,
             dst2,
             bytes,
+            narrow,
+            conditional,
         }) => {
             let base_offset = if base == 31 {
                 Some(0)
             } else {
                 state.frames[base]
             };
-            let load = |at: i64| {
+            let width = if narrow { 4 } else { 8 };
+            let load = |index: i64| {
                 base_offset.and_then(|base_offset| {
-                    let slot = base_offset + at;
-                    match state.stack[stack_slot(slot)] {
-                        Some((stored_at, origin, copied_at)) if stored_at == slot => {
-                            Some((origin, copied_at))
-                        }
-                        _ => None,
-                    }
+                    let start = base_offset + index * width;
+                    tracked_slot_overlap(&state, start, start + width)
+                        .map(|(_, origin, copied_at)| (origin, copied_at))
                 })
             };
             let first = load(0);
-            let second = load(8);
-            if let Some(dst) = dst {
-                clear_write(&mut state, dst);
-                state.regs[dst] = first;
+            let second = dst2.and_then(|_| load(1));
+            if matches!((dst, dst2), (Some(a), Some(b)) if a == b) {
+                // A pair form whose two destinations are the same register is
+                // unpredictable: either loaded value may win. Keep either
+                // provenance so an empty second slot does not erase the first.
+                if let Some(dst) = dst {
+                    clear_write(&mut state, dst);
+                    state.regs[dst] = first.or(second);
+                }
+            } else {
+                if let Some(dst) = dst {
+                    clear_write(&mut state, dst);
+                    state.regs[dst] = first;
+                }
+                if let Some(dst2) = dst2 {
+                    clear_write(&mut state, dst2);
+                    state.regs[dst2] = second;
+                }
             }
-            if let Some(dst2) = dst2 {
-                clear_write(&mut state, dst2);
-                state.regs[dst2] = second;
-            }
-            match base_offset {
-                Some(base_offset) => {
+            if let Some(base_offset) = base_offset {
+                if !conditional {
                     let start = base_offset;
                     let end = start + bytes;
-                    for slot in &mut state.stack {
-                        if let Some((stored_at, _, _)) = *slot {
-                            if stored_at < end && stored_at + 8 > start {
-                                *slot = None;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    state.stack = [None; STACK_SLOTS];
+                    state.stack_overwrite(start, end);
                 }
             }
+            // An unknown base may miss the slot or cover only some of it, and
+            // a conditional store may not happen at all, so keep the fact.
         }
-        Some(Effect::AtomicStoreFrame { base, bytes, mask }) => {
+        Some(Effect::AtomicStoreFrame {
+            base,
+            bytes,
+            mask,
+            conditional,
+        }) => {
+            // The store address uses the base before the instruction writes
+            // its status register. Capture the frame offset first: `st64bv`
+            // with Ws == Rn clears the base register's frame offset, and
+            // reading it after the clear would drop every tracked slot.
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
             for register in 0..32 {
                 if mask & (1 << register) != 0 {
                     state.regs[register] = None;
@@ -1298,27 +1908,15 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     state.affine &= !(1u32 << register);
                 }
             }
-            let base_offset = if base == 31 {
-                Some(0)
-            } else {
-                state.frames[base]
-            };
-            match base_offset {
-                Some(base_offset) => {
+            if let Some(base_offset) = base_offset {
+                if !conditional {
                     let start = base_offset;
                     let end = start + bytes;
-                    for slot in &mut state.stack {
-                        if let Some((stored_at, _, _)) = *slot {
-                            if stored_at < end && stored_at + 8 > start {
-                                *slot = None;
-                            }
-                        }
-                    }
-                }
-                None => {
-                    state.stack = [None; STACK_SLOTS];
+                    state.stack_overwrite(start, end);
                 }
             }
+            // An unknown base may miss the slot or cover only some of it, and
+            // a conditional store may not happen at all, so keep the fact.
         }
         Some(Effect::LoadPairFrame {
             dst,
@@ -1332,41 +1930,110 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             } else {
                 state.frames[base]
             };
+            let base_was_affine = base != 31
+                && state.frames[base].is_none()
+                && state.affine & (1u32 << base) != 0;
+            let old_base_provenance = if base != 31 {
+                state.regs[base]
+            } else {
+                None
+            };
+            let overlaps_base = writeback.is_some()
+                && base != 31
+                && ((dst != 31 && dst == base) || (dst2 != 31 && dst2 == base));
             let load = |at: i64| {
                 base_offset.and_then(|base_offset| {
-                    let slot = base_offset + offset + at;
-                    match state.stack[stack_slot(slot)] {
-                        Some((stored_at, origin, copied_at)) if stored_at == slot => {
-                            Some((origin, copied_at))
-                        }
-                        _ => None,
-                    }
+                    let start = base_offset + offset + at;
+                    tracked_slot_overlap(&state, start, start + 8)
+                        .map(|(_, origin, copied_at)| (origin, copied_at))
                 })
             };
             let first = load(0);
             let second = load(8);
-            if dst != 31 {
+            if dst == dst2 && dst != 31 {
+                // A pair load with both destinations the same register is
+                // unpredictable: either loaded value may win. Keep either
+                // provenance, so a spill in the first slot is not lost when
+                // the second slot is empty.
                 clear_write(&mut state, dst);
-                state.regs[dst] = first;
-            }
-            if dst2 != 31 {
-                clear_write(&mut state, dst2);
-                state.regs[dst2] = second;
+                state.regs[dst] = first.or(second);
+            } else {
+                if dst != 31 {
+                    clear_write(&mut state, dst);
+                    state.regs[dst] = first;
+                }
+                if dst2 != 31 {
+                    clear_write(&mut state, dst2);
+                    state.regs[dst2] = second;
+                }
             }
             if let Some(delta) = writeback {
-                if delta != 0 {
-                    let final_base = base_offset.map(|offset| offset + delta);
-                    if base == 31 {
+                if base == 31 {
+                    if delta != 0 {
                         shift_sp(&mut state, delta);
-                    } else {
-                        let was_affine = state.frames[base].is_none()
-                            && state.affine & (1u32 << base) != 0;
-                        state.regs[base] = None;
-                        state.frames[base] = final_base;
-                        if final_base.is_some() || !was_affine {
-                            state.affine &= !(1u32 << base);
-                        }
                     }
+                } else if overlaps_base {
+                    // Keep both outcomes of the unpredictable overlap: the
+                    // loaded provenance and the updated base offset.
+                    let loaded_provenance = match (
+                        dst != 31 && dst == base,
+                        dst2 != 31 && dst2 == base,
+                    ) {
+                        (true, true) => first.or(second),
+                        (true, false) => first,
+                        (false, true) => second,
+                        (false, false) => None,
+                    };
+                    let writeback_provenance = if delta == 0 {
+                        old_base_provenance
+                    } else {
+                        None
+                    };
+                    state.regs[base] = loaded_provenance.or(writeback_provenance);
+                    let final_base = base_offset.map(|offset| offset + delta);
+                    state.frames[base] = final_base;
+                    if final_base.is_some() || !base_was_affine {
+                        state.affine &= !(1u32 << base);
+                    } else {
+                        state.affine |= 1u32 << base;
+                    }
+                } else if delta != 0 {
+                    let final_base = base_offset.map(|offset| offset + delta);
+                    state.regs[base] = None;
+                    state.frames[base] = final_base;
+                    if final_base.is_some() || !base_was_affine {
+                        state.affine &= !(1u32 << base);
+                    }
+                }
+            }
+        }
+        Some(Effect::LoadNarrowPairFrame {
+            dst,
+            dst2,
+            base,
+            offset,
+        }) => {
+            let base_offset = if base == 31 {
+                Some(0)
+            } else {
+                state.frames[base]
+            };
+            let provenance = base_offset.and_then(|base_offset| {
+                let start = base_offset + offset;
+                tracked_slot_overlap(&state, start, start + 8)
+                    .map(|(_, origin, copied_at)| (origin, copied_at))
+            });
+            if dst == dst2 && dst != 31 {
+                clear_write(&mut state, dst);
+                state.regs[dst] = provenance;
+            } else {
+                if dst != 31 {
+                    clear_write(&mut state, dst);
+                    state.regs[dst] = provenance;
+                }
+                if dst2 != 31 {
+                    clear_write(&mut state, dst2);
+                    state.regs[dst2] = provenance;
                 }
             }
         }
@@ -1378,12 +2045,10 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             };
             let mut provenance = [None; 8];
             for step in 0..8 {
-                let slot = base_offset.map(|base_offset| base_offset + (step as i64) * 8);
-                provenance[step] = slot.and_then(|slot| match state.stack[stack_slot(slot)] {
-                    Some((stored_at, origin, copied_at)) if stored_at == slot => {
-                        Some((origin, copied_at))
-                    }
-                    _ => None,
+                provenance[step] = base_offset.and_then(|base_offset| {
+                    let start = base_offset + (step as i64) * 8;
+                    tracked_slot_overlap(&state, start, start + 8)
+                        .map(|(_, origin, copied_at)| (origin, copied_at))
                 });
             }
             for step in 0..8 {
@@ -1392,7 +2057,8 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 state.regs[register] = provenance[step];
             }
         }
-        Some(Effect::Registers { mask, store }) => {
+        Some(Effect::Registers { mask, store: _ }) => {
+            let old_sp = state.regs[31];
             for register in 0..32 {
                 if mask & (1 << register) != 0 {
                     state.regs[register] = None;
@@ -1400,17 +2066,17 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     state.affine &= !(1u32 << register);
                 }
             }
+            // A store through an unknown base (or an unmodelled store form)
+            // may miss the tracked slot or cover only some of its bytes, so it
+            // keeps the slot fact. Clearing here would drop a provenance that
+            // a later load through `sp` can still read.
             // Bit 31 is `sp`: a write to it (a load/store write-back through
-            // sp) moves the base every slot was named against. A store
-            // through any base may also alias a tracked slot, but it does
-            // not change the other registers' frame offsets.
-            if store {
-                state.stack = [None; STACK_SLOTS];
-            }
+            // sp) moves the base every slot was named against.
             if mask & (1 << 31) != 0 {
-                state.stack = [None; STACK_SLOTS];
+                state.stack.clear();
                 state.frames = [None; 32];
                 state.affine = 0;
+                state.regs[31] = old_sp;
             }
         }
         Some(Effect::Inert) => {}
@@ -1438,9 +2104,11 @@ fn apply_vector_writeback(
         match writeback {
             Writeback::Known(delta) => shift_sp(state, delta),
             Writeback::Unknown => {
-                state.stack = [None; STACK_SLOTS];
+                let old_sp = state.regs[31];
+                state.stack.clear();
                 state.frames = [None; 32];
                 state.affine = 0;
+                state.regs[31] = old_sp;
             }
         }
         return;
@@ -1467,24 +2135,21 @@ fn apply_vector_writeback(
 
 /// Move `sp` by a known delta: every slot and frame offset is named against
 /// `sp`, so their offsets shift by the same amount. Moving `sp` does not
-/// change the memory, so a spilled value stays tracked at its new offset; a
-/// nonzero write also ends any provenance held in `sp` itself.
+/// change the memory, so a spilled value stays tracked at its new offset. A
+/// provenance held in `sp` stays too: the new `sp` is still derived from the
+/// same named register.
 fn shift_sp(state: &mut State, delta: i64) {
     if delta == 0 {
         return;
     }
-    let mut stack = [None; STACK_SLOTS];
-    for (stored_at, origin, copied_at) in state.stack.iter().flatten().copied() {
-        let shifted = stored_at - delta;
-        stack[stack_slot(shifted)] = Some((shifted, origin, copied_at));
+    for entry in &mut state.stack {
+        entry.0 -= delta;
     }
-    state.stack = stack;
     for offset in &mut state.frames {
         if let Some(value) = *offset {
             *offset = Some(value - delta);
         }
     }
-    state.regs[31] = None;
 }
 
 /// Clear what a write to `dst` ends: its provenance and its frame offset. A
@@ -1495,7 +2160,7 @@ fn clear_write(state: &mut State, dst: usize) {
     state.frames[dst] = None;
     state.affine &= !(1u32 << dst);
     if dst == 31 {
-        state.stack = [None; STACK_SLOTS];
+        state.stack.clear();
         state.frames = [None; 32];
         state.affine = 0;
     }
@@ -1508,6 +2173,10 @@ enum Effect {
     /// `mov Xd, Xm` — `Xd` now holds whatever `Xm` held.
     Copy { dst: usize, src: usize },
     CopyTruncated { dst: usize, src: usize },
+    /// A partial bitfield insert (`bfm`) that keeps bits of both the source
+    /// and the previous destination: provenance of either survives, but no
+    /// exact `sp`-relative frame slot does.
+    BitfieldInsert { dst: usize, src: usize },
     /// `add`/`sub Xd, Xbase, #imm` (64-bit immediate): when `Xbase` is `sp` or
     /// another register known to equal `sp + offset`, `Xd` equals `sp` plus
     /// the adjusted offset. Any other base clears `Xd`.
@@ -1524,13 +2193,24 @@ enum Effect {
         subtract: bool,
         extended: bool,
     },
+    /// SVE address arithmetic (`addvl`/`addpl`/`addsvl`/`addspl`) with a
+    /// nonzero immediate: the result adds an unknown multiple of the vector or
+    /// predicate length to its source. When that source is a frame-derived
+    /// base, `dst` becomes an affine frame base at an unknown offset.
+    FrameAffine { dst: usize, base: usize },
     /// A decoded write to `dst`, which ends any copy that lived there.
     Writes { dst: usize },
+    /// A write to `sp` whose source registers are named by the bitmask
+    /// `sources` (bit N is xN). The write drops every exact `sp` offset, but
+    /// a named source can still be the new `sp`, so its provenance is kept.
+    WritesSp { sources: u32 },
     /// A decoded load or store that writes the general registers named by
     /// `mask` (bit N is xN). A load writes its destination (and its base when
     /// it writes back), so an unrelated copy stays live across it; a store
-    /// writes only its write-back base, and `store` drops the tracked `sp`
-    /// slots because a store through an unknown base can alias them.
+    /// writes only its write-back base, and a store through an unknown address
+    /// keeps the tracked `sp` slots because it may miss them or cover only
+    /// part of a slot.
+    #[allow(dead_code)]
     Registers { mask: u32, store: bool },
     /// `str Xt, [sp, #imm]` — that `sp`-relative slot now holds what `src`
     /// held here.
@@ -1544,6 +2224,15 @@ enum Effect {
         base: usize,
         offset: i64,
     },
+    /// A register-offset load through a base that may equal `sp + offset`:
+    /// the index is a register the pass does not track, so the address could
+    /// name any tracked slot. Through such a base the destination keeps the
+    /// first tracked slot's provenance instead of treating the register
+    /// fields as an immediate offset.
+    LoadRegisterOffsetFrame {
+        dst: usize,
+        base: usize,
+    },
     /// A 64-bit pre- or post-index load through a frame-derived base: the
     /// address is `base + address_offset`, and `base` itself is updated by
     /// `base_delta` afterwards.
@@ -1552,6 +2241,25 @@ enum Effect {
         base: usize,
         address_offset: i64,
         base_delta: i64,
+    },
+    /// A truncating or signed load with a known immediate write-back through
+    /// a base that may equal `sp + offset`: a slot overlapping the loaded
+    /// bytes keeps its provenance in `dst`/`dst2` (no frame offset is set),
+    /// and `base` moves by `base_delta`.
+    LoadTruncatedWriteback {
+        dst: usize,
+        dst2: Option<usize>,
+        base: usize,
+        base_delta: i64,
+    },
+    /// A 32-bit pair load (`ldp w`, `ldnp w`, `ldpsw`) through a base that
+    /// may equal `sp + offset`: the two words overlap the 8-byte tracked slot
+    /// at `base + offset`, so both destinations keep that slot's provenance.
+    LoadNarrowPairFrame {
+        dst: usize,
+        dst2: usize,
+        base: usize,
+        offset: i64,
     },
     /// A 64-bit `str`/`stur`/`stp` through a base that may equal `sp +
     /// offset`: writes one or two tracked slots at the effective offset and
@@ -1584,28 +2292,35 @@ enum Effect {
         load: bool,
         writeback: Option<Writeback>,
     },
-    /// A 64-bit atomic read-modify-write or compare-and-swap through a base
-    /// that may equal `sp + offset`: the old memory value reaches one or two
-    /// destination registers and the store clears only the tracked slots its
-    /// `bytes` range covers.
+    /// A 32- or 64-bit atomic read-modify-write or compare-and-swap through a
+    /// base that may equal `sp + offset`: the old memory value reaches one or
+    /// two destination registers, overlapping a tracked slot keeps that slot's
+    /// provenance, and an unconditional store clears only the tracked slots
+    /// its `bytes` range covers. A conditional store (`cas`/`casp`) keeps the
+    /// slot because a failed compare leaves the old bytes in memory.
     AtomicLoadFrame {
         base: usize,
         dst: Option<usize>,
         dst2: Option<usize>,
         bytes: i64,
+        narrow: bool,
+        conditional: bool,
     },
     /// An atomic, exclusive or ordered store that writes a result or status
     /// register in `mask` and `bytes` bytes of memory through a base that may
-    /// equal `sp + offset`. Only the tracked slots its byte range covers are
-    /// cleared, or all of them when the address is not known.
+    /// equal `sp + offset`. An unconditional store clears only the tracked
+    /// slots its byte range covers; a conditional exclusive store keeps them
+    /// because a failed store leaves the old bytes in memory.
     AtomicStoreFrame {
         base: usize,
         bytes: i64,
         mask: u32,
+        conditional: bool,
     },
     /// A 64-bit `ldp` pair load through a base that may equal `sp + offset`:
-    /// reads the two tracked slots at `base + offset` and `base + offset + 8`.
-    /// A pre- or post-index form also updates `base` by the delta.
+    /// reads two 8-byte windows at `base + offset` and `base + offset + 8`,
+    /// attributing any tracked slot each window overlaps. A pre- or post-index
+    /// form also updates `base` by the delta.
     LoadPairFrame {
         dst: usize,
         dst2: usize,
@@ -1614,7 +2329,8 @@ enum Effect {
         writeback: Option<i64>,
     },
     /// A 64-byte `ld64b` block load through a base that may equal `sp +
-    /// offset`: reads eight tracked slots into `dst` through `dst + 7`.
+    /// offset`: reads eight 8-byte windows into `dst` through `dst + 7`,
+    /// attributing any tracked slot each window overlaps.
     LoadBlockFrame {
         dst: usize,
         base: usize,
@@ -1688,7 +2404,10 @@ fn effect(word: u32) -> Option<Effect> {
     // A 64-bit `add`/`sub` immediate names a frame-derived base when its source
     // is `sp` or another such base; transfer checks the state. The shift bit
     // (bit 22) scales the immediate by 4096 when set, and bit 30 selects sub.
-    if matches!(word & 0xFF80_0000, 0x9100_0000 | 0xD100_0000) {
+    // The flag-setting `adds`/`subs` forms compute the same value into the
+    // destination, so they keep the frame derivation too; only their write to
+    // `sp` is the zero register (S=1), not a stack-pointer update.
+    if matches!(word & 0xDF80_0000, 0x9100_0000 | 0xD100_0000) {
         let dst = (word & 0x1F) as usize;
         let base = ((word >> 5) & 0x1F) as usize;
         let mut immediate = i64::from((word >> 10) & 0xFFF);
@@ -1701,6 +2420,9 @@ fn effect(word: u32) -> Option<Effect> {
             immediate
         };
         if dst == 31 {
+            if word & 0x2000_0000 != 0 {
+                return Some(Effect::Inert);
+            }
             if delta == 0 {
                 // A zero-offset write of `sp` from itself leaves the base in
                 // place; from another register it is a copy into `sp`, whose
@@ -1715,8 +2437,11 @@ fn effect(word: u32) -> Option<Effect> {
                 // the tracked offsets shift with it instead of being dropped.
                 return Some(Effect::AdjustFrame { dst, base, delta });
             }
-            // Any other write to `sp` ends the tracked slots and frame offsets.
-            return Some(Effect::Writes { dst });
+            // `add`/`sub sp, other, #imm` moves the base by the source's
+            // frame offset plus `delta` when the source names one; transfer
+            // shifts the tracked offsets when it does, and clears them
+            // otherwise.
+            return Some(Effect::AdjustFrame { dst, base, delta });
         }
         return Some(Effect::AdjustFrame { dst, base, delta });
     }
@@ -1974,7 +2699,7 @@ fn effect(word: u32) -> Option<Effect> {
         }
         let op31 = (word >> 21) & 7;
         let wide = word & 0x8000_0000 != 0;
-        if op31 == 0 || (wide && (op31 == 1 || op31 == 5)) {
+        if op31 == 0 || (wide && (op31 == 1 || op31 == 3 || op31 == 5)) {
             let rn = (word >> 5) & 0x1F;
             let rm = (word >> 16) & 0x1F;
             if rn == 31 || rm == 31 {
@@ -2124,12 +2849,12 @@ fn effect(word: u32) -> Option<Effect> {
         let n = (word >> 22) & 1;
         let immr = (word >> 16) & 0x3F;
         let imms = (word >> 10) & 0x3F;
+        let rn = (word >> 5) & 0x1F;
         if opc != 3
             && n == u32::from(wide)
             && immr == 0
             && imms == if wide { 63 } else { 31 }
         {
-            let rn = (word >> 5) & 0x1F;
             return Some(if rn == 31 {
                 Effect::Writes { dst }
             } else if !wide {
@@ -2144,6 +2869,31 @@ fn effect(word: u32) -> Option<Effect> {
                 }
             });
         }
+        // A 64-bit `ubfx`/`sxtw` that extracts only the low 32 bits is the
+        // same truncated copy as `mov wD, wN`, so it keeps the source's
+        // provenance. `bfm` with the same source and destination and a zero
+        // rotation leaves the register unchanged, so it keeps both the
+        // provenance and the frame slot; any other `bfm` keeps the
+        // provenance of whichever side held it.
+        if wide && n == 1 && immr == 0 && imms == 31 && matches!(opc, 0 | 2) {
+            return Some(if rn == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::CopyTruncated {
+                    dst,
+                    src: rn as usize,
+                }
+            });
+        }
+        if n == u32::from(wide) && immr == 0 && rn as usize == dst && opc == 1 {
+            return Some(Effect::Inert);
+        }
+        if n == u32::from(wide) && opc == 1 {
+            return Some(Effect::BitfieldInsert {
+                dst,
+                src: rn as usize,
+            });
+        }
     }
     // Data processing (1 source): `rbit`, `rev16`, `rev32`, `rev`, `clz`, `cls`,
     // and the pointer-authentication forms (`pacia`/`pacib`/`pacda`/`pacdb`,
@@ -2152,7 +2902,32 @@ fn effect(word: u32) -> Option<Effect> {
     // bits 30:21; every valid form writes Rd (bits 4:0) and nothing else.
     // Register 31 there is the zero register, so it writes no general
     // register and leaves the tracked slots live.
+    //
+    // Opcode 1 is the pointer-authentication group. `pacia`/`pacib`/`pacda`/
+    // `pacdb` and `autia`/`autib`/`autda`/`autdb` (operations 0..=7) take the
+    // address from Rn (bits 9:5); `paciza`-`autdzb` and `xpaci`/`xpacd`
+    // (operations 8..=0x11) operate on Rd itself (Rn is fixed to 31). A
+    // signed address can be stripped back to the original pointer with
+    // `xpaci`/`xpacd`, and an authenticated address can be the original
+    // pointer, so keeping the address operand's provenance is conservative:
+    // dropping it would let `mov x5, x21; xpaci x5; br x5` or a sign-then-strip
+    // pair admit a branch to the arena base.
     if word & 0x7FE0_0000 == 0x5AC0_0000 {
+        if dst != 31 && (word >> 16) & 0x1F == 1 {
+            let operation = (word >> 10) & 0x3F;
+            let source = if operation <= 7 {
+                ((word >> 5) & 0x1F) as usize
+            } else if operation <= 0x11 {
+                dst
+            } else {
+                return Some(Effect::Writes { dst });
+            };
+            return Some(if source == 31 {
+                Effect::Writes { dst }
+            } else {
+                Effect::Copy { dst, src: source }
+            });
+        }
         return Some(if dst == 31 {
             Effect::Inert
         } else {
@@ -2207,7 +2982,31 @@ fn effect(word: u32) -> Option<Effect> {
     // two classes disassembles only to `addg`/`subg`, with the printed
     // immediate and tag matching those fields on every form.
     if word & 0xFFC0_C000 == 0x9180_0000 || word & 0xFFC0_C000 == 0xD180_0000 {
-        return Some(Effect::Writes { dst });
+        let base = ((word >> 5) & 0x1F) as usize;
+        // A zero address immediate and zero tag compute the source address
+        // unchanged (SP is allowed as either register), so the word is a copy:
+        // dropping its provenance or frame offset would let a branch or a
+        // framed load forget where the address came from.
+        if (word >> 16) & 0x3F == 0 && (word >> 10) & 0xF == 0 {
+            return Some(Effect::Copy { dst, src: base });
+        }
+        if dst == 31 {
+            return Some(Effect::WritesSp {
+                sources: 1u32 << base,
+            });
+        }
+        // The result's address bits are the source address plus or minus the
+        // scaled immediate; only the top byte is tagged. A load or store
+        // through the result can still reach the same frame slot, so a
+        // frame-derived base stays frame-derived instead of losing its offset
+        // to a plain write.
+        let immediate = i64::from((word >> 16) & 0x3F) * 16;
+        let delta = if word & 0x4000_0000 != 0 {
+            -immediate
+        } else {
+            immediate
+        };
+        return Some(Effect::AdjustFrame { dst, base, delta });
     }
     // Tagged tag-arithmetic (`subp`/`subps`, `irg`, `gmi`; FEAT_MTE): the
     // class fixed bits 0xDFE0_E800 give 0x9AC0_0000 (bit 12 and bit 10 select
@@ -2222,17 +3021,41 @@ fn effect(word: u32) -> Option<Effect> {
     if word & 0xDFE0_E800 == 0x9AC0_0000 {
         let op = ((word >> 12) & 1, (word >> 10) & 1);
         let sets_flags = word & 0x2000_0000 != 0;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        let rm = ((word >> 16) & 0x1F) as usize;
         return match op {
             (0, 0) => Some(if dst == 31 {
                 Effect::Inert
             } else {
-                Effect::Writes { dst }
+                // SUBP/SUBPS subtract the 56-bit address in Xm from the one in
+                // Xn. When Xn is a frame-derived base and Xm is untracked, the
+                // result is still sp plus an unknown offset (affine), so a load
+                // through it can alias a tracked slot.
+                Effect::AdjustFrameByRegister {
+                    dst,
+                    base: rn,
+                    index: rm,
+                    subtract: true,
+                    extended: true,
+                }
             }),
-            (1, 0) if !sets_flags => Some(Effect::Writes { dst }),
+            (1, 0) if !sets_flags => Some(if dst == 31 {
+                Effect::WritesSp {
+                    sources: (1u32 << rm) | (1u32 << rn),
+                }
+            } else {
+                // IRG returns the address in Xn with a random logical tag; the
+                // tag can be zero, so the result can equal Xn and must keep
+                // Xn's provenance and frame offset.
+                Effect::AdjustFrame { dst, base: rn, delta: 0 }
+            }),
             (1, 1) if !sets_flags => Some(if dst == 31 {
                 Effect::Inert
             } else {
-                Effect::Writes { dst }
+                // GMI writes Xm with one tag bit set; the bit may already be
+                // set, so the result can equal Xm and keeps Xm's provenance and
+                // frame offset rather than dropping them.
+                Effect::AdjustFrame { dst, base: rm, delta: 0 }
             }),
             _ => None,
         };
@@ -2240,13 +3063,28 @@ fn effect(word: u32) -> Option<Effect> {
     // Checked pointer add/subtract (`addpt`/`subpt`, FEAT_CPA): fixed bits
     // 31 and 29:21 and 15:13 give 0x9A00_2000 in mask 0xBFE0_E000, bit 30
     // selects subtract, bits 20:16 hold Rm, bits 12:10 the left shift, bits
-    // 9:5 Rn and bits 4:0 Rd. Every valid form writes only Rd (register 31
-    // is `sp`, which drops the tracked slots), so the destination and nothing
-    // else is cleared. A sample of 20,000 words in the class disassembles
-    // only to `addpt`/`subpt`, with the printed destination matching bits 4:0
-    // on every form.
+    // 9:5 Rn (register 31 is `sp`) and bits 4:0 Rd (register 31 is `sp`).
+    // A zero offset register (`xzr`, or any register whose value is zero)
+    // leaves the base unchanged; a nonzero unknown offset may also be zero,
+    // so it keeps a frame-derived base as an affine base. The checked add
+    // changes only the result when its top byte differs from the base, and a
+    // zero offset gives a result equal to the base. A sample of 20,000 words
+    // in the class disassembles only to `addpt`/`subpt`, with the printed
+    // operands matching those fields on every form.
     if word & 0xBFE0_E000 == 0x9A00_2000 {
-        return Some(Effect::Writes { dst });
+        let base = ((word >> 5) & 0x1F) as usize;
+        let index = ((word >> 16) & 0x1F) as usize;
+        let subtract = word & 0x4000_0000 != 0;
+        if index == 31 {
+            return Some(Effect::Copy { dst, src: base });
+        }
+        return Some(Effect::AdjustFrameByRegister {
+            dst,
+            base,
+            index,
+            subtract,
+            extended: true,
+        });
     }
     // Exception generation: `svc`/`hvc`/`smc` are refused by the scan, and
     // every other word of this class (`brk`, `hlt`, `dcps1`-`dcps3`,
@@ -2287,6 +3125,17 @@ fn effect(word: u32) -> Option<Effect> {
     let rn = (word >> 5) & 0x1F;
     let rt = (word & 0x1F) as usize;
     let rt2 = ((word >> 10) & 0x1F) as usize;
+    // Guarded-stack memory stores (`gcsstr`/`gcssttr`, FEAT_GCS) write
+    // guarded-stack memory and no general register. They keep the tracked
+    // slots and any live copy instead of falling through to the undecoded
+    // clear; a source that holds a named register is refused by the store
+    // check in `forbid_supervisor_calls`.
+    if matches!(word & 0xFFFF_FC00, 0xD91F_0C00 | 0xD91F_1C00) {
+        return Some(Effect::Registers {
+            mask: 0,
+            store: true,
+        });
+    }
     // Authenticated loads (`ldraa`/`ldrab`, FEAT_PAuth): a load reads a signed
     // address from memory and writes Rt (bits 4:0; 31 is the zero register),
     // and the pre-index form (bit 11 set) also writes its base Rn (bits 9:5;
@@ -2321,28 +3170,25 @@ fn effect(word: u32) -> Option<Effect> {
     }
     // Acquire loads (`ldapr`/`ldaprb`/`ldaprh`, FEAT_LRCPC2): a load with no
     // write-back and no store. The class fixes bits 31:30 (size), 29:14 and
-    // 11:10; Rn is bits 9:5 and Rt bits 4:0. A load writes Rt (31 is the zero
-    // register) and leaves the tracked slots live.
+    // 11:10; Rn is bits 9:5 and Rt bits 4:0. Every size writes Rt (31 is the
+    // zero register) and reads `[base]`, so a narrow load still overlaps the
+    // tracked slot at the base and keeps its provenance instead of clearing it.
     if word & 0x3FFF_FC00 == 0x38BF_C000 {
         return Some(if rt == 31 {
             Effect::Inert
-        } else if word >> 30 == 3 {
+        } else {
             Effect::LoadFrame {
                 dst: rt,
                 base: rn as usize,
                 offset: 0,
             }
-        } else {
-            Effect::Registers {
-                mask: 1 << rt,
-                store: false,
-            }
         });
     }
     // Memory-tag stores (`stzgm`, `stgm`, `stg`, `stzg`, `st2g`, `stz2g`):
     // they write a tag, not the register's value, so a copy stays live across
-    // them. A post- or pre-index form writes its base back, so that base is
-    // cleared. The tag loads (`ldg`/`ldgm`, classes 1 and 3 with mode 0) write
+    // them. A post- or pre-index form writes its base back, so that base
+    // moves by the known immediate. The tag loads (`ldg`/`ldgm`, classes 1
+    // and 3 with mode 0) write
     // Rt only and no base, so a copy in another register stays live across
     // them; a load into the copy's own register clears it.
     if word & 0xFF20_0000 == 0xD920_0000 {
@@ -2368,8 +3214,8 @@ fn effect(word: u32) -> Option<Effect> {
             // whose size is identified in `DCZID_EL0.BS`, so it keeps the
             // full clear. The other tag stores write only the tag memory:
             // the 8-byte values in the tracked slots do not change, so a
-            // spill survives them. A write-back still moves its base, and a
-            // write-back to `sp` drops the `sp`-relative slots.
+            // spill survives them. A write-back still moves its base by the
+            // known immediate; `sp` shifts the tracked offsets with it.
             if tag_class == 1 || tag_class == 3 {
                 let imm9 = (word >> 12) & 0x1FF;
                 let offset = i64::from(((imm9 as i32) << 23) >> 23) * 16;
@@ -2386,11 +3232,33 @@ fn effect(word: u32) -> Option<Effect> {
                     writeback,
                 });
             }
-            let zeroing = tag_class == 0 && tag_mode == 0;
-            return Some(Effect::Registers {
-                mask: if word & 0x0400 != 0 { 1 << rn } else { 0 },
-                store: zeroing,
-            });
+            // The remaining tag stores are the non-zeroing `stg`/`st2g` and,
+            // for mode 0 with a zero offset, the zeroing `stzgm` (class 0).
+            // `stzgm` zeroes a block of unknown size, so it keeps the full
+            // clear. The others change only tag memory, so the 8-byte values
+            // in the tracked slots do not change; a pre- or post-index form
+            // moves its base by the known immediate, which shifts a known
+            // base's offset and `sp` instead of dropping the slots.
+            if tag_mode == 0 {
+                return Some(if tag_class == 0 {
+                    Effect::Registers {
+                        mask: 0,
+                        store: true,
+                    }
+                } else {
+                    Effect::Inert
+                });
+            }
+            let imm9 = (word >> 12) & 0x1FF;
+            let delta = i64::from(((imm9 as i32) << 23) >> 23) * 16;
+            if tag_mode == 1 || tag_mode == 3 {
+                return Some(Effect::AdjustFrame {
+                    dst: rn as usize,
+                    base: rn as usize,
+                    delta,
+                });
+            }
+            return Some(Effect::Inert);
         }
     }
     // Prefetch (`prfm` in the unsigned-offset and register-offset forms,
@@ -2471,13 +3339,14 @@ fn effect(word: u32) -> Option<Effect> {
     // write); in `addvl`/`addpl`/`addsvl`/`addspl` it is `sp`. The vector and
     // predicate forms in the same SVE space write no general register and are
     // decoded below.
-    if word & 0xFF30_FC00 == 0x0420_E000
-        || word & 0xFF30_FC00 == 0x0430_E000
+    let sve_scalar_increment = word & 0xFF30_FC00 == 0x0430_E000
         || word & 0xFF30_FC00 == 0x0430_E400
         || word & 0xFF20_FC00 == 0x0420_F000
         || word & 0xFF20_FC00 == 0x0420_F400
         || word & 0xFF20_FC00 == 0x0420_F800
-        || word & 0xFF20_FC00 == 0x0420_FC00
+        || word & 0xFF20_FC00 == 0x0420_FC00;
+    if word & 0xFF30_FC00 == 0x0420_E000
+        || sve_scalar_increment
         || word & 0xFF3F_FE00 == 0x252C_8800
         || word & 0xFF3F_FE00 == 0x252D_8800
         || word & 0xFF3F_FA00 == 0x2528_8800
@@ -2496,6 +3365,13 @@ fn effect(word: u32) -> Option<Effect> {
             && (word & 0x200 == 0 || word & 0x3800 == 0))
     {
         let dst = (word & 0x1F) as usize;
+        if sve_scalar_increment && dst != 31 {
+            // The scalar increment and decrement forms update the destination
+            // in place by an unknown multiple of the active element count, so
+            // a frame-derived destination stays frame-derived at an unknown
+            // offset rather than losing the derivation to a plain write.
+            return Some(Effect::FrameAffine { dst, base: dst });
+        }
         return Some(Effect::Registers {
             mask: if dst == 31 { 0 } else { 1 << dst },
             store: false,
@@ -2519,10 +3395,16 @@ fn effect(word: u32) -> Option<Effect> {
             }
             return Some(Effect::Copy { dst, src });
         }
-        return Some(Effect::Registers {
-            mask: 1 << dst,
-            store: false,
-        });
+        if dst == 31 {
+            return Some(Effect::WritesSp {
+                sources: 1u32 << src,
+            });
+        }
+        // The result adds an unknown multiple of the vector or predicate
+        // length to the source, so a frame-derived source stays frame-derived
+        // at an unknown offset rather than losing the derivation to a plain
+        // write.
+        return Some(Effect::FrameAffine { dst, base: src });
     }
     // SVE compare-and-terminate (`ctermeq`/`ctermne`): reads two general
     // registers and writes the condition flags only, so a copy stays live.
@@ -2579,6 +3461,27 @@ fn effect(word: u32) -> Option<Effect> {
         return Some(Effect::Registers {
             mask: 0,
             store: word & 0x0020_0000 != 0,
+        });
+    }
+    // ZT0 memory transfers (`ldr zt0, [Xn]` / `str zt0, [Xn]`): fixed bits
+    // 0xFFDF_FC1F give 0xE11F_8000, with bit 21 the store bit and bits 9:5
+    // the base. The load writes ZT0 and no general register; the store
+    // writes 64 bytes at the base, so it clears only the tracked slots its
+    // range covers. A sample of the class disassembles only to these two
+    // forms.
+    if word & 0xFFDF_FC1F == 0xE11F_8000 {
+        let base = ((word >> 5) & 0x1F) as usize;
+        if word & 0x0020_0000 == 0 {
+            return Some(Effect::Registers {
+                mask: 0,
+                store: false,
+            });
+        }
+        return Some(Effect::StoreFrameBytes {
+            base,
+            offset: 0,
+            bytes: 64,
+            writeback: None,
         });
     }
     // SME2 ZT0 transfers (`movt`) sit inside the SME 0xC0 space: fixed bits
@@ -2648,12 +3551,15 @@ fn effect(word: u32) -> Option<Effect> {
     let unsigned_load = word & 0x3FC0_0000 == 0x3940_0000
         || (matches!(word & 0x3FC0_0000, 0x3980_0000 | 0x39C0_0000) && word >> 30 != 3);
     if unsigned_load {
+        let scale = 1i64 << (word >> 30);
+        let offset = i64::from((word >> 10) & 0xFFF) * scale;
         return Some(if rt == 31 {
             Effect::Inert
         } else {
-            Effect::Registers {
-                mask: 1 << rt,
-                store: false,
+            Effect::LoadFrame {
+                dst: rt,
+                base: rn as usize,
+                offset,
             }
         });
     }
@@ -2717,21 +3623,60 @@ fn effect(word: u32) -> Option<Effect> {
     // to 64 bits and opc 11 to 32, and both still write only Rt (and the base
     // on write-back). The unprivileged signed `ldursb`/`ldursh`/`ldursw` and
     // `ldtrsb`/`ldtrsh`/`ldtrsw` are the write-back-clear forms here.
+    // Register-offset loads share the unscaled class bits, but bits 20:12
+    // hold a register, option and scale, not an immediate. A zero index
+    // (`xzr`) is the zero offset; any other index names an address the pass
+    // does not know, so through `sp` or a frame-derived base the load must
+    // keep the tracked provenance instead of reading a bogus immediate.
+    if matches!(
+        word & 0x3FE0_0C00,
+        0x3860_0800 | 0x38A0_0800 | 0x38E0_0800
+    ) {
+        let rt = (word & 0x1F) as usize;
+        let rn = ((word >> 5) & 0x1F) as usize;
+        if rt == 31 {
+            return Some(Effect::Inert);
+        }
+        let rm = (word >> 16) & 0x1F;
+        if rm == 31 {
+            return Some(if rn == 31 {
+                Effect::LoadStack { dst: rt, offset: 0 }
+            } else {
+                Effect::LoadFrame {
+                    dst: rt,
+                    base: rn,
+                    offset: 0,
+                }
+            });
+        }
+        return Some(Effect::LoadRegisterOffsetFrame { dst: rt, base: rn });
+    }
     let writeback = word & 0x0400 != 0;
     if matches!(
         word & 0x3FE0_0C00,
-        0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800 | 0x3860_0800
-            | 0x3880_0000 | 0x3880_0400 | 0x3880_0C00 | 0x3880_0800 | 0x38A0_0800
-            | 0x38C0_0000 | 0x38C0_0400 | 0x38C0_0C00 | 0x38C0_0800 | 0x38E0_0800
+        0x3840_0000 | 0x3840_0400 | 0x3840_0C00 | 0x3840_0800
+            | 0x3880_0000 | 0x3880_0400 | 0x3880_0C00 | 0x3880_0800
+            | 0x38C0_0000 | 0x38C0_0400 | 0x38C0_0C00 | 0x38C0_0800
     ) {
-        let mut mask = 0u32;
-        if rt != 31 {
-            mask |= 1 << rt;
-        }
+        let imm9 = (word >> 12) & 0x1FF;
+        let offset = i64::from(((imm9 as i32) << 23) >> 23);
         if writeback {
-            mask |= 1 << rn;
+            return Some(Effect::LoadTruncatedWriteback {
+                dst: rt,
+                dst2: None,
+                base: rn as usize,
+                base_delta: offset,
+            });
         }
-        return Some(Effect::Registers { mask, store: false });
+        return Some(if rt == 31 {
+            Effect::Inert
+        } else {
+            Effect::LoadFrame {
+                dst: rt,
+                base: rn as usize,
+                offset,
+            }
+        });
     }
     let store_class = word & 0x3FE0_0C00;
     if matches!(
@@ -2769,19 +3714,25 @@ fn effect(word: u32) -> Option<Effect> {
     // the class bits): the pair form writes the Ws pair (Rs and Rs+1, bits
     // 20:16 and the next register) — the old value of memory on failure —
     // and the single form writes Ws (bits 20:16). The new value in the Rt
-    // field is only read. Both store to memory, so the tracked slots drop.
+    // field is only read. The old value reaches the destination through
+    // `AtomicLoadFrame`, so a tracked slot overlapping the loaded bytes keeps
+    // its provenance; a failed compare leaves memory unchanged, so the slot
+    // is never cleared.
     if matches!(
         word & 0xFFE0_7C00,
         0x0820_7C00 | 0x0860_7C00 | 0x4820_7C00 | 0x4860_7C00
     ) {
         let ws = ((word >> 16) & 0x1F) as u32;
-        let pair_bytes = if word & 0x4000_0000 != 0 { 16 } else { 8 };
-        if word & 0x4000_0000 != 0 && ws != 31 {
+        let wide = word & 0x4000_0000 != 0;
+        let pair_bytes = if wide { 16 } else { 8 };
+        if ws != 31 {
             return Some(Effect::AtomicLoadFrame {
                 base: rn as usize,
                 dst: Some(ws as usize),
                 dst2: (ws | 1 != 31).then_some((ws | 1) as usize),
                 bytes: pair_bytes,
+                narrow: !wide,
+                conditional: true,
             });
         }
         let mut mask = 0u32;
@@ -2795,23 +3746,27 @@ fn effect(word: u32) -> Option<Effect> {
             base: rn as usize,
             bytes: pair_bytes,
             mask,
+            conditional: true,
         });
     }
     if matches!(word & 0x3FE0_7C00, 0x08A0_7C00 | 0x08E0_7C00) {
         let ws = (word >> 16) & 0x1F;
         let bytes = if word >> 30 == 3 { 8 } else { 4 };
-        if word >> 30 == 3 && ws != 31 {
+        if ws != 31 {
             return Some(Effect::AtomicLoadFrame {
                 base: rn as usize,
                 dst: Some(ws as usize),
                 dst2: None,
                 bytes,
+                narrow: word >> 30 != 3,
+                conditional: true,
             });
         }
         return Some(Effect::AtomicStoreFrame {
             base: rn as usize,
             bytes,
-            mask: if ws == 31 { 0 } else { 1 << ws },
+            mask: 0,
+            conditional: true,
         });
     }
     // Atomic read-modify-write (`swp` and the LSE arithmetic forms
@@ -2819,23 +3774,28 @@ fn effect(word: u32) -> Option<Effect> {
     // `ldsmax`/`stsmax`, `ldsmin`/`stsmin`, `ldumax`/`stumax`,
     // `ldumin`/`stumin`): the returning `ld*` and `swp` spellings write Rt
     // (bits 4:0), the store-only `st*` spellings have Rt = 31 (the zero
-    // register), and all of them write memory. The opcode field (bits
+    // register), and all of them write memory. The returning forms use
+    // `AtomicLoadFrame`, with the 32-bit forms attributed from the low word
+    // and the 64-bit forms from the full slot. The opcode field (bits
     // 15:12) is 0..=8; the 64-byte block forms share the class with
     // another opcode and stay undecoded.
     if word & 0x3F20_0C00 == 0x3820_0000 && matches!((word >> 12) & 0xF, 0..=8) {
         let bytes = if word >> 30 == 3 { 8 } else { 4 };
-        if word >> 30 == 3 && rt != 31 {
+        if rt != 31 {
             return Some(Effect::AtomicLoadFrame {
                 base: rn as usize,
                 dst: Some(rt),
                 dst2: None,
                 bytes,
+                narrow: word >> 30 != 3,
+                conditional: false,
             });
         }
         return Some(Effect::AtomicStoreFrame {
             base: rn as usize,
             bytes,
-            mask: if rt == 31 { 0 } else { 1 << rt },
+            mask: 0,
+            conditional: false,
         });
     }
     // Unprivileged atomic read-modify-write (`ldtadd`/`ldtclr`/`ldtset`/
@@ -2843,23 +3803,29 @@ fn effect(word: u32) -> Option<Effect> {
     // size): the fixed bits give 0x1920_0000 in mask 0xBF20_0000, and bits
     // 15:10 hold the operation (0x01 add, 0x05 clear, 0x0D set, 0x21 swap).
     // The returning forms write Rt (bits 4:0; 31 is the zero register and the
-    // `stt*` aliases), and every form writes memory, so the tracked slots drop.
+    // `stt*` aliases), and every form writes memory. The returning forms use
+    // `AtomicLoadFrame` so a 32- or 64-bit old value keeps the overlapping
+    // tracked slot's provenance, while the stored bytes clear only their range.
     if word & 0xBF20_0000 == 0x1920_0000
         && matches!((word >> 10) & 0x3F, 0x01 | 0x05 | 0x0D | 0x21)
     {
-        let bytes = if word & 0x4000_0000 != 0 { 8 } else { 4 };
-        if word & 0x4000_0000 != 0 && rt != 31 {
+        let wide = word & 0x4000_0000 != 0;
+        let bytes = if wide { 8 } else { 4 };
+        if rt != 31 {
             return Some(Effect::AtomicLoadFrame {
                 base: rn as usize,
                 dst: Some(rt),
                 dst2: None,
                 bytes,
+                narrow: !wide,
+                conditional: false,
             });
         }
         return Some(Effect::AtomicStoreFrame {
             base: rn as usize,
             bytes,
-            mask: if rt == 31 { 0 } else { 1 << rt },
+            mask: 0,
+            conditional: false,
         });
     }
     // The 64-byte block forms (LS64): `ld64b` writes the eight registers
@@ -2875,6 +3841,7 @@ fn effect(word: u32) -> Option<Effect> {
             base: rn as usize,
             bytes: 64,
             mask: if ws == 31 { 0 } else { 1 << ws },
+            conditional: false,
         });
     }
     if word & 0xFFE0_CC00 == 0xF820_C000 && (word >> 12) & 0xF == 0xD {
@@ -2887,8 +3854,11 @@ fn effect(word: u32) -> Option<Effect> {
     // `ldar`/`ldlar` write Rt, `ldxp`/`ldaxp` write Rt and Rt2, `stxr`/
     // `stlxr`/`stxp`/`stlxp` write the status register Ws (bits 20:16), and
     // `stlr`/`stllr` write no general register. The mask drops the size
-    // (bits 31:30) and the acquire/release bit (bit 15). A store drops the
-    // tracked slots like any other store.
+    // (bits 31:30) and the acquire/release bit (bit 15). Single loads use
+    // `LoadFrame` at offset 0 for both 32- and 64-bit forms, pair loads use
+    // `LoadPairFrame` (64-bit) or `LoadNarrowPairFrame` (32-bit), and the
+    // ordered stores clear the tracked slots their byte range covers while
+    // the conditional exclusive stores keep them.
     let excl = word & 0x3FE0_0000;
     let single = word & 0x7C00 == 0x7C00;
     if single || excl == 0x0820_0000 || excl == 0x0860_0000 {
@@ -2904,22 +3874,17 @@ fn effect(word: u32) -> Option<Effect> {
                     base: rn as usize,
                     bytes,
                     mask: if ws == 31 { 0 } else { 1 << ws },
+                    conditional: true,
                 });
             }
             0x0840_0000 | 0x08C0_0000 => {
                 if rt == 31 {
                     return Some(Effect::Inert);
                 }
-                if word >> 30 == 3 {
-                    return Some(Effect::LoadFrame {
-                        dst: rt,
-                        base: rn as usize,
-                        offset: 0,
-                    });
-                }
-                return Some(Effect::Registers {
-                    mask: 1 << rt,
-                    store: false,
+                return Some(Effect::LoadFrame {
+                    dst: rt,
+                    base: rn as usize,
+                    offset: 0,
                 });
             }
             0x0860_0000 => {
@@ -2932,16 +3897,14 @@ fn effect(word: u32) -> Option<Effect> {
                         writeback: None,
                     });
                 }
-                let mut mask = 0u32;
-                if rt != 31 {
-                    mask |= 1 << rt;
+                if rt == 31 && rt2 == 31 {
+                    return Some(Effect::Inert);
                 }
-                if rt2 != 31 {
-                    mask |= 1 << rt2;
-                }
-                return Some(Effect::Registers {
-                    mask,
-                    store: false,
+                return Some(Effect::LoadNarrowPairFrame {
+                    dst: rt,
+                    dst2: rt2,
+                    base: rn as usize,
+                    offset: 0,
                 });
             }
             0x0880_0000 => {
@@ -3001,9 +3964,11 @@ fn effect(word: u32) -> Option<Effect> {
     // clear only the bytes they store, through `StoreFrameBytes`; an
     // undefined store encoding still drops every slot. Register 31 in a
     // load destination is `xzr`; a base of 31 is `sp` and clears the slots
-    // when it writes back. A 64-bit load reads two consecutive slots, so it
-    // attributes them through `LoadPairFrame`; the 32-bit load truncates
-    // and stays unattributed.
+    // when it writes back: the base advances by the known #8, so the
+    // tracked offsets shift with it. A 64-bit load reads two consecutive
+    // slots, so it attributes them through `LoadPairFrame`; the 32-bit load
+    // reads two words and attributes them through `LoadNarrowPairFrame`
+    // (write-back forms through `LoadTruncatedWriteback`).
     if word & 0xBFA0_8C00 == 0x9900_0800 {
         let rt = (word & 0x1F) as u32;
         let rt2 = ((word >> 16) & 0x1F) as u32;
@@ -3047,47 +4012,44 @@ fn effect(word: u32) -> Option<Effect> {
                 writeback: writeback.then_some(16),
             });
         }
-        let mut mask = 0u32;
-        if rt != 31 {
-            mask |= 1 << rt;
-        }
-        if rt2 != 31 {
-            mask |= 1 << rt2;
-        }
         if writeback {
-            mask |= 1 << rn;
+            return Some(Effect::LoadTruncatedWriteback {
+                dst: rt as usize,
+                dst2: Some(rt2 as usize),
+                base: rn as usize,
+                base_delta: 8,
+            });
         }
-        return Some(Effect::Registers {
-            mask,
-            store: false,
+        if rt == 31 && rt2 == 31 {
+            return Some(Effect::Inert);
+        }
+        return Some(Effect::LoadNarrowPairFrame {
+            dst: rt as usize,
+            dst2: rt2 as usize,
+            base: rn as usize,
+            offset: 0,
         });
     }
     // The unprivileged acquire/release forms (FEAT_LRCPC): `ldapur`/`ldapurb`/
     // `ldapurh`/`ldapursb`/`ldapursh`/`ldapursw` write Rt only and have no
     // write-back, and `stlur`/`stlurb`/`stlurh` write no general-purpose
-    // register and store to memory. The 64-bit plain `ldapur` reads
-    // `[base, #simm9]`, so it attributes the tracked slot like a frame load. The unprivileged bit (bit 24) keeps their
-    // class distinct from the unscaled load/store forms above. The bit-22
-    // opcode field splits the signed loads into the 64-bit destination class
-    // (`0x1980_0000`) and the 32-bit `ldapursb`/`ldapursh` class
-    // (`0x19C0_0000`), whose destination is the W register in bits 4:0.
+    // register and store to memory. Every load reads `[base, #simm9]`, so it
+    // attributes an overlapping tracked slot through `LoadFrame` regardless
+    // of size. The unprivileged bit (bit 24) keeps their class distinct from
+    // the unscaled load/store forms above. The bit-22 opcode field splits the
+    // signed loads into the 64-bit destination class (`0x1980_0000`) and the
+    // 32-bit `ldapursb`/`ldapursh` class (`0x19C0_0000`), whose destination
+    // is the W register in bits 4:0.
     if matches!(word & 0x3FE0_0C00, 0x1940_0000 | 0x1980_0000 | 0x19C0_0000) {
-        if word & 0x3FE0_0C00 == 0x1940_0000 && word >> 30 == 3 && rt != 31 {
-            let imm9 = (word >> 12) & 0x1FF;
-            let offset = i64::from(((imm9 as i32) << 23) >> 23);
-            return Some(Effect::LoadFrame {
-                dst: rt,
-                base: rn as usize,
-                offset,
-            });
+        if rt == 31 {
+            return Some(Effect::Inert);
         }
-        return Some(if rt == 31 {
-            Effect::Inert
-        } else {
-            Effect::Registers {
-                mask: 1 << rt,
-                store: false,
-            }
+        let imm9 = (word >> 12) & 0x1FF;
+        let offset = i64::from(((imm9 as i32) << 23) >> 23);
+        return Some(Effect::LoadFrame {
+            dst: rt,
+            base: rn as usize,
+            offset,
         });
     }
     if word & 0x3FE0_0C00 == 0x1900_0000 {
@@ -3114,34 +4076,72 @@ fn effect(word: u32) -> Option<Effect> {
         });
     }
     // Load/store pair (signed offset, pre-index, post-index and no-allocate).
-    // The 32-bit pair loads (`ldp w`, `ldnp w`, `ldpsw`) truncate and stay
-    // unattributed, but only their pre- and post-index forms write the base
-    // back. A non-write-back load through `sp` or a frame-derived base must
-    // leave the tracked slots and the base's frame offset intact.
+    // The 32-bit pair loads (`ldp w`, `ldnp w`, `ldpsw`) read two words and
+    // attribute overlapping tracked slots through `LoadNarrowPairFrame`
+    // (write-back forms through `LoadTruncatedWriteback`). Only their pre-
+    // and post-index forms write the base back; a non-write-back load through
+    // `sp` or a frame-derived base leaves the tracked slots and the base's
+    // frame offset intact.
     if word & 0x3E40_0000 == 0x2840_0000 {
         let pair_class = word & 0xFFC0_0000;
         let writeback = matches!(
             pair_class,
             0x28C0_0000 | 0x29C0_0000 | 0x68C0_0000 | 0x69C0_0000
         );
-        let mut mask = 0u32;
-        if rt != 31 {
-            mask |= 1 << rt;
-        }
-        if rt2 != 31 {
-            mask |= 1 << rt2;
-        }
+        let scale = if word >> 30 == 3 { 8 } else { 4 };
+        let imm7 = ((word >> 15) & 0x7F) as i32;
+        let delta = i64::from((imm7 << 25) >> 25) * scale;
         if writeback {
-            mask |= 1 << rn;
+            return Some(Effect::LoadTruncatedWriteback {
+                dst: rt,
+                dst2: Some(rt2),
+                base: rn as usize,
+                base_delta: delta,
+            });
         }
-        return Some(Effect::Registers { mask, store: false });
+        if rt == 31 && rt2 == 31 {
+            return Some(Effect::Inert);
+        }
+        return Some(Effect::LoadNarrowPairFrame {
+            dst: rt,
+            dst2: rt2,
+            base: rn as usize,
+            offset: delta,
+        });
     }
     if word & 0x3E40_0000 == 0x2800_0000 {
         let size = word >> 30;
-        let scale = if size == 3 { 8 } else { 4 };
         let imm7 = ((word >> 15) & 0x7F) as i32;
-        let offset = i64::from((imm7 << 25) >> 25) * scale;
         let pair_class = word & 0xFFC0_0000;
+        if size == 1 {
+            // `stgp` (FEAT_MTE) stores two 64-bit registers and an allocation
+            // tag. Its signed immediate is scaled by the 16-byte tag granule,
+            // and its signed-offset form does not write the base back.
+            let offset = i64::from((imm7 << 25) >> 25) * 16;
+            let (address_offset, writeback) = match pair_class {
+                0x6900_0000 => (offset, None),
+                0x6880_0000 => (0, Some(offset)),
+                0x6980_0000 => (offset, Some(offset)),
+                _ => {
+                    return Some(Effect::Registers {
+                        mask: 0,
+                        store: true,
+                    })
+                }
+            };
+            return Some(Effect::StoreFrameBytes {
+                base: rn as usize,
+                offset: address_offset,
+                bytes: 16,
+                writeback,
+            });
+        }
+        // 32-bit pairs scale the immediate by 4, 64-bit pairs by 8.
+        let scale = match size {
+            0 => 4,
+            _ => 8,
+        };
+        let offset = i64::from((imm7 << 25) >> 25) * scale;
         let (address_offset, writeback) = match pair_class {
             0x2800_0000 | 0x2900_0000 | 0xA800_0000 | 0xA900_0000 => (offset, None),
             0x2880_0000 | 0xA880_0000 => (0, Some(offset)),
@@ -3174,7 +4174,9 @@ fn effect(word: u32) -> Option<Effect> {
                 return Some(if word & 0x2000_0000 != 0 {
                     Effect::Inert
                 } else {
-                    Effect::Writes { dst }
+                    Effect::WritesSp {
+                        sources: 1u32 << ((word >> 5) & 0x1F),
+                    }
                 });
             }
             if word & 0x1F20_0000 == 0x0B20_0000 {
@@ -3182,7 +4184,10 @@ fn effect(word: u32) -> Option<Effect> {
                 return Some(if word & 0x2000_0000 != 0 {
                     Effect::Inert
                 } else {
-                    Effect::Writes { dst }
+                    Effect::WritesSp {
+                        sources: (1u32 << ((word >> 5) & 0x1F))
+                            | (1u32 << ((word >> 16) & 0x1F)),
+                    }
                 });
             }
             if word & 0x1F80_0000 == 0x1200_0000 {
@@ -3190,13 +4195,26 @@ fn effect(word: u32) -> Option<Effect> {
                 return Some(if (word >> 29) & 3 == 3 {
                     Effect::Inert
                 } else {
-                    Effect::Writes { dst }
+                    Effect::WritesSp {
+                        sources: 1u32 << ((word >> 5) & 0x1F),
+                    }
                 });
             }
             // The remaining classes treat register 31 as xzr.
             return Some(Effect::Inert);
         }
         return Some(Effect::Writes { dst });
+    }
+    None
+}
+
+/// The destination and source pointer registers of a memory copy
+/// (`cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye` and their option variants,
+/// FEAT_MOPS). The third operand is the byte count and is not a pointer; the
+/// memory-set group (bits 23:22 = 11) shares the class and is not a copy.
+fn memory_copy_pointers(word: u32) -> Option<(usize, usize)> {
+    if word & 0xFB20_0C00 == 0x1900_0400 && (word >> 22) & 3 != 3 {
+        return Some(((word & 0x1F) as usize, ((word >> 16) & 0x1F) as usize));
     }
     None
 }
@@ -3233,9 +4251,14 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     }
     // The exclusive pair (`stxp`/`stlxp`) stores two registers, Rt and Rt2;
     // its load twins (`ldxp`/`ldaxp`) keep bit 22 (L), so they are not read as
-    // stores. The mask keeps the class bits and bit 15 (the release bit), and
-    // drops the size, Rs, Rt2, Rn and Rt.
-    if matches!(word & 0xFFE0_8000, 0xC820_0000 | 0xC820_8000) {
+    // stores. The 32-bit pair spellings (`stxp w`/`stlxp w`, bits 31:30 = 10)
+    // store the low words of the same two registers and must be named too. The
+    // mask keeps the class bits and bit 15 (the release bit), and drops the
+    // size, Rs, Rt2, Rn and Rt.
+    if matches!(
+        word & 0xFFE0_8000,
+        0xC820_0000 | 0xC820_8000 | 0x8820_0000 | 0x8820_8000
+    ) {
         return Some((rt, Some(((word >> 10) & 0x1F) as usize)));
     }
     // Compare-and-swap stores the new value in Rt (`cas`, in every size, with
@@ -3293,6 +4316,17 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
     if word & 0xFB20_0C00 == 0x1900_0400 && (word >> 22) & 3 == 3 {
         return Some((((word >> 16) & 0x1F) as usize, None));
     }
+    // Guarded-stack stores (FEAT_GCS): the two SYS aliases `gcspushm Xt` and
+    // `gcsss1 Xt`, and the memory forms `gcsstr`/`gcssttr Xt, [Xn]`, all read
+    // the stored value from bits 4:0. They write the register's value to
+    // guarded-stack memory, which `gcspopm`/`gcsss2` can read back, so a
+    // named address stored there must be refused at the store like any other.
+    if matches!(word & 0xFFFF_FFE0, 0xD50B_7700 | 0xD50B_7740) {
+        return Some((rt, None));
+    }
+    if matches!(word & 0xFFFF_FC00, 0xD91F_0C00 | 0xD91F_1C00) {
+        return Some((rt, None));
+    }
     // The unprivileged release stores (`stlur`/`stlurb`/`stlurh`, FEAT_LRCPC)
     // name their source in bits 4:0 like the unscaled store. The mask keeps the
     // load/store bit (22), so their acquire twins `ldapur`/`ldapurb`/`ldapurh`
@@ -3318,8 +4352,12 @@ fn store_sources(word: u32) -> Option<(usize, Option<usize>)> {
 /// it; the source is Rn (bits 9:5) in every one of them.
 fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
     let source = ((word >> 5) & 0x1F) as usize;
-    // FMOV Sd, Wn / Dd, Xn / Vd.D[1], Xn: the scalar general-to-FP moves.
-    if word & 0xFFFF_FC00 == 0x1E27_0000
+    // FMOV Hd, Wn / Sd, Wn / Dd, Xn / Vd.D[1], Xn: the scalar and top-half
+    // general-to-FP moves. The half-precision form shares the layout but has
+    // its own fixed bits (0x1EE7_0000), so missing it would let x18/x21 reach
+    // a vector register through `fmov h0, w21`.
+    if word & 0xFFFF_FC00 == 0x1EE7_0000
+        || word & 0xFFFF_FC00 == 0x1E27_0000
         || word & 0xFFFF_FC00 == 0x9E67_0000
         || word & 0xFFFF_FC00 == 0x9EAF_0000
     {
@@ -3339,6 +4377,20 @@ fn vector_copy_source(word: u32) -> Option<(usize, &'static str)> {
     }
     if word & 0xFF3F_FC00 == 0x0524_3800 {
         return Some((source, "insr (SVE)"));
+    }
+    // Scalar integer-to-FP conversions (`scvtf`/`ucvtf`, plain and fixed-point):
+    // opcode 2 or 3 in bits 20:16, with the source general register in bits
+    // 9:5. A canonical pointer round-trips exactly through the float and back
+    // with `fcvtzs`/`fcvtzu`, so the conversion is a move into an FP register
+    // the pass does not follow.
+    let opcode = (word >> 16) & 0x1F;
+    if matches!(opcode, 0x02 | 0x03)
+        && (word & 0x7F20_FC00 == 0x1E20_0000 || word & 0x7F20_0000 == 0x1E00_0000)
+    {
+        return Some((
+            source,
+            if opcode == 0x02 { "scvtf" } else { "ucvtf" },
+        ));
     }
     None
 }
@@ -3930,6 +4982,21 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xF940_0BE9, 0xD61F_0120],
             // mov x5, x21; stur x5, [sp, #-8]; ldur x9, [sp, #-8]; br x9
             vec![BTI_C, 0xAA15_03E5, 0xF81F_83E5, 0xF85F_83E9, 0xD61F_0120],
+            // str x21, [sp]; str x0, [sp, #512]; ldr x9, [sp]; br x9
+            // The old hashed table mapped offsets 0 and 512 to one bucket,
+            // so the unrelated store dropped the spill and admitted the branch.
+            vec![BTI_C, 0xF900_03F5, 0xF901_03E0, 0xF940_03E9, 0xD61F_0120],
+            // str x21, [sp]; ldr w0, [sp]; str w0, [sp]; ldr x9, [sp]; br x9
+            // The 32-bit load/store rewrites the low half with its own value,
+            // so the whole spilled address survives in the slot.
+            vec![
+                BTI_C,
+                0xF900_03F5,
+                0xB940_03E0,
+                0xB900_03E0,
+                0xF940_03E9,
+                0xD61F_0120,
+            ],
         ] {
             let doc = avce(
                 "aarch64",
@@ -3942,7 +5009,6 @@ mod tests {
             );
             let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
                 .expect_err("a spill does not launder a copy of the arena base");
-            assert!(refused.contains("`br x9`"), "{refused}");
             assert!(refused.contains("copied from x21"), "{refused}");
         }
     }
@@ -4115,6 +5181,87 @@ mod tests {
                     0xD61F_0120,
                 ],
             ),
+            (
+                "add sp from a frame-derived base shifts the spill",
+                // mov x5, x21; str x5, [sp, #32]; add x11, sp, #16;
+                // add sp, x11, #16; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_13E5,
+                    0x9100_43EB,
+                    0x9100_417F,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "mov sp from a frame-derived base shifts the spill",
+                // mov x5, x21; str x5, [sp, #32]; add x11, sp, #16;
+                // add sp, x11, #0; ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_13E5,
+                    0x9100_43EB,
+                    0x9100_017F,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "identity mov sp from a frame-derived base keeps the spill",
+                // mov x5, x21; str x5, [sp, #16]; add x11, sp, #0;
+                // add sp, x11, #0; ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_03EB,
+                    0x9100_017F,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "post-index 32-bit load shifts the spill",
+                // mov x5, x21; str x5, [sp, #16]; ldr w0, [sp], #16;
+                // ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xB841_07E0,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "pre-index 32-bit pair load shifts the spill",
+                // mov x5, x21; str x5, [sp, #16]; ldp w9, w10, [sp, #16]!;
+                // ldr x11, [sp]; br x11
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x29C2_2BE9,
+                    0xF940_03EB,
+                    0xD61F_0160,
+                ],
+            ),
+            (
+                "post-index 32-bit ordered pair load shifts the spill",
+                // mov x5, x21; str x5, [sp, #16]; ldiapp w9, w10, [sp], #8;
+                // ldr x11, [sp, #8]; br x11
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x994A_0BE9,
+                    0xF940_07EB,
+                    0xD61F_0160,
+                ],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -4153,6 +5300,33 @@ mod tests {
                 // add sp, sp, #16; ldr x9, [sp]; br x9
                 vec![BTI_C, 0x9100_43FF, 0xF940_03E9, 0xD61F_0120],
             ),
+            (
+                "moved sp from a frame-derived base with a load that misses the spill",
+                // mov x5, x21; str x5, [sp, #16]; add x11, sp, #16;
+                // add sp, x11, #0; ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0x9100_43EB,
+                    0x9100_017F,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "post-index 32-bit load with a load that misses the spill",
+                // mov x5, x21; str x5, [sp, #16]; ldr w0, [sp], #16;
+                // ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xB841_07E0,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
         ];
         for (label, words) in admitted_cases {
             let doc = avce(
@@ -4169,21 +5343,177 @@ mod tests {
         }
     }
 
-    /// A store through a base other than `sp` could name the same bytes by an
-    /// address the pass cannot follow, so it ends every tracked slot: the
-    /// spilled copy followed by an unrelated store and a reload through `sp` is
-    /// admitted. The unrelated store carries no provenance, so the store rule
-    /// above does not refuse it — what ends the slot is that it could have
-    /// written those bytes.
+    /// A store through an unknown base may miss the tracked slot or cover only
+    /// some of its bytes, so the slot fact survives: the spilled copy followed
+    /// by an unrelated store to `[x0]` and a reload through `sp` is still
+    /// refused. The unrelated store carries no provenance, so the store rule
+    /// above does not refuse it; the refusal comes from the surviving slot.
     #[test]
-    fn a_store_through_another_base_ends_the_tracked_slots() {
-        // mov x5, x21; str x5, [sp, #16]; str x0, [x0]; ldr x9, [sp, #16]; br x9
+    fn a_store_through_another_base_keeps_the_tracked_slots() {
+        let refused_cases = [
+            (
+                "unknown-base 64-bit store",
+                // mov x5, x21; str x5, [sp, #16]; str x0, [x0];
+                // ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_0BE5,
+                    0xF900_0000,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "unknown-base narrow store",
+                // str x21, [sp]; str w0, [x2, #8]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB900_0840,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "unknown-base exclusive store",
+                // str x21, [sp]; stxr w6, x0, [x2]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xC806_7C40,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "unknown-base vector store",
+                // str x21, [sp]; str q0, [x2]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x3D80_0040,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "narrow store beside the spill leaves it",
+                // str x21, [sp, #16]; str w0, [sp]; ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xB900_03E0,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an unknown-address store must keep the tracked slot");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "known full store over the spill clears it",
+                // str x21, [sp]; str x0, [sp]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xF900_03E0,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "known full pair store over the spill clears it",
+                // str x21, [sp, #16]; stp w0, w1, [sp, #16];
+                // ldr x9, [sp, #16]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x2902_07E0,
+                    0xF940_0BE9,
+                    0xD61F_0120,
+                ],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A register-offset store through `sp` writes at an address the pass
+    /// cannot name, so it may miss the tracked slot or cover only part of it:
+    /// the slot fact survives and a later reload through `sp` is refused.
+    #[test]
+    fn a_register_offset_store_keeps_the_spilled_slots() {
+        let refused_cases = [
+            (
+                "register-offset byte store through sp",
+                // str x21, [sp]; strb w0, [sp, x1]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x3821_6BE0,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "register-offset 64-bit store through sp",
+                // str x21, [sp]; str x0, [sp, x1]; ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xF821_6BE0,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a register-offset store must keep the tracked slot");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // str x21, [sp]; str x0, [sp]; ldr x9, [sp]; br x9
         let words = vec![
             BTI_C,
-            0xAA15_03E5,
-            0xF900_0BE5,
-            0xF900_0000,
-            0xF940_0BE9,
+            0xF900_03F5,
+            0xF900_03E0,
+            0xF940_03E9,
             0xD61F_0120,
         ];
         let doc = avce(
@@ -4196,7 +5526,7 @@ mod tests {
             vec![],
         );
         verify_cell(&cell(&doc), &VerifyOptions::default())
-            .expect("an unattributable store clears what the pass knew");
+            .expect("a known full store over the spill clears it");
     }
 
     /// A store through a frame-derived base or a store pair names the slots
@@ -4383,6 +5713,10 @@ mod tests {
             vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xA941_2BE9, 0xD61F_0120],
             // mov x5, x21; str x5, [sp, #24]; ldp x9, x10, [sp, #16]; br x10
             vec![BTI_C, 0xAA15_03E5, 0xF900_0FE5, 0xA941_2BE9, 0xD61F_0140],
+            // str x21, [sp]; ldp x9, x9, [sp]; br x9 (same destination)
+            vec![BTI_C, 0xF900_03F5, 0xA940_27E9, 0xD61F_0120],
+            // str x21, [sp]; ldp x9, x9, [sp], #16; br x9 (same destination)
+            vec![BTI_C, 0xF900_03F5, 0xA8C1_27E9, 0xD61F_0120],
         ] {
             let doc = avce(
                 "aarch64",
@@ -4522,6 +5856,80 @@ mod tests {
             .expect("a zero offset reads slot zero, not a different slot");
     }
 
+    /// A register-offset load through `sp` or a frame-derived base reads an
+    /// address the pass does not know, so it could hit any tracked slot: its
+    /// destination keeps the spilled provenance instead of treating the
+    /// register fields as an immediate offset. A zero index (`xzr`) still
+    /// reads the exact slot at the base offset.
+    #[test]
+    fn a_register_offset_load_keeps_the_spilled_provenance() {
+        let refused_cases = [
+            (
+                "64-bit register offset through sp",
+                // str x21, [sp]; ldr x10, [sp, x11]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xF86B_6BEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit register offset through sp",
+                // str x21, [sp]; ldr w10, [sp, x11]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xB86B_6BEA, 0xD61F_0140],
+            ),
+            (
+                "sign-extending register offset through sp",
+                // str x21, [sp]; ldrsw x10, [sp, x11]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xB8AB_6BEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit zero register offset through sp",
+                // str x21, [sp]; ldr w10, [sp, xzr]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xB87F_6BEA, 0xD61F_0140],
+            ),
+            (
+                "register offset through a frame-derived base",
+                // str x21, [sp, #16]; add x9, sp, #16;
+                // ldr x10, [x9, x11]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xF86B_692A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a register-offset load must keep the spilled provenance"),
+                Err(error) => error,
+            };
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // With no tracked slot, the same unknown-index load admits.
+        let no_spill = vec![BTI_C, 0xF86B_6BEA, 0xD61F_0140];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&no_spill),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a register-offset load with no tracked slot has no provenance");
+    }
+
     /// A 64-bit exclusive, ordered or acquire load has no offset: it reads
     /// the tracked slot at the base itself. When that base is `sp` or a
     /// frame-derived copy of it, the loaded value keeps the provenance the
@@ -4605,6 +6013,48 @@ mod tests {
                 vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0xC87F_AFEA, 0xD61F_0140],
                 "`br x10`",
             ),
+            (
+                "32-bit ldxr from sp",
+                // mov x5, x21; str x5, [sp]; ldxr w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x885F_7FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "32-bit ldaxr from sp",
+                // mov x5, x21; str x5, [sp]; ldaxr w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x885F_FFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "32-bit ldar from sp",
+                // mov x5, x21; str x5, [sp]; ldar w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x88DF_FFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "32-bit ldlar from sp",
+                // mov x5, x21; str x5, [sp]; ldlar w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x88DF_7FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "32-bit ldxp first register",
+                // mov x5, x21; str x5, [sp]; ldxp w10, w11, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x887F_2FEA, 0xD61F_0140],
+                "`br x10`",
+            ),
+            (
+                "32-bit ldxp second register",
+                // mov x5, x21; str x5, [sp]; ldxp w10, w11, [sp]; br x11
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x887F_2FEA, 0xD61F_0160],
+                "`br x11`",
+            ),
+            (
+                "32-bit ldaxp first register",
+                // mov x5, x21; str x5, [sp]; ldaxp w10, w11, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x887F_AFEA, 0xD61F_0140],
+                "`br x10`",
+            ),
         ];
         for (label, words, branch) in refused_cases {
             let doc = avce(
@@ -4629,9 +6079,9 @@ mod tests {
                 vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xC85F_7FEA, 0xD61F_0140],
             ),
             (
-                "32-bit ldxr",
-                // mov x5, x21; str x5, [sp]; ldxr w10, [sp]; br x10
-                vec![BTI_C, 0xAA15_03E5, 0xF900_03E5, 0x885F_7FEA, 0xD61F_0140],
+                "32-bit ldxr from a different slot",
+                // mov x5, x21; str x5, [sp, #16]; ldxr w10, [sp]; br x10
+                vec![BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0x885F_7FEA, 0xD61F_0140],
             ),
             (
                 "ldxp second register from an empty slot",
@@ -4642,6 +6092,100 @@ mod tests {
                 "ldxp first register from an empty slot",
                 // mov x5, x21; str x5, [sp, #8]; ldxp x10, x11, [sp]; br x10
                 vec![BTI_C, 0xAA15_03E5, 0xF900_07E5, 0xC87F_2FEA, 0xD61F_0140],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A narrow acquire load (`ldapr w`, `ldaprb w`, `ldaprh w`) reads part
+    /// of the tracked slot at the base and must carry the slot's provenance
+    /// into its destination, like the other narrow loads.
+    #[test]
+    fn a_narrow_acquire_load_keeps_the_spilled_provenance() {
+        let refused_cases = [
+            (
+                "32-bit ldapr from sp",
+                // str x21, [sp]; ldapr w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xB8BF_C3EA, 0xD61F_0140],
+            ),
+            (
+                "byte ldaprb from sp",
+                // str x21, [sp]; ldaprb w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x38BF_C3EA, 0xD61F_0140],
+            ),
+            (
+                "halfword ldaprh from sp",
+                // str x21, [sp]; ldaprh w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x78BF_C3EA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldapr through a frame base",
+                // str x21, [sp, #16]; add x9, sp, #16; ldapr w10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xB8BF_C12A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "byte ldaprb through a frame base",
+                // str x21, [sp, #16]; add x9, sp, #16; ldaprb w10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0x38BF_C12A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a narrow acquire load must keep the spilled provenance");
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "32-bit ldapr from a different slot",
+                // str x21, [sp, #16]; ldapr w10, [sp]; br x10
+                vec![BTI_C, 0xF900_0BF5, 0xB8BF_C3EA, 0xD61F_0140],
+            ),
+            (
+                "byte ldaprb from a different slot",
+                // str x21, [sp, #16]; ldaprb w10, [sp]; br x10
+                vec![BTI_C, 0xF900_0BF5, 0x38BF_C3EA, 0xD61F_0140],
+            ),
+            (
+                "halfword ldaprh from a different slot",
+                // str x21, [sp, #16]; ldaprh w10, [sp]; br x10
+                vec![BTI_C, 0xF900_0BF5, 0x78BF_C3EA, 0xD61F_0140],
             ),
         ];
         for (label, words) in admitted_cases {
@@ -4699,6 +6243,26 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+            (
+                "32-bit ldapur from sp",
+                // str x21, [sp]; ldapur w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x9940_03EA, 0xD61F_0140],
+            ),
+            (
+                "signed-byte ldapur to a 64-bit register",
+                // str x21, [sp]; ldapursb x10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x1980_03EA, 0xD61F_0140],
+            ),
+            (
+                "signed-byte ldapur to a 32-bit register",
+                // str x21, [sp]; ldapursb w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x19C0_03EA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldapurb with offset from sp",
+                // str x21, [sp, #8]; ldapurb w10, [sp, #8]; br x10
+                vec![BTI_C, 0xF900_07F5, 0x1940_83EA, 0xD61F_0140],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -4718,19 +6282,14 @@ mod tests {
 
         let admitted_cases = [
             (
-                "32-bit ldapur",
-                // str x21, [sp]; ldapur w10, [sp]; br x10
-                vec![BTI_C, 0xF900_03F5, 0x9940_03EA, 0xD61F_0140],
-            ),
-            (
-                "signed-byte ldapur",
-                // str x21, [sp]; ldapursb x10, [sp]; br x10
-                vec![BTI_C, 0xF900_03F5, 0x1980_03EA, 0xD61F_0140],
-            ),
-            (
                 "ldapur from a different slot",
                 // str x21, [sp, #16]; ldapur x10, [sp]; br x10
                 vec![BTI_C, 0xF900_0BF5, 0xD940_03EA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldapur from a different slot",
+                // str x21, [sp, #16]; ldapur w10, [sp]; br x10
+                vec![BTI_C, 0xF900_0BF5, 0x9940_03EA, 0xD61F_0140],
             ),
         ];
         for (label, words) in admitted_cases {
@@ -4782,6 +6341,21 @@ mod tests {
                 // str x21, [sp]; ldapp x10, x11, [sp]; br x10
                 vec![BTI_C, 0xF900_03F5, 0xD94B_7BEA, 0xD61F_0140],
             ),
+            (
+                "32-bit ldiapp with writeback",
+                // str x21, [sp]; ldiapp w10, w11, [sp], #8; br x10
+                vec![BTI_C, 0xF900_03F5, 0x994B_0BEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldiapp without writeback",
+                // str x21, [sp]; ldiapp w10, w11, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x994B_1BEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldiapp second register without writeback",
+                // str x21, [sp]; ldiapp w10, w11, [sp]; br x11
+                vec![BTI_C, 0xF900_03F5, 0x994B_1BEA, 0xD61F_0160],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -4799,11 +6373,6 @@ mod tests {
         }
 
         let admitted_cases = [
-            (
-                "32-bit ldiapp",
-                // str x21, [sp]; ldiapp w10, w11, [sp], #8; br x10
-                vec![BTI_C, 0xF900_03F5, 0x994B_0BEA, 0xD61F_0140],
-            ),
             (
                 "ldiapp from a different slot",
                 // str x21, [sp, #16]; ldiapp x10, x11, [sp], #16; br x10
@@ -5061,6 +6630,45 @@ mod tests {
                     0xD61F_0180,
                 ],
             ),
+            (
+                "narrow pair load through an affine base",
+                // str x21, [sp]; add x11, sp, #16; add x9, x10, x11;
+                // ldp w10, w11, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_43EB,
+                    0x8B0B_0149,
+                    0x2940_2D2A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "narrow pair writeback load through an affine base",
+                // str x21, [sp]; add x11, sp, #16; add x9, x10, x11;
+                // ldp w12, w13, [x9], #8; br x12
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_43EB,
+                    0x8B0B_0149,
+                    0x28C1_352C,
+                    0xD61F_0180,
+                ],
+            ),
+            (
+                "scalar writeback load through an affine base",
+                // str x21, [sp]; add x11, sp, #16; add x9, x10, x11;
+                // ldr x12, [x9], #8; br x12
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_43EB,
+                    0x8B0B_0149,
+                    0xF840_852C,
+                    0xD61F_0180,
+                ],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -5113,6 +6721,74 @@ mod tests {
                 ],
             ),
         ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A tracked slot at a non-slot-aligned offset still overlaps an 8-byte
+    /// load window, so every load form must keep its provenance rather than
+    /// looking it up only by exact offset.
+    #[test]
+    fn an_unaligned_tracked_slot_still_names_its_loads() {
+        let refused_cases = [
+            (
+                "direct load from sp overlaps an unaligned spill",
+                // stur x21, [sp, #4]; ldr x10, [sp]; br x10
+                vec![BTI_C, 0xF800_43F5, 0xF940_03EA, 0xD61F_0140],
+            ),
+            (
+                "pair load overlaps an unaligned spill",
+                // stur x21, [sp, #4]; ldp x10, x11, [sp]; br x10
+                vec![BTI_C, 0xF800_43F5, 0xA940_2FEA, 0xD61F_0140],
+            ),
+            (
+                "block load overlaps an unaligned spill",
+                // stur x21, [sp, #4]; ld64b x10, [sp]; br x10
+                vec![BTI_C, 0xF800_43F5, 0xF83F_D3EA, 0xD61F_0140],
+            ),
+            (
+                "writeback load overlaps an unaligned spill",
+                // stur x21, [sp, #4]; mov x9, sp; ldr x10, [x9], #8; br x10
+                vec![
+                    BTI_C,
+                    0xF800_43F5,
+                    0x9100_03E9,
+                    0xF840_852A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an overlapping load must keep the tracked slot");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [(
+            "load from a slot that does not overlap the unaligned spill",
+            // stur x21, [sp, #4]; ldr x10, [sp, #16]; br x10
+            vec![BTI_C, 0xF800_43F5, 0xF940_0BEA, 0xD61F_0140],
+        )];
         for (label, words) in admitted_cases {
             let doc = avce(
                 "aarch64",
@@ -5265,6 +6941,19 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+            (
+                "32-bit str over the spill keeps it",
+                // str x21, [sp, #16]; str w0, [sp, #16]; ldr x10, [sp, #16];
+                // br x10. Only half the slot is overwritten, so the other half
+                // survives and the written half could match the old value.
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xB900_13E0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -5282,18 +6971,6 @@ mod tests {
         }
 
         let admitted_cases = [
-            (
-                "32-bit str over the spill clears it",
-                // str x21, [sp, #16]; str w0, [sp, #16]; ldr x10, [sp, #16];
-                // br x10
-                vec![
-                    BTI_C,
-                    0xF900_0BF5,
-                    0xB900_13E0,
-                    0xF940_0BEA,
-                    0xD61F_0140,
-                ],
-            ),
             (
                 "32-bit pair store over the spill clears it",
                 // str x21, [sp, #16]; stp w0, w1, [sp, #16];
@@ -5415,6 +7092,66 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+            (
+                "stzgm zeros an unknown-size block that may miss the spill",
+                // str x21, [sp]; stzgm x0, [sp]; ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD920_03E0,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stg post-index through sp shifts the spill",
+                // str x21, [sp, #16]; stg x0, [sp], #16; ldr x10, [sp];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xD920_17E0,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "st2g post-index through sp shifts the spill",
+                // str x21, [sp, #16]; st2g x0, [sp], #16; ldr x10, [sp];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xD9A0_17E0,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stg pre-index through sp shifts the spill",
+                // str x21, [sp, #16]; stg x0, [sp, #-16]!; ldr x10, [sp, #32];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xD93F_FFE0,
+                    0xF940_13EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stg pre-index through a frame base shifts the spill",
+                // str x21, [sp, #16]; add x9, sp, #32;
+                // stg x0, [x9, #-16]!; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_83E9,
+                    0xD93F_FD20,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -5480,17 +7217,6 @@ mod tests {
                 ],
             ),
             (
-                "stzgm zeros the tracked slot",
-                // str x21, [sp]; stzgm x0, [sp]; ldr x10, [sp]; br x10
-                vec![
-                    BTI_C,
-                    0xF900_03F5,
-                    0xD920_03E0,
-                    0xF940_03EA,
-                    0xD61F_0140,
-                ],
-            ),
-            (
                 "stg post-index through sp moves sp",
                 // str x21, [sp, #16]; stg x0, [sp], #16; ldr x10, [sp, #16];
                 // br x10
@@ -5512,6 +7238,208 @@ mod tests {
                     0x9100_43E9,
                     0xD920_1520,
                     0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stg pre-index through sp leaves the old offset unrelated",
+                // str x21, [sp, #16]; stg x0, [sp, #-16]!; ldr x10, [sp, #16];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xD93F_FFE0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// `stgp` stores two 64-bit registers (16 bytes) and an allocation tag.
+    /// Its immediate is scaled by the 16-byte tag granule, and only its pre-
+    /// and post-index forms write the base back. A spill beside its range
+    /// must still refuse a later branch, while a spill inside the range is
+    /// cleared.
+    #[test]
+    fn a_tagged_pair_store_covers_its_whole_range() {
+        let refused_cases = [
+            (
+                "stgp with offset misses the spill below it",
+                // str x21, [sp, #8]; stgp x0, x1, [sp, #16];
+                // ldr x10, [sp, #8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_07F5,
+                    0x6900_87E0,
+                    0xF940_07EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stgp post-index shifts the spill",
+                // str x21, [sp, #16]; stgp x0, x1, [sp], #16;
+                // ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x6880_87E0,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stgp pre-index misses the spill at the old base",
+                // str x21, [sp]; stgp x0, x1, [sp, #-16]!;
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x69BF_87E0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stgp pre-index through a frame base misses the spill at its old base",
+                // str x21, [sp, #32]; add x9, sp, #32;
+                // stgp x0, x1, [x9, #-16]!; ldr x10, [sp, #32]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_13F5,
+                    0x9100_83E9,
+                    0x69BF_8520,
+                    0xF940_13EA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a tagged pair store must not clear an unrelated tracked slot");
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [(
+            "stgp covers the spill inside its range",
+            // str x21, [sp, #8]; stgp x0, x1, [sp];
+            // ldr x10, [sp, #8]; br x10
+            vec![
+                BTI_C,
+                0xF900_07F5,
+                0x6900_07E0,
+                0xF940_07EA,
+                0xD61F_0140,
+            ],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// The 64-bit non-temporal pair store (`stnp x`) scales its immediate by
+    /// eight and writes sixteen bytes. A spill beside its range must still
+    /// refuse a later branch, while a spill inside the range is cleared.
+    #[test]
+    fn a_non_temporal_pair_store_covers_its_whole_range() {
+        let refused_cases = [
+            (
+                "stnp with offset misses the spill below it",
+                // str x21, [sp, #8]; stnp x0, x1, [sp, #16];
+                // ldr x10, [sp, #8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_07F5,
+                    0xA801_07E0,
+                    0xF940_07EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stnp through a frame base misses the spill below it",
+                // str x21, [sp, #8]; add x9, sp, #16; stnp x0, x1, [x9];
+                // ldr x10, [sp, #8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_07F5,
+                    0x9100_43E9,
+                    0xA800_0520,
+                    0xF940_07EA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a non-temporal pair store must not clear an unrelated tracked slot");
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "stnp covers the spill at zero offset",
+                // str x21, [sp, #8]; stnp x0, x1, [sp]; ldr x10, [sp, #8];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_07F5,
+                    0xA800_07E0,
+                    0xF940_07EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stnp covers the spill at its positive offset",
+                // str x21, [sp, #16]; stnp x0, x1, [sp, #16];
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xA801_07E0,
+                    0xF940_0BEA,
                     0xD61F_0140,
                 ],
             ),
@@ -5693,59 +7621,30 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
-        ];
-        for (label, words) in refused_cases {
-            let doc = avce(
-                "aarch64",
-                vec![AvceFn {
-                    name: "main".to_string(),
-                    body: padded_body(&words),
-                    relocs: Vec::new(),
-                }],
-                vec![],
-            );
-            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
-                .expect_err("an atomic store must not clear an unrelated tracked slot");
-            assert!(refused.contains("`br x10`"), "{label}: {refused}");
-            assert!(refused.contains("copied from x21"), "{label}: {refused}");
-        }
-
-        let admitted_cases = [
             (
-                "stlur overwrites the spill",
-                // str x21, [sp, #16]; stlur x0, [sp, #16];
-                // ldr x10, [sp, #16]; br x10
+                "st64bv whose status write overwrites its own base",
+                // str x21, [sp]; add x1, sp, #128;
+                // st64bv x1, x8, [x1]; ldr x10, [sp]; br x10
                 vec![
                     BTI_C,
-                    0xF900_0BF5,
-                    0xD901_03E0,
-                    0xF940_0BEA,
+                    0xF900_03F5,
+                    0x9102_03E1,
+                    0xF821_B028,
+                    0xF940_03EA,
                     0xD61F_0140,
                 ],
             ),
             (
-                "stlur through a frame base overwrites the spill",
-                // str x21, [sp, #16]; add x9, sp, #32;
-                // stlur x0, [x9, #-16]; ldr x10, [sp, #16]; br x10
+                "32-bit ldadd over the spill keeps it",
+                // str x21, [sp]; ldadd w10, w11, [sp]; ldr x10, [sp]; br x10.
+                // The 4-byte atomic update leaves the high half intact and its
+                // new low half could match the old one (for example with w11
+                // zero), so the full address can still be reloaded.
                 vec![
                     BTI_C,
-                    0xF900_0BF5,
-                    0x9100_83E9,
-                    0xD91F_0120,
-                    0xF940_0BEA,
-                    0xD61F_0140,
-                ],
-            ),
-            (
-                "stlr through a frame base overwrites the spill",
-                // str x21, [sp, #16]; add x9, sp, #16; stlr x0, [x9];
-                // ldr x10, [sp, #16]; br x10
-                vec![
-                    BTI_C,
-                    0xF900_0BF5,
-                    0x9100_43E9,
-                    0xC89F_FD20,
-                    0xF940_0BEA,
+                    0xF900_03F5,
+                    0xB82A_03EB,
+                    0xF940_03EA,
                     0xD61F_0140,
                 ],
             ),
@@ -5812,6 +7711,62 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an atomic store must not clear an unrelated tracked slot");
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "stlur overwrites the spill",
+                // str x21, [sp, #16]; stlur x0, [sp, #16];
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xD901_03E0,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stlur through a frame base overwrites the spill",
+                // str x21, [sp, #16]; add x9, sp, #32;
+                // stlur x0, [x9, #-16]; ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_83E9,
+                    0xD91F_0120,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "stlr through a frame base overwrites the spill",
+                // str x21, [sp, #16]; add x9, sp, #16; stlr x0, [x9];
+                // ldr x10, [sp, #16]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xC89F_FD20,
+                    0xF940_0BEA,
+                    0xD61F_0140,
+                ],
+            ),
             (
                 "ldadd overwrites the spill",
                 // str x21, [sp]; ldadd x10, x11, [sp];
@@ -5820,18 +7775,6 @@ mod tests {
                     BTI_C,
                     0xF900_03F5,
                     0xF82A_03EB,
-                    0xF940_03EA,
-                    0xD61F_0140,
-                ],
-            ),
-            (
-                "32-bit ldadd overwrites the spill",
-                // str x21, [sp]; ldadd w10, w11, [sp];
-                // ldr x10, [sp]; br x10
-                vec![
-                    BTI_C,
-                    0xF900_03F5,
-                    0xB82A_03EB,
                     0xF940_03EA,
                     0xD61F_0140,
                 ],
@@ -5965,10 +7908,11 @@ mod tests {
         }
     }
 
-    /// A 32-bit pair load truncates the values it reads, so it is not
-    /// attributed, but a non-write-back form does not move its base. It must
-    /// leave the tracked slots and a frame-derived base intact for a later
-    /// full-width reload.
+    /// A 32-bit pair load keeps the tracked slot live and now also carries
+    /// the slot's provenance into both destinations, so storing the two
+    /// halves back cannot rebuild the address unattributed. A non-write-back
+    /// form must still leave the tracked slots and a frame-derived base
+    /// intact for a later full-width reload.
     #[test]
     fn a_truncating_pair_load_keeps_the_tracked_slot() {
         let refused_cases = [
@@ -6019,6 +7963,24 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+            (
+                "32-bit ldp result is attributed",
+                // str x21, [sp]; ldp w10, w11, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0x2940_2FEA, 0xD61F_0140],
+            ),
+            (
+                "32-bit ldp rebuilt by pair store",
+                // str x21, [sp]; ldp w10, w11, [sp]; stp w10, w11, [sp];
+                // ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x2940_2FEA,
+                    0x2900_2FEA,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -6036,9 +7998,9 @@ mod tests {
         }
 
         let admitted_cases = [(
-            "32-bit ldp result is not attributed",
-            // str x21, [sp]; ldp w10, w11, [sp]; br x10
-            vec![BTI_C, 0xF900_03F5, 0x2940_2FEA, 0xD61F_0140],
+            "32-bit ldp from a different slot is not attributed",
+            // str x21, [sp, #16]; ldp w10, w11, [sp]; br x10
+            vec![BTI_C, 0xF900_0BF5, 0x2940_2FEA, 0xD61F_0140],
         )];
         for (label, words) in admitted_cases {
             let doc = avce(
@@ -6531,6 +8493,11 @@ mod tests {
                     0xD61F_0140,
                 ],
             ),
+            (
+                "32-bit ldtr",
+                // str x21, [sp]; ldtr w10, [sp]; br x10
+                vec![BTI_C, 0xF900_03F5, 0xB840_0BEA, 0xD61F_0140],
+            ),
         ];
         for (label, words) in refused_cases {
             let doc = avce(
@@ -6548,11 +8515,6 @@ mod tests {
         }
 
         let admitted_cases = [
-            (
-                "32-bit ldtr",
-                // str x21, [sp]; ldtr w10, [sp]; br x10
-                vec![BTI_C, 0xF900_03F5, 0xB840_0BEA, 0xD61F_0140],
-            ),
             (
                 "ldtr from a different slot",
                 // str x21, [sp, #16]; ldtr x10, [sp]; br x10
@@ -6755,6 +8717,67 @@ mod tests {
                 ],
                 "`br x10`",
             ),
+            (
+                "32-bit ldadd from sp",
+                // str x21, [sp]; ldadd w10, w11, [sp]; br x11
+                vec![BTI_C, 0xF900_03F5, 0xB82A_03EB, 0xD61F_0160],
+                "`br x11`",
+            ),
+            (
+                "32-bit swp from sp",
+                // str x21, [sp]; swp w10, w11, [sp]; br x11
+                vec![BTI_C, 0xF900_03F5, 0xB82A_83EB, 0xD61F_0160],
+                "`br x11`",
+            ),
+            (
+                "32-bit cas from sp",
+                // str x21, [sp]; cas w0, w11, [sp]; br x0
+                vec![BTI_C, 0xF900_03F5, 0x88A0_7FEB, 0xD61F_0000],
+                "`br x0`",
+            ),
+            (
+                "32-bit casp first register",
+                // str x21, [sp]; casp w0, w1, w10, w11, [sp]; br x0
+                vec![BTI_C, 0xF900_03F5, 0x0820_7FEA, 0xD61F_0000],
+                "`br x0`",
+            ),
+            (
+                "32-bit casp second register",
+                // str x21, [sp]; casp w0, w1, w10, w11, [sp]; br x1
+                vec![BTI_C, 0xF900_03F5, 0x0820_7FEA, 0xD61F_0020],
+                "`br x1`",
+            ),
+            (
+                "casp with an odd Rs field writes the same register twice",
+                // str x21, [sp]; casp x1, x2, x10, x11, [sp]; br x1
+                // (ws = 1, so the decoded pair is x1 and x1)
+                vec![BTI_C, 0xF900_03F5, 0x4821_7FEA, 0xD61F_0020],
+                "`br x1`",
+            ),
+            (
+                "32-bit ldtadd through a moved sp",
+                // str x21, [sp]; mov x1, sp; ldtadd w0, w10, [x1]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E1,
+                    0x1920_042A,
+                    0xD61F_0140,
+                ],
+                "`br x10`",
+            ),
+            (
+                "32-bit swpt through a moved sp",
+                // str x21, [sp]; mov x1, sp; swpt w0, w10, [x1]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E1,
+                    0x1920_842A,
+                    0xD61F_0140,
+                ],
+                "`br x10`",
+            ),
         ];
         for (label, words, branch) in refused_cases {
             let doc = avce(
@@ -6779,9 +8802,9 @@ mod tests {
                 vec![BTI_C, 0xF900_0BF5, 0xF82A_03EB, 0xD61F_0160],
             ),
             (
-                "32-bit ldadd",
-                // str x21, [sp]; ldadd w10, w11, [sp]; br x11
-                vec![BTI_C, 0xF900_03F5, 0xB82A_03EB, 0xD61F_0160],
+                "32-bit ldadd from a different slot",
+                // str x21, [sp, #16]; ldadd w10, w11, [sp]; br x11
+                vec![BTI_C, 0xF900_0BF5, 0xB82A_03EB, 0xD61F_0160],
             ),
             (
                 "store-only stadd",
@@ -7278,6 +9301,141 @@ mod tests {
         }
     }
 
+    /// A write-back load whose destination is also its base is
+    /// CONSTRAINED UNPREDICTABLE: the write-back can be suppressed, so the
+    /// base can hold the loaded value, or it can hold the updated address.
+    /// Both outcomes must stay tracked: a loaded arena-base copy must still
+    /// refuse a branch, and the updated frame offset must still name a spill.
+    #[test]
+    fn a_writeback_load_into_its_base_keeps_both_outcomes() {
+        let refused_cases = [
+            (
+                "64-bit post-index load into its base",
+                // str x21, [sp, #16]; add x9, sp, #16; ldr x9, [x9], #8;
+                // br x9
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xF840_8529,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "64-bit pre-index load into its base",
+                // str x21, [sp, #16]; add x9, sp, #8; ldr x9, [x9, #8]!;
+                // br x9
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_23E9,
+                    0xF840_8D29,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "pair load into its first base",
+                // str x21, [sp, #16]; add x9, sp, #16;
+                // ldp x9, x10, [x9], #16; br x9
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xA8C1_2929,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "pair load into its second base",
+                // str x21, [sp, #24]; add x9, sp, #16;
+                // ldp x10, x9, [x9], #16; br x9
+                vec![
+                    BTI_C,
+                    0xF900_0FF5,
+                    0x9100_43E9,
+                    0xA8C1_252A,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "32-bit post-index load into its base keeps the frame",
+                // str x21, [sp, #24]; add x9, sp, #16; ldr w9, [x9], #8;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0FF5,
+                    0x9100_43E9,
+                    0xB840_8529,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "32-bit pair load into its first base keeps the frame",
+                // str x21, [sp, #24]; add x9, sp, #16;
+                // ldp w9, w10, [x9], #8; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0FF5,
+                    0x9100_43E9,
+                    0x28C1_2929,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a write-back load into its base must keep both outcomes");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+            assert!(
+                refused.contains("branch targets an address this scan never admitted"),
+                "{label}: {refused}"
+            );
+        }
+
+        let admitted_cases = [
+            (
+                "64-bit load into its base without a spill",
+                // mov x9, sp; ldr x9, [x9], #8; br x9
+                vec![BTI_C, 0x9100_03E9, 0xF840_8529, 0xD61F_0120],
+            ),
+            (
+                "32-bit load into its base without a spill",
+                // add x9, sp, #16; ldr w9, [x9], #8; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0x9100_43E9,
+                    0xB840_8529,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
     /// The post-index write-back updates the derived offset for the next
     /// load: the post-index load itself reads the old address, while the
     /// following load through the updated base reads the spilled slot.
@@ -7529,6 +9687,60 @@ mod tests {
             .expect("a store of a value with no provenance is not this rule's concern");
     }
 
+    /// The 32-bit exclusive pair spellings (`stxp w`, `stlxp w`) store the low
+    /// words of their two source registers, and two of them can put a copied
+    /// arena base back together in the tracked slot. The store-source check
+    /// must name the register for the narrow spelling too, not only for the
+    /// 64-bit one.
+    #[test]
+    fn a_narrow_exclusive_pair_store_of_the_arena_base_is_refused() {
+        let refused_words = [
+            // mov x5, x21; stxp w6, w5, w7, [x0]
+            vec![BTI_C, 0xAA15_03E5, 0x8826_1C05],
+            // mov x5, x21; stlxp w6, w5, w7, [x0]
+            vec![BTI_C, 0xAA15_03E5, 0x8826_9C05],
+            // mov x5, x21; stxp w6, w5, w7, [sp]
+            vec![BTI_C, 0xAA15_03E5, 0x8826_1FE5],
+            // mov x5, x21; lsr x7, x5, #32; stxp w6, w5, w7, [sp];
+            // ldr x9, [sp]; br x9
+            vec![
+                BTI_C,
+                0xAA15_03E5,
+                0xD360_FCA7,
+                0x8826_1FE5,
+                0xF940_03E9,
+                0xD61F_0120,
+            ],
+        ];
+        for words in refused_words {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a narrow exclusive pair store still names its sources");
+            assert!(refused.contains("contains a store of x5"), "{refused}");
+        }
+        // An ordinary value in the same narrow pair store is admitted.
+        let admitted = vec![BTI_C, 0xAA00_03E5, 0x8826_1FE5, 0xD65F_03C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&admitted),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a narrow exclusive pair store of an ordinary value is admitted");
+    }
+
     /// The SIMD/FP unprivileged acquire/release forms write vector registers
     /// and no general register, so a copy in x5 survives them: a branch through
     /// x5 is still refused, including when the vector field is also 5.
@@ -7605,15 +9817,17 @@ mod tests {
     /// A move into a SIMD/FP register is the other place the value of x18/x21
     /// can leave the registers the pass follows: a vector register is not
     /// modelled, so a later SIMD store could write the address to memory
-    /// untracked. The forms are refused at the move itself — `fmov` (scalar
-    /// and top half), `ins (general)`, `dup (general)` and the SVE scalar
-    /// `dup`/`insr`, of the register itself or a copy of it. Each encoding is
-    /// assembled with `aarch64-linux-gnu-as` and read back with `objdump`.
+    /// untracked. The forms are refused at the move itself — `fmov` (half,
+    /// single, double and top half), `ins (general)`, `dup (general)` and the
+    /// SVE scalar `dup`/`insr`, of the register itself or a copy of it. Each
+    /// encoding is assembled with `aarch64-linux-gnu-as` and read back with
+    /// `objdump`.
     #[test]
     fn a_vector_copy_of_the_arena_base_is_refused() {
         let moves = [
             0x9E67_02A0u32, // fmov d0, x21
             0x1E27_02A0,    // fmov s0, w21
+            0x1EE7_02A0,    // fmov h0, w21
             0x9EAF_02A0,    // fmov v0.d[1], x21
             0x4E18_1EA0,    // mov v0.d[1], x21 (ins general)
             0x4E0C_1EA0,    // mov v0.s[1], w21
@@ -7654,6 +9868,94 @@ mod tests {
             .expect_err("a copy of the arena base may not reach a vector register");
         assert!(refused.contains("`fmov` of x5"), "{refused}");
         assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// The scalar integer-to-FP conversions (`scvtf`/`ucvtf`, plain and
+    /// fixed-point) read a general register and write an FP register the pass
+    /// does not follow. `fcvtzs` converts that FP value back into a general
+    /// register exactly for a canonical pointer, so `scvtf d0, x21; fcvtzs x5,
+    /// d0; br x5` reconstructs the arena base. Refuse the conversion at the
+    /// move; an ordinary value stays admitted.
+    #[test]
+    fn an_integer_to_fp_conversion_of_the_arena_base_is_refused() {
+        let moves = [
+            0x9E62_02A0u32, // scvtf d0, x21
+            0x9E63_02A0,    // ucvtf d0, x21
+            0x1E22_02A0,    // scvtf s0, w21
+            0x1E23_02A0,    // ucvtf s0, w21
+            0x1EE2_02A0,    // scvtf h0, w21
+            0x9EE2_02A0,    // scvtf h0, x21
+            0x9EE3_02A0,    // ucvtf h0, x21
+            0x9E42_FEA0,    // scvtf d0, x21, #1 (fixed-point)
+            0x9E43_FEA0,    // ucvtf d0, x21, #1
+            0x1E02_EEA0,    // scvtf s0, w21, #5
+            0x9E02_EEA0,    // scvtf s0, x21, #5
+            0x1EC2_F6A0,    // scvtf h0, w21, #3
+        ];
+        for word in moves {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, word, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("an FP register may not receive the arena base");
+            assert!(
+                refused.contains("into a vector register") && refused.contains("x21"),
+                "{word:#010x}: {refused}"
+            );
+        }
+        // The same conversion through a `mov` copy of x21 names the copy's
+        // offset, and `fcvtzs` brings the converted value back to a register.
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&[
+                    BTI_C,
+                    0xAA15_03E5, // mov x5, x21
+                    0x9E62_00A0, // scvtf d0, x5
+                    0x9E78_0006, // fcvtzs x6, d0
+                    0xD61F_00C0, // br x6
+                ]),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a copy of the arena base may not reach an FP register");
+        assert!(refused.contains("`scvtf` of x5"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+    }
+
+    /// An integer-to-FP conversion of an ordinary value stays admitted: the
+    /// rule is a bound on the two named registers, not a ban on FP code.
+    #[test]
+    fn an_integer_to_fp_conversion_of_an_ordinary_value_is_admitted() {
+        let words = vec![
+            BTI_C,
+            0x9E62_0000, // scvtf d0, x0
+            0x9E78_0005, // fcvtzs x5, d0
+            0x1E22_0000, // scvtf s0, w0
+            0x1E23_0000, // ucvtf s0, w0
+            0x1E02_EC00, // scvtf s0, w0, #5
+            0xD65F_03C0, // ret
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an FP conversion of a value with no provenance is not this rule's concern");
     }
 
     /// A move of an ordinary value into a vector register stays admitted: the
@@ -8145,7 +10447,6 @@ mod tests {
             0xDAC0_0025,    // rbit x5, x1: writes the copy's register
             0x5AC0_0825,    // rev w5, w1: writes the copy's register
             0xDAC1_0025,    // pacia x5, x1: writes the copy's register
-            0xDAC1_43E5,    // xpaci x5: writes the copy's register
             0x91C0_0425,    // smax x5, x1, #1: writes the copy's register
             0x11CC_0425,    // umin w5, w1, #1: writes the copy's register
             0x3CC1_04A0,    // ldr q0, [x5], #16: write-back overwrites x5
@@ -8290,9 +10591,9 @@ mod tests {
         assert!(refused.contains("`br x5`"), "{refused}");
         assert!(refused.contains("copied from x21"), "{refused}");
 
-        // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `br x5`: the two arms
-        // disagree about x5 at the join, so nothing is proven and the branch
-        // is admitted — the merge is an intersection, not a union.
+        // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `br x5`: one arm keeps
+        // the copy and the other overwrites x5, so the join must keep the copy
+        // from the arm that still reaches `br x5` with x21.
         let words = vec![BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0];
         let doc = avce(
             "aarch64",
@@ -8303,8 +10604,756 @@ mod tests {
             }],
             vec![],
         );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a join keeps a copy one path proves");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // `mov x5, x21`; `cbz x0, +8`; `mov x5, x0`; `mov x5, x0`; `br x5`:
+        // both arms overwrite x5 with x0, so no path carries the copy.
+        let words = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0xB400_0040,
+            0xAA00_03E5,
+            0xAA00_03E5,
+            0xD61F_00A0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
         verify_cell(&cell(&doc), &VerifyOptions::default())
-            .expect("a join keeps only what every path proves");
+            .expect("a branch through an untracked value stays admitted");
+    }
+
+    /// A copy or a spill that only one arm of a branch makes must survive the
+    /// join: at runtime that arm can reach the branch with the named address.
+    #[test]
+    fn a_join_keeps_a_single_path_copy_or_spill() {
+        let refused_cases = [
+            (
+                "one arm copies x21 and the other leaves x5 untracked",
+                // mov x5, x21; cbz x0, +8; mov x5, x0; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0],
+            ),
+            (
+                "one arm spills x21 and the other skips the spill",
+                // mov x5, x21; cbz x0, +8; str x5, [sp]; ldr x6, [sp]; br x6
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xB400_0040,
+                    0xF900_03E5,
+                    0xF940_03E6,
+                    0xD61F_00C0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a single-path join fact must not be dropped");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+        // Only an untracked store on one arm: cbz x0, +12; mov x5, x0;
+        // str x5, [sp]; ldr x6, [sp]; br x6
+        let words = vec![
+            BTI_C,
+            0xB400_0060,
+            0xAA00_03E5,
+            0xF900_03E5,
+            0xF940_03E6,
+            0xD61F_00C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a join of untracked paths stays admitted");
+    }
+
+    /// A join keeps a fact both paths prove even when the two paths copied
+    /// it at different sites, and keeps a frame derivation when both paths
+    /// derive the base at different offsets (it becomes an affine base).
+    #[test]
+    fn a_join_keeps_the_provenance_both_paths_share() {
+        let refused_cases = [
+            (
+                "both paths copy x21 into x5 at different sites",
+                // cbz x0, +12; mov x5, x21; b +8; mov x5, x21; br x5
+                vec![
+                    BTI_C,
+                    0xB400_0060,
+                    0xAA15_03E5,
+                    0x1400_0002,
+                    0xAA15_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "the two paths copy different named registers into x5",
+                // cbz x0, +12; mov x5, x21; b +8; mov x5, x18; br x5
+                vec![
+                    BTI_C,
+                    0xB400_0060,
+                    0xAA15_03E5,
+                    0x1400_0002,
+                    0xAA12_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "both paths spill x21 into the same slot at different sites",
+                // cbz x0, +16; mov x5, x21; str x5, [sp]; b +12;
+                // mov x5, x21; str x5, [sp]; ldr x6, [sp]; br x6
+                vec![
+                    BTI_C,
+                    0xB400_0080,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0x1400_0003,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xF940_03E6,
+                    0xD61F_00C0,
+                ],
+            ),
+            (
+                "the two paths derive x9 from sp at different known offsets",
+                // str x21, [sp]; cbz x0, +12; mov x9, sp; b +8;
+                // add x9, sp, #8; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB400_0060,
+                    0x9100_03E9,
+                    0x1400_0002,
+                    0x9100_23E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "one path derives x9 from sp and the other adds a register",
+                // str x21, [sp]; cbz x0, +12; mov x9, sp; b +8;
+                // add x9, sp, x10; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB400_0060,
+                    0x9100_03E9,
+                    0x1400_0002,
+                    0x8B2A_63E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "the two paths spill x21 to overlapping-but-different slots",
+                // cbz x0, +16; mov x5, x21; str x5, [sp]; b +12;
+                // mov x5, x21; stur x5, [sp, #4]; ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xB400_0080,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0x1400_0003,
+                    0xAA15_03E5,
+                    0xF800_43E5,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: expected refusal"));
+        }
+    }
+
+    /// A register is frame-derived on one arm of a join and untracked on the
+    /// other: at runtime it may still hold the derived base, so the join must
+    /// keep it as an affine base instead of dropping the derivation and
+    /// admitting a load through it.
+    #[test]
+    fn a_join_keeps_a_single_path_frame_derivation() {
+        let refused_cases = [
+            (
+                "one path derives x9 and the other leaves it untracked",
+                // str x21, [sp, #16]; cbz x0, +8; add x9, sp, #16;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0xB400_0040,
+                    0x9100_43E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "one path adds a register and the other leaves x9 untracked",
+                // str x21, [sp]; cbz x0, +8; add x9, sp, x10;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB400_0040,
+                    0x8B2A_63E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: expected refusal"));
+        }
+
+        let admitted_cases = [(
+            "single-path derivation without a tracked slot",
+            // str x0, [sp, #16]; cbz x0, +8; add x9, sp, #16;
+            // ldr x10, [x9]; br x10
+            vec![
+                BTI_C,
+                0xF900_0BE0,
+                0xB400_0040,
+                0x9100_43E9,
+                0xF940_012A,
+                0xD61F_0140,
+            ],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A call returns to the instruction after it, so a copy that is live at a
+    /// `bl` or `blr` is still live at that fall-through word. Dropping the
+    /// state there admitted `mov x5, x21; bl helper; br x5` because the
+    /// branch saw an empty state.
+    #[test]
+    fn a_call_keeps_the_copy_across_its_return() {
+        let refused_cases = [
+            (
+                "direct call",
+                // bti c; mov x5, x21; bl +8; br x5; ret
+                vec![BTI_C, 0xAA15_03E5, 0x9400_0002, 0xD61F_00A0, 0xD65F_03C0],
+            ),
+            (
+                "indirect call",
+                // bti c; mov x5, x21; blr x0; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xD63F_0000, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a copy live across a call must still be refused"),
+                Err(error) => error,
+            };
+            assert!(refused.contains("`br x5`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // A branch through an unrelated register after the call still admits.
+        let unrelated = vec![BTI_C, 0xAA00_03E5, 0x9400_0002, 0xD61F_00A0, 0xD65F_03C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&unrelated),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a branch through an unrelated register after a call admits");
+
+        // An overwrite on the fall-through word clears the copy before the branch.
+        let overwritten = vec![
+            BTI_C,
+            0xAA15_03E5,
+            0x9400_0003,
+            0xAA00_03E5,
+            0xD61F_00A0,
+            0xD65F_03C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&overwritten),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an overwrite after the call ends the copy");
+    }
+
+    #[test]
+    fn an_always_taken_conditional_does_not_fall_through() {
+        // bti c; cbz x0, +12; b.al +20; br x5; mov x5, x21; b -8; ret; ret
+        let words = vec![
+            BTI_C, 0xB400_0060, 0x5400_00AE, 0xD61F_00A0, 0xAA15_03E5, 0x17FF_FFFE,
+            0xD65F_03C0, 0xD65F_03C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("an always-taken branch must not add a fall-through path");
+        assert!(refused.contains("`br x5`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // The same layout with `b.nv` (also always taken on AArch64).
+        let words = vec![
+            BTI_C, 0xB400_0060, 0x5400_00AF, 0xD61F_00A0, 0xAA15_03E5, 0x17FF_FFFE,
+            0xD65F_03C0, 0xD65F_03C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("b.nv is always taken and must not add a fall-through path");
+        assert!(refused.contains("`br x5`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // A conditional branch that can fall through still joins its paths;
+        // the arm that copies x21 reaches `br x5`, so the branch is refused.
+        let words = vec![
+            BTI_C, 0xB400_0060, 0x5400_00A1, 0xD61F_00A0, 0xAA15_03E5, 0x17FF_FFFE,
+            0xD65F_03C0, 0xD65F_03C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect_err("a conditional branch that can fall through must join its paths");
+        assert!(refused.contains("`br x5`"), "{refused}");
+        assert!(refused.contains("copied from x21"), "{refused}");
+
+        // The same layout with an untracked overwrite on the copying arm stays
+        // admitted.
+        let words = vec![
+            BTI_C, 0xB400_0060, 0x5400_00A1, 0xD61F_00A0, 0xAA00_03E5, 0x17FF_FFFE,
+            0xD65F_03C0, 0xD65F_03C0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("a conditional branch without a named copy stays admitted");
+    }
+
+    /// `cbz`/`cbnz` and `tbz`/`tbnz` on the zero register test a known zero
+    /// bit, so one of their two edges is infeasible: `cbz xzr` and
+    /// `tbz xzr` are always taken, and `cbnz xzr` and `tbnz xzr` never take
+    /// the target. Adding the infeasible edge to a join can drop a proven copy
+    /// and admit a branch through it.
+    #[test]
+    fn a_zero_register_conditional_has_no_extra_edge() {
+        let refused_cases = [
+            (
+                "cbz xzr is always taken",
+                // bti c; mov x5, x21; cbz xzr, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xB400_005F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbnz xzr never takes the target",
+                // bti c; cbnz xzr, +8; mov x5, x21; br x5
+                vec![BTI_C, 0xB500_005F, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+            (
+                "tbz wzr is always taken",
+                // bti c; mov x5, x21; tbz wzr, #0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0x3600_005F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "tbnz wzr never takes the target",
+                // bti c; tbnz wzr, #0, +8; mov x5, x21; br x5
+                vec![BTI_C, 0x3700_005F, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a constant conditional branch must not add an infeasible edge");
+            assert!(refused.contains("`br x5`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "cbz xzr is always taken, so the skipping path stays admitted",
+                // bti c; cbz xzr, +8; mov x5, x21; br x5
+                vec![BTI_C, 0xB400_005F, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+            (
+                "tbz wzr is always taken, so the skipping path stays admitted",
+                // bti c; tbz wzr, #0, +8; mov x5, x21; br x5
+                vec![BTI_C, 0x3600_005F, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// Compare-and-branch (`cb<cc>`) on the same register tests a known
+    /// relation, and an immediate unsigned compare against zero does too:
+    /// `cbgt`/`cbhi`/`cbne` on the same register and `cblo x, #0` never take
+    /// the target, while `cbge`/`cbhs`/`cbeq` on the same register always do.
+    /// Adding an infeasible edge to a join can drop a proven copy and admit a
+    /// branch through it.
+    #[test]
+    fn a_constant_compare_branch_has_no_extra_edge() {
+        let refused_cases = [
+            (
+                "cbeq x0, x0 is always taken",
+                // bti c; mov x5, x21; cbeq x0, x0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF4C0_0040,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbge x0, x0 is always taken",
+                // bti c; mov x5, x21; cbge x0, x0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF420_0040,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbhs x0, x0 is always taken",
+                // bti c; mov x5, x21; cbhs x0, x0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF460_0040,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbgt x0, x0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbgt x0, x0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF400_0040,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbhi x0, x0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbhi x0, x0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF440_0040,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbne x0, x0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbne x0, x0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF4E0_0040,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cblo x0, #0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cblo x0, #0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF560_0040,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbeq xzr, #0 is always taken",
+                // bti c; mov x5, x21; cbeq xzr, #0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF5C0_005F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbne xzr, #1 is always taken",
+                // bti c; mov x5, x21; cbne xzr, #1, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF5E0_805F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cblo xzr, #1 is always taken",
+                // bti c; mov x5, x21; cblo xzr, #1, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF560_805F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbeq wzr, #0 is always taken",
+                // bti c; mov x5, x21; cbeq wzr, #0, +8; mov x5, x0; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0x75C0_005F,
+                    0xAA00_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbeq xzr, #1 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbeq xzr, #1, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF5C0_805F,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbne xzr, #0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbne xzr, #0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF5E0_005F,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbgt xzr, #0 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbgt xzr, #0, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF500_005F,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "cbhi xzr, #1 never takes the target",
+                // bti c; mov x5, x21; str x5, [sp]; mov x5, x0;
+                // cbhi xzr, #1, +8; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0xAA00_03E5,
+                    0xF540_805F,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Err(error) => error,
+                Ok(report) => panic!(
+                    "{label}: a constant compare-and-branch must not add an infeasible edge: {report:?}"
+                ),
+            };
+            assert!(refused.contains("`br x5`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        let admitted_cases = [
+            (
+                "cbeq xzr, #0 is always taken, so the skipping path stays admitted",
+                // bti c; cbeq xzr, #0, +8; mov x5, x21; br x5
+                vec![BTI_C, 0xF5C0_005F, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+            (
+                "cbeq x0, x0 is always taken, so the skipping path stays admitted",
+                // bti c; cbeq x0, x0, +8; mov x5, x21; br x5
+                vec![BTI_C, 0xF4C0_0040, 0xAA15_03E5, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
     }
 
     /// A cell laid out by hand: `build_cell` will not place a reloc past the
@@ -8503,6 +11552,1960 @@ mod tests {
         let report = verify_cell(&cell(&doc), &VerifyOptions::default()).expect("admitted");
         assert_eq!(report.imports, 1);
         assert_eq!(report.relocations, 1);
+    }
+
+
+    /// The pointer-authentication data-processing forms keep their address
+    /// operand's provenance. `xpaci`/`xpacd` strip a signed pointer back to
+    /// the original address, the `pacia`-`autda` forms take the address from
+    /// Rn, and `paciza`-`autdzb` and `xpaci`/`xpacd` work on Rd itself, so a
+    /// copy of x21 cannot be laundered into a branch through them.
+    #[test]
+    fn a_pointer_auth_strip_of_the_arena_base_is_followed() {
+        let refused_cases = [
+            (
+                "strip in place",
+                // bti c; mov x5, x21; xpaci x5; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xDAC1_43E5, 0xD61F_00A0],
+            ),
+            (
+                "strip data key in place",
+                // bti c; mov x5, x21; xpacd x5; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xDAC1_47E5, 0xD61F_00A0],
+            ),
+            (
+                "sign then strip",
+                // bti c; pacia x5, x21; xpaci x5; br x5
+                vec![BTI_C, 0xDAC1_02A5, 0xDAC1_43E5, 0xD61F_00A0],
+            ),
+            (
+                "sign data key then strip",
+                // bti c; pacda x5, x21; xpacd x5; br x5
+                vec![BTI_C, 0xDAC1_0AA5, 0xDAC1_47E5, 0xD61F_00A0],
+            ),
+            (
+                "authenticate from the arena base",
+                // bti c; autia x5, x21; br x5
+                vec![BTI_C, 0xDAC1_12A5, 0xD61F_00A0],
+            ),
+            (
+                "in-place sign then strip",
+                // bti c; mov x5, x21; paciza x5; xpaci x5; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xDAC1_23E5, 0xDAC1_43E5, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a pointer-authentication copy must be refused"),
+                Err(error) => error,
+            };
+            assert!(refused.contains("`br x5`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // An ordinary address stays admitted through the same operations, and a
+        // sign whose address is an ordinary register ends the earlier copy.
+        for (label, words) in [
+            (
+                "ordinary address strip",
+                vec![BTI_C, 0xAA00_03E5, 0xDAC1_43E5, 0xD61F_00A0],
+            ),
+            (
+                "sign and strip an ordinary address",
+                vec![BTI_C, 0xDAC1_0005, 0xDAC1_43E5, 0xD61F_00A0],
+            ),
+            (
+                "sign x0 over the copy",
+                vec![BTI_C, 0xAA15_03E5, 0xDAC1_0005, 0xD61F_00A0],
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A callee's return state reaches the caller's fall-through word, so
+    /// provenance created in one function cannot be laundered into a branch
+    /// in another through a call. The return join keeps the caller's live
+    /// facts as well: a helper that leaves a register alone does not erase a
+    /// copy the caller already proved.
+    #[test]
+    fn a_return_edge_keeps_the_callee_provenance() {
+        let refused_cases = [
+            (
+                "direct callee returns a copy in a register",
+                // main: bti c; bl +8; br x5; helper: mov x5, x21; ret
+                vec![BTI_C, 0x9400_0002, 0xD61F_00A0, 0xAA15_03E5, 0xD65F_03C0],
+                "`br x5`",
+            ),
+            (
+                "direct callee spills a copy and returns",
+                // main: bti c; bl +12; ldr x6, [sp]; br x6;
+                // helper: mov x5, x21; str x5, [sp]; ret
+                vec![
+                    BTI_C, 0x9400_0003, 0xF940_03E6, 0xD61F_00C0, 0xAA15_03E5,
+                    0xF900_03E5, 0xD65F_03C0,
+                ],
+                "`br x6`",
+            ),
+            (
+                "caller copy stays live across a plain callee",
+                // bti c; mov x5, x21; bl +8; br x5; ret
+                vec![BTI_C, 0xAA15_03E5, 0x9400_0002, 0xD61F_00A0, 0xD65F_03C0],
+                "`br x5`",
+            ),
+        ];
+        for (label, words, branch) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a returned copy must be refused"),
+                Err(error) => error,
+            };
+            assert!(refused.contains(branch), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // The caller's own copy survives a callee that returns normally, and
+        // an unrelated branch after a return still admits.
+        for (label, words) in [
+            (
+                "unrelated branch after a callee returns",
+                // main: bti c; bl +8; br x0; helper: mov x5, x21; ret
+                vec![BTI_C, 0x9400_0002, 0xD61F_0000, 0xAA15_03E5, 0xD65F_03C0],
+            ),
+            (
+                "caller overwrites the returned copy before the branch",
+                // main: bti c; bl +12; mov x5, x0; br x5;
+                // helper: mov x5, x21; ret
+                vec![
+                    BTI_C, 0x9400_0003, 0xAA00_03E5, 0xD61F_00A0, 0xAA15_03E5,
+                    0xD65F_03C0,
+                ],
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A copy made in one function must not be hidden from a separate callee
+    /// entry. A callee was seeded empty and normal joins intersect with that
+    /// empty state, so `main` setting x5 = x21 and calling or branching to a
+    /// helper that branches x5 was admitted. Whatever control transfer reaches
+    /// a callee entry now carries the caller's facts, and indirect transfers
+    /// reach every landing pad.
+    #[test]
+    fn a_caller_copy_reaches_a_separate_callee() {
+        let helper_branch = || AvceFn {
+            name: "helper".to_string(),
+            body: padded_body(&[BTI_C, 0xD61F_00A0]),
+            relocs: Vec::new(),
+        };
+        let refused_cases = [
+            (
+                "direct call",
+                // main: bti c; mov x5, x21; bl +4088
+                vec![BTI_C, 0xAA15_03E5, 0x9400_03FE],
+            ),
+            (
+                "indirect call",
+                // main: bti c; mov x5, x21; blr x0
+                vec![BTI_C, 0xAA15_03E5, 0xD63F_0000],
+            ),
+            (
+                "direct branch",
+                // main: bti c; mov x5, x21; b +4088
+                vec![BTI_C, 0xAA15_03E5, 0x1400_03FE],
+            ),
+            (
+                "indirect branch",
+                // main: bti c; mov x5, x21; br x0
+                vec![BTI_C, 0xAA15_03E5, 0xD61F_0000],
+            ),
+            (
+                "indirect branch to an internal landing pad",
+                // main: bti c; mov x5, x21; br x0; bti c; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xD61F_0000, BTI_C, 0xD61F_00A0],
+            ),
+        ];
+        for (label, main_words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![
+                    AvceFn {
+                        name: "main".to_string(),
+                        body: padded_body(&main_words),
+                        relocs: Vec::new(),
+                    },
+                    helper_branch(),
+                ],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Ok(_) => panic!("{label}: a caller copy must reach the callee"),
+                Err(error) => error,
+            };
+            assert!(refused.contains("`br x5`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+
+        // The same transfers stay admitted when no copy is passed.
+        for (label, main_words) in [
+            (
+                "plain direct call",
+                vec![BTI_C, 0x9400_03FE],
+            ),
+            (
+                "plain indirect call",
+                vec![BTI_C, 0xD63F_0000],
+            ),
+        ] {
+            let doc = avce(
+                "aarch64",
+                vec![
+                    AvceFn {
+                        name: "main".to_string(),
+                        body: padded_body(&main_words),
+                        relocs: Vec::new(),
+                    },
+                    helper_branch(),
+                ],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+
+        // A callee that branches through an unrelated register admits even
+        // when the caller passed a copy in x5.
+        let unrelated = avce(
+            "aarch64",
+            vec![
+                AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[BTI_C, 0xAA15_03E5, 0x9400_03FE]),
+                    relocs: Vec::new(),
+                },
+                AvceFn {
+                    name: "helper".to_string(),
+                    body: padded_body(&[BTI_C, 0xD61F_0000]),
+                    relocs: Vec::new(),
+                },
+            ],
+            vec![],
+        );
+        verify_cell(&cell(&unrelated), &VerifyOptions::default())
+            .expect("a branch through an unrelated callee register admits");
+    }
+
+
+    /// `ret` is also an indirect branch: its register is x30 by default, and
+    /// a cell can move x30 to a `bti c` pad with a PC-relative address. The
+    /// scan's conditional/indirect edge model must carry the state into the
+    /// pad just as it does for `br`/`blr`, or a copy of x21 live at the `ret`
+    /// becomes unattributed at the pad and a `br x5` there is admitted.
+    #[test]
+    fn a_ret_edge_keeps_the_provenance_at_a_landing_pad() {
+        let refused_cases = [
+            (
+                "ret into a same-function pad with a copy in x5",
+                // mov x5, x21; adr x30, +8; ret; bti c; br x5; ret
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0x1000_005E,
+                    0xD65F_03C0,
+                    BTI_C,
+                    0xD61F_00A0,
+                    0xD65F_03C0,
+                ],
+            ),
+            (
+                "ret into a pad with the copy loaded from the tracked slot",
+                // mov x5, x21; str x5, [sp]; adr x30, +8; ret; bti c;
+                // ldr x9, [sp]; br x9; ret
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xF900_03E5,
+                    0x1000_005E,
+                    0xD65F_03C0,
+                    BTI_C,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                    0xD65F_03C0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a ret must carry its state to a landing pad");
+            assert!(
+                refused.contains("copied from x21"),
+                "{label}: {refused}"
+            );
+        }
+
+        let admitted_cases = [
+            (
+                "ret into a pad with an unrelated copy in x5",
+                // mov x5, x0; adr x30, +8; ret; bti c; br x5; ret
+                vec![
+                    BTI_C,
+                    0xAA00_03E5,
+                    0x1000_005E,
+                    0xD65F_03C0,
+                    BTI_C,
+                    0xD61F_00A0,
+                    0xD65F_03C0,
+                ],
+            ),
+            (
+                "ret into a pad whose branch uses an unrelated register",
+                // mov x5, x21; adr x30, +8; ret; bti c; br x0; ret
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0x1000_005E,
+                    0xD65F_03C0,
+                    BTI_C,
+                    0xD61F_0000,
+                    0xD65F_03C0,
+                ],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+    /// A call fall-through joins the caller's state with every callee return.
+    /// Only facts both sides prove survive for a frame-derived register: a
+    /// callee that clobbers `x5` with an unrelated value does not keep the
+    /// caller's `x5 = sp` offset. Treating it as the caller's known offset
+    /// would let a later store through `x5` clear the caller's tracked slot on
+    /// a path where the callee's store missed it.
+    #[test]
+    fn a_return_join_does_not_assume_a_callee_keeps_the_frame_offset() {
+        let refused_cases = [
+            (
+                "callee clobbers the frame-derived base before the store",
+                // main: bti c; str x21, [sp]; mov x5, sp; bl helper;
+                //       str x0, [x5]; ldr x6, [sp]; br x6;
+                // helper: bti c; mov x5, x0; ret
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E5,
+                    0x9400_03FD,
+                    0xF900_00A0,
+                    0xF940_03E6,
+                    0xD61F_00C0,
+                ],
+                "copied from x21",
+            ),
+            (
+                "callee clobbers the frame-derived base before the load",
+                // main: bti c; str x21, [sp]; mov x5, sp; bl helper;
+                //       ldr x9, [x5]; br x9;
+                // helper: bti c; mov x5, x0; ret
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E5,
+                    0x9400_03FD,
+                    0xF940_00A9,
+                    0xD61F_0120,
+                ],
+                "frame-derived base at unknown offset",
+            ),
+        ];
+        for (label, main_words, message) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![
+                    AvceFn {
+                        name: "main".to_string(),
+                        body: padded_body(&main_words),
+                        relocs: Vec::new(),
+                    },
+                    AvceFn {
+                        name: "helper".to_string(),
+                        body: padded_body(&[BTI_C, 0xAA00_03E5, 0xD65F_03C0]),
+                        relocs: Vec::new(),
+                    },
+                ],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a clobbered base must not clear or hide the tracked slot");
+            assert!(refused.contains(message), "{label}: {refused}");
+        }
+        // The same call with no tracked slot to lose stays admitted.
+        let doc = avce(
+            "aarch64",
+            vec![
+                AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[
+                        BTI_C,
+                        0x9100_03E5,
+                        0x9400_03FD,
+                        0xF900_00A0,
+                        0xF940_03E6,
+                        0xD61F_00C0,
+                    ]),
+                    relocs: Vec::new(),
+                },
+                AvceFn {
+                    name: "helper".to_string(),
+                    body: padded_body(&[BTI_C, 0xAA00_03E5, 0xD65F_03C0]),
+                    relocs: Vec::new(),
+                },
+            ],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an ordinary value through the joined base stays admitted");
+    }
+
+
+    /// A 64-bit `ubfx`/`sxtw` that extracts only the low 32 bits is the same
+    /// truncated copy as `mov wD, wN`, so a branch or store through it is
+    /// refused. A partial `bfm` keeps the provenance of its source or of its
+    /// previous destination, and the `bfm Xd, Xd, #0, #imm` identity keeps
+    /// both the provenance and the frame slot it writes no bit of.
+    #[test]
+    fn a_bitfield_copy_keeps_the_provenance() {
+        let refused_branches = [
+            (
+                "ubfx x5, x21, #0, #32",
+                // ubfx x5, x21, #0, #32; br x5
+                vec![0xD340_7EA5u32, 0xD61F_00A0],
+            ),
+            (
+                "sxtw x5, w21",
+                // sxtw x5, w21; br x5
+                vec![0x9340_7EA5, 0xD61F_00A0],
+            ),
+            (
+                "bfxil of a copy keeps the old provenance",
+                // mov x5, x21; bfxil x5, x7, #0, #32; br x5
+                vec![0xAA15_03E5, 0xB340_7CE5, 0xD61F_00A0],
+            ),
+            (
+                "bfxil of the source itself",
+                // mov x5, x21; bfxil x5, x21, #0, #32; br x5
+                vec![0xAA15_03E5, 0xB340_7EA5, 0xD61F_00A0],
+            ),
+            (
+                "bfxil identity on the copy",
+                // mov x5, x21; bfxil x5, x5, #0, #32; br x5
+                vec![0xAA15_03E5, 0xB340_7CA5, 0xD61F_00A0],
+            ),
+            (
+                "bfm identity on the frame base",
+                // str x21, [sp, #16]; add x9, sp, #16;
+                // bfm x9, x9, #0, #31; ldr x10, [x9]; br x10
+                vec![
+                    0xF900_0BF5,
+                    0x9100_43E9,
+                    0xB340_7D29,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_branches {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[&[BTI_C], words.as_slice()].concat()),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a bitfield copy of the arena base must be refused");
+            assert!(
+                refused.contains("copied from x21"),
+                "{label}: the refusal must name the origin: {refused}"
+            );
+            assert!(
+                refused.contains("branch targets an address this scan never admitted"),
+                "{label}: the refusal must name the branch: {refused}"
+            );
+        }
+        let stored = [
+            // ubfx x5, x21, #0, #32; str x5, [x0]
+            vec![0xD340_7EA5u32, 0xF900_0005],
+            // mov x5, x21; bfxil x5, x7, #0, #32; str x5, [x0]
+            vec![0xAA15_03E5, 0xB340_7CE5, 0xF900_0005],
+        ];
+        for words in stored {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[&[BTI_C], words.as_slice()].concat()),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a stored bitfield copy of the arena base must be refused");
+            assert!(
+                refused.contains("contains a store of x5") && refused.contains("copied from x21"),
+                "{refused}"
+            );
+        }
+        let admitted = [
+            // ubfx x5, x0, #0, #32; br x5
+            vec![0xD340_7C05u32, 0xD61F_00A0],
+            // mov x5, x0; bfxil x5, x0, #0, #32; br x5
+            vec![0xAA00_03E5, 0xB340_7C05, 0xD61F_00A0],
+            // add x9, sp, #16; bfm x9, x9, #0, #31; ldr x10, [x9]; br x10
+            vec![0x9100_43E9, 0xB340_7D29, 0xF940_012A, 0xD61F_0140],
+        ];
+        for words in admitted {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&[&[BTI_C], words.as_slice()].concat()),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("an ordinary bitfield copy stays admitted: {error}"));
+        }
+    }
+
+
+    /// Moving a frame-derived base into `sp` by an unknown offset cannot
+    /// leave the tracked slot at an exact `sp` offset. If that write clears
+    /// the slots while the runtime offset is zero, the slot still holds the
+    /// named address and a later load through `sp` launders it into a branch.
+    /// Refuse the unknown `sp` write while a tracked slot is live.
+    #[test]
+    fn an_unknown_write_to_sp_keeps_the_tracked_slot() {
+        let refused_cases = [
+            (
+                "affine base moved into sp",
+                // bti c; str x21, [sp]; mov x1, #0; add x0, sp, x1;
+                // mov sp, x0; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0001,
+                    0x8B21_63E0,
+                    0x9100_001F,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "extended add of an unknown register into sp",
+                // bti c; str x21, [sp]; add sp, sp, x1; ldr x5, [sp]; br x5
+                vec![BTI_C, 0xF900_03F5, 0x8B21_63FF, 0xF940_03E5, 0xD61F_00A0],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: an unknown sp write must not drop the slot"));
+        }
+        let admitted = (
+            "a known frame offset moved into sp keeps the slot",
+            // bti c; str x21, [sp]; add x9, sp, #16; str x0, [x9];
+            // mov sp, x9; ldr x5, [sp]; br x5
+            vec![
+                BTI_C,
+                0xF900_03F5,
+                0x9100_43E9,
+                0xF900_0120,
+                0x9100_013F,
+                0xF940_03E5,
+                0xD61F_00A0,
+            ],
+        );
+        let (label, words) = admitted;
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+    }
+
+    /// `addg`/`subg` with a zero address immediate and a zero tag compute the
+    /// same address as their source: with SP allowed as either register, the
+    /// identity must copy the source's provenance and frame offset rather than
+    /// clear them.
+    #[test]
+    fn a_zero_tagged_add_copies_a_named_register_or_frame_base() {
+        let refused_cases = [
+            (
+                "addg of the arena base with zero immediate and tag",
+                // bti c; addg x5, x21, #0, #0; br x5
+                vec![BTI_C, 0x9180_02A5, 0xD61F_00A0],
+            ),
+            (
+                "subg of the arena base with zero immediate and tag",
+                // bti c; subg x5, x21, #0, #0; br x5
+                vec![BTI_C, 0xD180_02A5, 0xD61F_00A0],
+            ),
+            (
+                "addg of a frame base with zero immediate and tag",
+                // bti c; str x21, [sp]; addg x9, sp, #0, #0;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9180_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: a zero tagged add must copy its source"));
+        }
+        let admitted_cases = [(
+            "a tagged add with a nonzero immediate stays admitted",
+            // bti c; addg x5, x0, #16, #2; ret
+            vec![BTI_C, 0x9181_0805, 0xD65F_03C0],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A memory copy moves bytes between memory addresses, not through a
+    /// general register. A copy that reads or writes a tracked slot can move a
+    /// spilled named register to a slot the scan does not track (or into a
+    /// vector/unrelated address), so it must be refused at the copy.
+    #[test]
+    fn a_memory_copy_touching_a_tracked_slot_is_refused() {
+        let refused_cases = [
+            (
+                "copy from a tracked slot to another stack slot",
+                // bti c; str x21, [sp]; mov x0, sp; add x0, x0, #16;
+                // mov x3, sp; mov x1, #8; cpyfp [x0]!, [x3]!, x1!;
+                // ldr x5, [sp, #16]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E0,
+                    0x9100_4000,
+                    0x9100_03E3,
+                    0xD280_0101,
+                    0x1903_0420,
+                    0xF940_0BE5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "copy into a tracked slot from an untracked slot",
+                // bti c; str x21, [sp]; mov x0, sp; mov x3, sp;
+                // add x3, x3, #16; mov x1, #8;
+                // cpyfp [x0]!, [x3]!, x1!; ldr x5, [sp]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E0,
+                    0x9100_03E3,
+                    0x9100_4063,
+                    0xD280_0101,
+                    0x1903_0420,
+                    0xF940_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: a memory copy touching a tracked slot must be refused"));
+        }
+        let admitted_cases = [(
+            "a copy that stays disjoint from the tracked slot",
+            // bti c; str x21, [sp]; mov x0, sp; add x0, x0, #32;
+            // mov x3, sp; add x3, x3, #16; mov x1, #8;
+            // cpyfp [x0]!, [x3]!, x1!; ret
+            vec![
+                BTI_C,
+                0xF900_03F5,
+                0x9100_03E0,
+                0x9100_8000,
+                0x9100_03E3,
+                0x9100_4063,
+                0xD280_0101,
+                0x1903_0420,
+                0xD65F_03C0,
+            ],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// A guarded-stack store writes a general register into memory this scan
+    /// does not follow, so a store of x21 (or of a copy of it) must be refused
+    /// at the store, whether the guarded-stack instruction is a SYS alias or a
+    /// `gcsstr`/`gcssttr` memory form.
+    #[test]
+    fn a_guarded_stack_store_of_a_named_register_is_refused() {
+        let refused_cases = [
+            (
+                "gcsstr of x21",
+                // bti c; gcsstr x21, [x2]; ldr x5, [x2]; br x5
+                vec![
+                    BTI_C,
+                    0xD91F_0C55,
+                    0xF940_0045,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "gcssttr of x21",
+                // bti c; gcssttr x21, [x2]; ldr x5, [x2]; br x5
+                vec![
+                    BTI_C,
+                    0xD91F_1C55,
+                    0xF940_0045,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "gcspushm of a copied x21",
+                // bti c; mov x5, x21; gcspushm x5; gcspopm x10; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xD50B_7705,
+                    0xD50B_772A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "gcsss1 of a copied x21",
+                // bti c; mov x5, x21; gcsss1 x5; gcsss2 x10; br x10
+                vec![
+                    BTI_C,
+                    0xAA15_03E5,
+                    0xD50B_7745,
+                    0xD50B_776A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Err(error) => error,
+                Ok(report) => panic!(
+                    "{label}: a guarded-stack store of a named register must be refused: {report:?}"
+                ),
+            };
+            assert!(
+                refused.contains("store of x"),
+                "{label}: {refused}"
+            );
+            assert!(refused.contains("x21"), "{label}: {refused}");
+        }
+        let admitted_cases = [(
+            "a guarded-stack store of xzr stays admitted",
+            // bti c; gcsstr xzr, [x2]; ret
+            vec![BTI_C, 0xD91F_0C1F, 0xD65F_03C0],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+    /// `adds`/`subs` compute the same value as `add`/`sub`, so a frame-derived
+    /// base stays a frame base through them; only a destination of `sp` with
+    /// S=1 is the zero register and must not move the tracked slots.
+    #[test]
+    fn a_flag_setting_frame_add_keeps_the_frame_base() {
+        let refused_cases = [
+            (
+                "adds on a frame-derived base",
+                // bti c; str x21, [sp]; add x9, sp, #0; adds x9, x9, #8;
+                // ldr x10, [x9, #-8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_03E9,
+                    0xB100_2129,
+                    0xF85F_812A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subs on a frame-derived base",
+                // bti c; str x21, [sp]; add x9, sp, #16; subs x9, x9, #8;
+                // ldr x10, [x9, #-8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9100_43E9,
+                    0xF100_2129,
+                    0xF85F_812A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "adds from sp directly",
+                // bti c; str x21, [sp]; adds x8, sp, #8;
+                // ldr x10, [x8, #-8]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB100_23E8,
+                    0xF85F_810A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "adds to xzr does not move sp",
+                // bti c; str x21, [sp]; adds xzr, sp, #8; ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xB100_23FF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subs to xzr does not move sp",
+                // bti c; str x21, [sp]; subs xzr, sp, #8; ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xF100_23FF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = match verify_cell(&cell(&doc), &VerifyOptions::default()) {
+                Err(error) => error,
+                Ok(report) => panic!(
+                    "{label}: a flag-setting frame add must keep the frame base: {report:?}"
+                ),
+            };
+            assert!(refused.contains("`br x10`"), "{label}: {refused}");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+        let admitted_cases = [(
+            "a load outside the tracked slot stays admitted",
+            // bti c; str x21, [sp]; add x9, sp, #0; adds x9, x9, #8;
+            // ldr x10, [x9, #-16]; br x10
+            vec![
+                BTI_C,
+                0xF900_03F5,
+                0x9100_03E9,
+                0xB100_2129,
+                0xF85F_012A,
+                0xD61F_0140,
+            ],
+        )];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+
+    /// Checked pointer arithmetic (`addpt`/`subpt`, `maddpt`/`msubpt`) can
+    /// still copy a named register or a frame base: a zero offset register
+    /// (including `xzr`) leaves the base unchanged, and a zero multiplicand
+    /// leaves only the addend. A nonzero unknown offset through `sp` cannot
+    /// drop the tracked slot either, because the offset may be zero.
+    #[test]
+    fn a_checked_pointer_arithmetic_copies_or_keeps_the_frame_base() {
+        let refused_cases = [
+            (
+                "addpt of sp with a zero offset register",
+                // bti c; str x21, [sp]; addpt x9, sp, xzr;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9A1F_23E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subpt of sp with a zero offset register",
+                // bti c; str x21, [sp]; subpt x9, sp, xzr;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xDA1F_23E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addpt of sp with a zero-valued offset register",
+                // bti c; str x21, [sp]; mov x6, #0; addpt x9, sp, x6;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0006,
+                    0x9A06_23E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addpt of the arena base with a zero offset register",
+                // bti c; addpt x5, x21, xzr; br x5
+                vec![BTI_C, 0x9A1F_22A5, 0xD61F_00A0],
+            ),
+            (
+                "maddpt with a zero multiplicand copies the addend",
+                // bti c; maddpt x5, xzr, x7, x21; br x5
+                vec![BTI_C, 0x9B67_57E5, 0xD61F_00A0],
+            ),
+            (
+                "msubpt with a zero multiplicand copies the addend",
+                // bti c; msubpt x5, x6, xzr, x21; br x5
+                vec![BTI_C, 0x9B7F_D4C5, 0xD61F_00A0],
+            ),
+            (
+                "addpt of sp with xzr leaves sp in place",
+                // bti c; str x21, [sp]; addpt sp, sp, xzr;
+                // ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9A1F_23FF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subpt of sp with xzr leaves sp in place",
+                // bti c; str x21, [sp]; subpt sp, sp, xzr;
+                // ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xDA1F_23FF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addpt writes sp from a zero-valued register",
+                // bti c; str x21, [sp]; mov x6, x0; addpt sp, sp, x6;
+                // ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xAA00_03E6,
+                    0x9A06_23FF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addpt writes sp from a named register",
+                // bti c; str x21, [sp]; addpt sp, x21, xzr;
+                // ldr x10, [sp]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9A1F_22BF,
+                    0xF940_03EA,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: a checked pointer copy must be refused"));
+        }
+        let admitted_cases = [
+            // bti c; addpt x5, x0, xzr; ret
+            vec![BTI_C, 0x9A1F_2005, 0xD65F_03C0],
+            // bti c; maddpt x5, xzr, x7, x0; ret
+            vec![BTI_C, 0x9B67_03E5, 0xD65F_03C0],
+            // bti c; addpt x9, sp, x0; ret
+            vec![BTI_C, 0x9A00_23E9, 0xD65F_03C0],
+            // bti c; subpt x9, sp, x0; ret
+            vec![BTI_C, 0xDA00_23E9, 0xD65F_03C0],
+            // bti c; addpt x9, sp, xzr; ldr x10, [x9, #16]; ret
+            vec![BTI_C, 0x9A1F_23E9, 0xF940_092A, 0xD65F_03C0],
+        ];
+        for words in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("an ordinary checked pointer op stays admitted: {error}"));
+        }
+    }
+
+
+    /// SVE, SME and ZT0 memory loads are outside the vector memory model, but
+    /// their base is still a general register this scan can name. A load
+    /// through `sp` or a frame-derived base can read the tracked slot into a
+    /// vector or ZT0, and a later element move (`umov`, `lasta`) or `movt`
+    /// hands the address to a branch. A ZT0 store also writes memory, so an
+    /// unknown base must keep the slot while a known one clears only the range
+    /// it covers.
+    #[test]
+    fn an_unmodelled_vector_load_of_the_tracked_slot_is_refused() {
+        let refused_cases = [
+            (
+                "SVE vector load of the tracked slot",
+                // bti c; str x21, [sp]; ldr z0, [sp];
+                // umov x5, v0.d[0]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x8580_43E0,
+                    0x4E08_3C05,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "SVE contiguous load of the tracked slot",
+                // bti c; str x21, [sp]; ld1d {z0.d}, p0/z, [sp];
+                // umov x5, v0.d[0]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xA5E0_A3E0,
+                    0x4E08_3C05,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "SME2 multi-vector load of the tracked slot",
+                // bti c; str x21, [sp]; ld1d {z0.d-z3.d}, pn8/z, [sp];
+                // umov x5, v0.d[0]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xA040_E3E0,
+                    0x4E08_3C05,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "SME ZA tile load of the tracked slot",
+                // bti c; str x21, [sp]; ld1d {za0h.d[w12, 0]}, p0/z, [sp];
+                // mov z0.d, p0/m, za0h.d[w12, 0]; umov x5, v0.d[0]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xE0DF_03E0,
+                    0xC0C2_0000,
+                    0x4E08_3C05,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "ZT0 load of the tracked slot",
+                // bti c; str x21, [sp]; ldr zt0, [sp];
+                // movt x5, zt0[0]; br x5
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xE11F_83E0,
+                    0xC04C_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "ZT0 load through an unrelated base keeps the slot",
+                // bti c; str x21, [sp]; ldr zt0, [x0];
+                // ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xE11F_8000,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "ZT0 store through an unrelated base keeps the slot",
+                // bti c; str x21, [sp]; str zt0, [x0];
+                // ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xE13F_8000,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+            (
+                "SME ZA array load of the tracked slot",
+                // bti c; str x21, [sp]; ldr za[w12, 0], [sp];
+                // ldr x9, [sp]; br x9
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xE100_03E0,
+                    0xF940_03E9,
+                    0xD61F_0120,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: an unmodelled vector load of the tracked slot must be refused"));
+        }
+        let admitted_cases = [
+            // bti c; ldr z0, [x0]; umov x5, v0.d[0]; br x5
+            vec![BTI_C, 0x8580_4000, 0x4E08_3C05, 0xD61F_00A0],
+            // bti c; str x21, [sp]; ldr z0, [x0]; umov x5, v0.d[0]; ret
+            vec![BTI_C, 0xF900_03F5, 0x8580_4000, 0x4E08_3C05, 0xD65F_03C0],
+            // bti c; str x21, [sp]; str zt0, [sp]; ldr x9, [sp]; br x9
+            vec![BTI_C, 0xF900_03F5, 0xE13F_83E0, 0xF940_03E9, 0xD61F_0120],
+        ];
+        for words in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("an unrelated vector load or ZT0 store stays admitted: {error}"));
+        }
+    }
+
+    /// A conditional atomic store may fail and leave the old bytes in memory,
+    /// so it must not clear a tracked slot. Before this fix `bti c; str x21,
+    /// [sp]; mov x6, #0; stxr w5, x6, [sp]; ldr x7, [sp]; br x7` was admitted,
+    /// and the same shape through `stlxr`, `stxp`, `stlxp`, `cas` and `casp`.
+    /// The unconditional `stlr` control still clears the slot.
+    #[test]
+    fn a_conditional_atomic_store_keeps_the_tracked_slot() {
+        let refused_cases = [
+            (
+                "stxr",
+                // bti c; str x21, [sp]; mov x6, #0; stxr w5, x6, [sp];
+                // ldr x7, [sp]; br x7
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0006,
+                    0xC805_7FE6,
+                    0xF940_03E7,
+                    0xD61F_00E0,
+                ],
+            ),
+            (
+                "stlxr",
+                // bti c; str x21, [sp]; mov x6, #0; stlxr w5, x6, [sp];
+                // ldr x7, [sp]; br x7
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0006,
+                    0xC805_FFE6,
+                    0xF940_03E7,
+                    0xD61F_00E0,
+                ],
+            ),
+            (
+                "stxp",
+                // bti c; str x21, [sp]; mov x6, #0; mov x7, #0;
+                // stxp w5, x6, x7, [sp]; ldr x8, [sp]; br x8
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0006,
+                    0xD280_0007,
+                    0xC825_1FE6,
+                    0xF940_03E8,
+                    0xD61F_0100,
+                ],
+            ),
+            (
+                "stlxp",
+                // bti c; str x21, [sp]; mov x6, #0; mov x7, #0;
+                // stlxp w5, x6, x7, [sp]; ldr x8, [sp]; br x8
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0006,
+                    0xD280_0007,
+                    0xC825_9FE6,
+                    0xF940_03E8,
+                    0xD61F_0100,
+                ],
+            ),
+            (
+                "cas",
+                // bti c; str x21, [sp]; mov x5, #0; mov x6, #0;
+                // cas x5, x6, [sp]; ldr x7, [sp]; br x7
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0005,
+                    0xD280_0006,
+                    0xC8A5_7FE6,
+                    0xF940_03E7,
+                    0xD61F_00E0,
+                ],
+            ),
+            (
+                "casp",
+                // bti c; str x21, [sp]; mov x5, #0; mov x6, #0;
+                // casp x4, x5, x6, x7, [sp]; ldr x7, [sp]; br x7
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD280_0005,
+                    0xD280_0006,
+                    0x4824_7FE6,
+                    0xF940_03E7,
+                    0xD61F_00E0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a conditional atomic store must keep the tracked slot");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+        // bti c; str x21, [sp]; mov x6, #0; stlr x6, [sp];
+        // ldr x7, [sp]; br x7
+        let words = vec![
+            BTI_C,
+            0xF900_03F5,
+            0xD280_0006,
+            0xC89F_FFE6,
+            0xF940_03E7,
+            0xD61F_00E0,
+        ];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an unconditional release store still clears the tracked slot");
+    }
+
+    /// A named pointer written into `sp` must keep its provenance across a
+    /// later `sp` update. The branch check reads only general registers, so
+    /// dropping that provenance would let a copy of `sp` branch to an address
+    /// this scan never admitted.
+    #[test]
+    fn a_named_pointer_in_sp_keeps_its_provenance_across_writes() {
+        let refused_cases = [
+            (
+                "known sp shift after mov sp, x21",
+                // bti c; mov sp, x21; add sp, sp, #16; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x9100_02BF,
+                    0x9100_43FF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "unknown register sp add after mov sp, x21",
+                // bti c; mov sp, x21; add sp, sp, x0; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x9100_02BF,
+                    0x8B20_63FF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "extended add from x21 into sp",
+                // bti c; add sp, x21, x0; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x8B20_62BF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "immediate add from x21 into sp",
+                // bti c; add sp, x21, #16; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x9100_42BF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "masked logical write of x21 into sp",
+                // bti c; and sp, x21, #0xfffffffffffff000; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x9274_CEBF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "tagged add from x21 into sp",
+                // bti c; addg sp, x21, #16, #0; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x9181_02BF,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+            (
+                "SVE vector-length add from x21 into sp",
+                // bti c; addvl sp, x21, #1; mov x5, sp; br x5
+                vec![
+                    BTI_C,
+                    0x0435_503F,
+                    0x9100_03E5,
+                    0xD61F_00A0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a named pointer in sp must keep its provenance");
+            assert!(refused.contains("copied from x21") || refused.contains("x21"), "{label}: {refused}");
+        }
+        // bti c; mov x0, #0; add sp, sp, x0; ret
+        let words = vec![BTI_C, 0xD280_0000, 0x8B20_63FF, 0xD65F_03C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an unknown sp write with no named value stays admitted");
+    }
+
+
+
+
+
+    /// SVE scalar increment and decrement forms (`incb`/`inch`/`incw`/`incd`,
+    /// `decb`/`dech`/`decw`/`decd`, and the saturating `sqinc*`/`sqdec*`/
+    /// `uqinc*`/`uqdec*` families) add or subtract an unknown multiple of the
+    /// element count from their destination in place. Decoded as a plain
+    /// register write, a destination copied from `sp` or a frame base lost its
+    /// frame derivation, so a load through it could read a tracked slot.
+    #[test]
+    fn sve_scalar_increment_keeps_the_frame_base_affine() {
+        for (label, address_arith) in [
+            ("incb", 0x0430_E3E9u32),
+            ("decb", 0x0430_E7E9),
+            ("sqincb", 0x0430_F3E9),
+            ("uqdecd", 0x0430_FFE9),
+        ] {
+            let words = vec![
+                BTI_C,
+                0xF900_0BF5,       // str x21, [sp, #16]
+                0x9100_03E9,       // mov x9, sp
+                address_arith,
+                0xF940_012A,       // ldr x10, [x9]
+                0xD61F_0140,       // br x10
+            ];
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default()).expect_err(&format!(
+                "{label}: SVE scalar increment must stay affine"
+            ));
+        }
+        let admitted_cases = [
+            (
+                "incb with no tracked slot stays admitted",
+                // bti c; mov x9, sp; incb x9; ldr x10, [x9]; br x10
+                vec![BTI_C, 0x9100_03E9, 0x0430_E3E9, 0xF940_012A, 0xD61F_0140],
+            ),
+            (
+                "incb from an untracked base stays admitted",
+                // bti c; incb x8; ret
+                vec![BTI_C, 0x0430_E3E8, 0xD65F_03C0],
+            ),
+            (
+                "incb to xzr writes no general register",
+                // bti c; str x21, [sp, #16]; incb xzr; ret
+                vec![BTI_C, 0xF900_0BF5, 0x0430_E3FF, 0xD65F_03C0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+
+    /// SVE address arithmetic with a nonzero immediate (`addvl`, `addpl`,
+    /// `addsvl`, `addspl`) adds an unknown multiple of the vector or predicate
+    /// length to its source. When that source is `sp` or a copied frame base,
+    /// the result is still a frame-derived base at an unknown offset, so a
+    /// load through it can alias a tracked slot. Decoding it as a plain
+    /// register write dropped the derivation and admitted the load.
+    #[test]
+    fn sve_address_arithmetic_keeps_the_frame_base_affine() {
+        let refused_cases = [
+            (
+                "addvl from sp",
+                // bti c; str x21, [sp, #16]; addvl x9, sp, #1;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x043F_5029,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addpl from sp",
+                // bti c; str x21, [sp, #16]; addpl x9, sp, #1;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x047F_5029,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addsvl from sp",
+                // bti c; str x21, [sp, #16]; addsvl x9, sp, #1;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x043F_5829,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addspl from sp",
+                // bti c; str x21, [sp, #16]; addspl x9, sp, #1;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x047F_5829,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addvl from a copied sp",
+                // bti c; add x0, sp, #0; str x21, [sp, #16];
+                // addvl x9, x0, #1; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0x9100_03E0,
+                    0xF900_0BF5,
+                    0x0420_5029,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: SVE address arithmetic must stay affine"));
+        }
+        let admitted_cases = [
+            (
+                "addvl with no tracked slot stays admitted",
+                // bti c; addvl x9, sp, #1; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0x043F_5029,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addvl from an untracked base stays admitted",
+                // bti c; addvl x9, x7, #1; ret
+                vec![BTI_C, 0x0427_5029, 0xD65F_03C0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+
+    /// Tagged pointer arithmetic (`addg`/`subg`, `irg`, `gmi`, `subp`/`subps`)
+    /// still computes an address derived from its source register: `addg` and
+    /// `subg` add a scaled immediate to the address bits, `irg` and `gmi` can
+    /// leave the source address or register value unchanged (a zero random tag
+    /// or an already-set tag bit), and `subp` through `sp` is an affine frame
+    /// base. Treating these as plain writes dropped the frame offset or the
+    /// named provenance, so a later load or branch through the result was
+    /// admitted.
+    #[test]
+    fn tagged_pointer_arithmetic_keeps_the_frame_derivation() {
+        let refused_cases = [
+            (
+                "addg from sp keeps the slot at its offset",
+                // bti c; str x21, [sp, #16]; addg x9, sp, #16, #0;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_0BF5,
+                    0x9181_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subg from sp keeps the slot at its negative offset",
+                // bti c; stur x21, [sp, #-16]; subg x9, sp, #16, #0;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF81F_03F5,
+                    0xD181_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addg from sp with a nonzero tag keeps the slot at offset zero",
+                // bti c; str x21, [sp]; addg x9, sp, #0, #2;
+                // ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9180_0BE9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "addg from a copied sp keeps the slot at the shifted offset",
+                // bti c; add x0, sp, #0; str x21, [sp, #16];
+                // addg x9, x0, #16, #0; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0x9100_03E0,
+                    0xF900_0BF5,
+                    0x9181_0009,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "irg from sp keeps the slot at offset zero",
+                // bti c; str x21, [sp]; irg x9, sp, x0; ldr x10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9AC0_13E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "irg from the arena base keeps its provenance",
+                // bti c; irg x9, x21, x0; br x9
+                vec![BTI_C, 0x9AC0_12A9, 0xD61F_0120],
+            ),
+            (
+                "gmi of the arena base keeps its provenance",
+                // bti c; gmi x5, x0, x21; br x5
+                vec![BTI_C, 0x9AD5_1405, 0xD61F_00A0],
+            ),
+            (
+                "subp through sp is an affine frame base",
+                // bti c; str x21, [sp]; subp x9, sp, x0; ldr x10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9AC0_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subps through sp is an affine frame base",
+                // bti c; str x21, [sp]; subps x9, sp, x0; ldr x10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xBAC0_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: tagged pointer arithmetic must keep its derivation"));
+        }
+        let admitted_cases = [
+            (
+                "addg to an offset with no tracked slot stays admitted",
+                // bti c; str x21, [sp]; addg x9, sp, #16, #0; ldr x10, [x9];
+                // br x10
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0x9181_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "subp through sp with no tracked slot stays admitted",
+                // bti c; subp x9, sp, x0; ldr x10, [x9]; br x10
+                vec![
+                    BTI_C,
+                    0x9AC0_03E9,
+                    0xF940_012A,
+                    0xD61F_0140,
+                ],
+            ),
+            (
+                "gmi of an untracked register stays admitted",
+                // bti c; gmi x5, x0, x1; ret
+                vec![BTI_C, 0x9AC1_1405, 0xD65F_03C0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+        }
+    }
+
+
+    /// Guarded-stack memory stores write guarded-stack memory, not a general
+    /// register. Undecoded, they cleared the whole state and dropped a live
+    /// copy and a tracked `sp` slot, so a later branch through either was
+    /// admitted.
+    #[test]
+    fn a_guarded_stack_memory_store_keeps_existing_facts() {
+        let refused_cases = [
+            (
+                "gcsstr after a copied arena base",
+                // bti c; mov x5, x21; gcsstr x0, [x2]; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xD91F_0C40, 0xD61F_00A0],
+            ),
+            (
+                "gcssttr after a copied arena base",
+                // bti c; mov x5, x21; gcssttr x0, [x2]; br x5
+                vec![BTI_C, 0xAA15_03E5, 0xD91F_1C40, 0xD61F_00A0],
+            ),
+            (
+                "gcsstr after a tracked slot",
+                // bti c; str x21, [sp]; gcsstr x0, [x2]; ldr x7, [sp];
+                // br x7
+                vec![
+                    BTI_C,
+                    0xF900_03F5,
+                    0xD91F_0C40,
+                    0xF940_03E7,
+                    0xD61F_00E0,
+                ],
+            ),
+        ];
+        for (label, words) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err("a guarded-stack memory store must not drop existing facts");
+            assert!(refused.contains("copied from x21"), "{label}: {refused}");
+        }
+        // bti c; gcsstr x0, [x2]; ret
+        let words = vec![BTI_C, 0xD91F_0C40, 0xD65F_03C0];
+        let doc = avce(
+            "aarch64",
+            vec![AvceFn {
+                name: "main".to_string(),
+                body: padded_body(&words),
+                relocs: Vec::new(),
+            }],
+            vec![],
+        );
+        verify_cell(&cell(&doc), &VerifyOptions::default())
+            .expect("an ordinary guarded-stack store stays admitted");
     }
 
 }

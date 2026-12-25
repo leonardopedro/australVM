@@ -234,9 +234,14 @@ device), and reconciled with
     table; it now runs a forward **must-analysis over the control-flow graph**
     built from the text. One node per decoded word: a conditional branch has
     its target and its fall-through, an unconditional `b` only its target, `bl`
-    leaves for its callee and no edge returns (a return is not this pass's to
-    follow), `br`/`blr`/`ret` end a path, and every entry is seeded with the
-    empty state. `transfer` applies one word to the state entering it — a
+    leaves for its callee and every call carries its fall-through, every `ret`
+    sends its state to every call fall-through through a fact-preserving join,
+    indirect `br`/`blr`/`ret` carry the caller's facts to every landing pad
+    except their own function entry (which would loop), and every entry is
+    seeded with the empty state. A call, a branch or fall-through entering an entry, and an
+    indirect transfer, keep the caller's facts instead of intersecting them
+    with that empty seed. `transfer` applies one word to the state entering
+    it — a
     decoded `mov Xd, Xm` (`effect`'s `Copy`) sets `state[dst]`, a decoded write
     (`Writes`) clears it, a word the pass does not decode (a load, a store, an
     unlisted form) clears the whole state — and `merge` keeps only the entries
@@ -546,7 +551,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the compare-and-branch forms (`cbgt`/`cbge`/`cbhi`/`cbhs`/`cbeq`/`cbne`, immediate, `cbb*` and `cbh*`) as inert and as branch targets | done in this revision (§L4) |
 | host | L4: decode the data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`, `clz`/`cls`, `pac*`/`aut*`/`xpac*`) as writing Rd | done in this revision (§L4) |
 | host | L4: decode the min/max immediate forms (FEAT_CSSC `smax`/`smin`/`umax`/`umin` with an 8-bit immediate) as writing Rd | done in this revision (§L4) |
-| host | L4: decode the checked pointer add/subtract forms (FEAT_CPA `addpt`/`subpt`) as writing Rd | done in this revision (§L4) |
+| host | L4: decode the checked pointer add/subtract and multiply-add forms (FEAT_CPA `addpt`/`subpt`/`maddpt`/`msubpt`) as copies, frame-derived bases, or writes Rd | done in this revision (§L4) |
 | host | L4: decode the unprivileged atomic read-modify-write forms (FEAT_LSUI `ldtadd`/`ldtclr`/`ldtset`/`swpt` and the `stt*` aliases) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the memory copy and memory set forms (FEAT_MOPS `cpyfp`/`cpyfm`/`cpyfe`, `cpyp`/`cpym`/`cpye`, `setp`/`setm`/`sete`, `setgp`/`setgm`/`setge` and their option variants) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the ordered, acquire and release pair forms (FEAT_LRCPC3 `ldiapp`/`stilp` and FEAT_LSCP `ldap`/`ldapp`/`stlp`) in the copy pass | done in this revision (§L4) |
@@ -562,7 +567,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed load forms (`ldrsb`/`ldrsh`/`ldrsw`, unscaled, pre/post-index, unprivileged and register offset) in the copy pass | done in this revision (§L4) |
-| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-20: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores, direct spills, 64-bit atomic read-modify-write/compare-and-swap, `ldapur`, ordered-pair and block loads, authenticated loads, 64-bit unprivileged `ldtr` and non-temporal pair `ldnp` loads, zero-register destinations, identity `sp` writes, non-write-back 32-bit pair loads, narrow stores and non-zeroing memory-tag stores that leave tracked slots live, frame-derived bases at unknown offsets refused on tracked slots, and SIMD/FP scalar/pair/unprivileged and structure loads refused on tracked slots with slot-limited stores); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-21: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores, direct spills, 32- and 64-bit atomic read-modify-write/compare-and-swap, `ldapur`, ordered-pair and block loads, authenticated loads, 32- and 64-bit unprivileged `ldtr` and non-temporal pair `ldnp` loads, zero-register destinations, identity `sp` writes, non-write-back 32-bit pair loads, narrow and write-back loads through an affine frame-derived base refused on tracked slots, unaligned tracked slots kept through overlap checks on every load form, shared provenance kept across branch joins with differing frame offsets becoming affine, narrow loads that overlap a tracked slot attributed through `LoadFrame`/`LoadNarrowPairFrame`/`LoadTruncatedWriteback` including narrow atomic, exclusive, ordered and acquire forms, narrow stores and non-zeroing memory-tag stores that leave tracked slots live, frame-derived bases at unknown offsets refused on tracked slots, and SIMD/FP scalar/pair/unprivileged and structure loads refused on tracked slots with slot-limited stores, unknown-address stores that keep the tracked slots, scalar integer-to-FP conversions (`scvtf`/`ucvtf`) refused at the move, bitfield copies (`ubfx`/`sxtw` low-32 extracts and `bfm` inserts/identities) keeping their provenance and frame slots, constant compare-and-branch edges on a zero-register immediate operand, flag-setting `adds`/`subs` immediate keeping their frame base, guarded-stack `gcspushm`/`gcsss1`/`gcsstr`/`gcssttr` stores of a named register refused at the store, FEAT_MOPS memory copies that may touch a tracked slot refused at the copy, zero-immediate zero-tag `addg`/`subg` treated as copies, unproven `sp` writes refused while a tracked slot is live, checked pointer `addpt`/`subpt` and `maddpt`/`msubpt` copies or frame bases kept when a zero register or zero-valued register is the offset/multiplicand, SVE/SME/ZT0 loads through a tracked base refused while a tracked slot is live and ZT0 stores decoded to clear only the covered range, conditional atomic stores (`stxr`/`stlxr`/`stxp`/`stlxp`/`cas`/`casp`) keeping tracked slots because a failed check leaves the old bytes, a return join that keeps a frame offset only when both sides prove it, a named pointer written into `sp` keeping its provenance across known and unknown `sp` updates (`mov sp, x21`, `add sp, x21, #imm`, register-offset extended adds, masked logical writes, `addg`/`addvl` writes to `sp`), guarded-stack memory stores (`gcsstr`/`gcssttr`) decoded as writing no general register and keeping the tracked slots and live copies, a normal branch join that keeps a copy or spill fact either path proves instead of intersecting it away, and tagged pointer arithmetic (`addg`/`subg`, `irg`, `gmi`, `subp`/`subps`) keeping its frame derivation or provenance or becoming affine instead of dropping it, SVE address arithmetic (`addvl`/`addpl`/`addsvl`/`addspl`) with a nonzero immediate keeping a frame-derived base affine, and the SVE scalar increment/decrement families (`incb`-`incd`, `decb`-`decd`, `sqinc*`/`sqdec*`/`uqinc*`/`uqdec*`) keeping a frame-derived destination affine); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
 | device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
@@ -1419,10 +1424,11 @@ Done (elevated, 2026-12-05):
   older one there, any store or load the pass does not decode still clears the
   whole state, slots included (a base other than `sp` could name the same bytes
   by an address the pass cannot follow), and so does a write to `sp` itself —
-  the slots are offsets from the value the store was made through. The 64-slot
-  table is hashed and answers only a load that names the slot's offset exactly,
-  so two offsets that collide can only drop a fact, never attribute one slot's
-  value to another. Measured:
+  the slots are offsets from the value the store was made through. The table
+  was initially a 64-slot hash table that answered only a load naming the
+  slot's offset exactly; that was unsound because a store to a colliding offset
+  could drop the fact (2026-12-21, below, replaced it with an exact list).
+  Measured:
   `verify.rs::a_spilled_copy_of_the_arena_base_is_refused` (both addressing
   forms), `a_reload_from_another_slot_is_not_attributed`,
   `a_moved_stack_pointer_ends_the_tracked_slots` and
@@ -1548,9 +1554,10 @@ Done (elevated, 2026-12-05):
   the `stlur` and 64-byte masks.
 - Not claimed: property 5 does not trace a value through the words it does not
   model. The register bound refuses `x18` and `x21` by name, and the copy pass
-  is now a must-analysis over the control-flow graph — a copy (`mov` or one of
-  the alias forms the last L4 bullets name) survives
-  a branch target when every path agrees and is dropped where two arms do not
+  follows copies over the control-flow graph — a copy (`mov` or one of the
+  alias forms the last L4 bullets name) survives a branch target and a join
+  keeps a copy or spill fact that either arm proves, so an arm that copies or
+  spills the named address still reaches the branch with it
   (`a_copy_chain_survives_a_branch_target`) — so `mov x9, x21; br x9` and a
   copy that crosses a branch are both refused, and a spill through `sp` is
   followed, and a store of either register through anything but that slot is
@@ -2956,19 +2963,576 @@ Done (elevated, 2026-12-05):
   its new `sp`-relative offset. This covers `add`/`sub sp, sp, #imm`, the
   pre- and post-index single loads and stores, the pair loads and stores,
   and the scalar/pair SIMD/FP and structure loads and stores with a known
-  immediate write-back. A register-offset or other unknown write-back to
-  `sp`, and the `Registers` write-back forms still decoded as clearing the
-  slots (the 32-bit load forms), keep the conservative full clear. Measured:
-  `cargo test --offline -p avm-exec --lib` → **140 passed**
-  (`a_moved_stack_pointer_ends_the_tracked_slots` now has eight refused cases
+  immediate write-back. The same shift now applies when `sp` is written from
+  another base that names a known frame offset: `add sp, x11, #imm` and
+  `add sp, x11, #0` (`mov sp, x11`) shift the tracked offsets by `x11`'s
+  offset plus `imm` (and an identity move of a frame-derived base keeps the
+  slots). The truncating and signed load forms with a known immediate
+  write-back (single loads, 32-bit pair loads and narrow ordered-pair loads)
+  now also shift the slots instead of clearing them; their loaded value is
+  still not attributed, and the known base delta moves `sp` or a frame-derived
+  base. The non-zeroing memory-tag store write-backs (`stg`/`st2g` pre- and
+  post-index) also move `sp` or a frame-derived base by their known immediate
+  instead of clearing the tracked slots; `stzgm` still clears all because its
+  zeroed block size is unknown. A register-offset or other unknown write-back
+  to `sp` and a source with an untracked or affine base still keep the
+  conservative full clear. The pair-store decode now handles `stgp`
+  correctly: its immediate scales by 16 bytes, it stores 16 bytes, and only
+  its pre- and post-index forms write the base back. A write-back load whose
+  destination is also its base now keeps both unpredictable outcomes: the
+  loaded provenance stays in `regs` for the branch check, and the updated
+  frame offset stays in `frames` for a later load. This covers the 64-bit
+  single and pair forms and the truncating load forms. The scalar
+  general-to-FP move check now also names the half-precision `fmov h0, w21`
+  encoding, so x18/x21 cannot reach a vector register through it and return
+  through a later `fmov` to a general register. A 64-bit pair load whose two
+  destinations are the same register now keeps either loaded provenance, so
+  an x21 spill in the first slot is not lost when the second slot is empty
+  (`a_pair_load_reads_the_spilled_slot_back` now includes that case).
+  The tracked-slot table is now an exact list of `(offset, origin, copy)` entries
+  instead of 64 hash buckets keyed by `(offset >> 3) % 64`. The hash table was a
+  concrete soundness hole: `str x21, [sp]; str x0, [sp, #512]; ldr x9, [sp];
+  br x9` mapped the two offsets to the same bucket, so the unrelated ordinary
+  store dropped the tracked spill and the reloaded branch was admitted. An
+  exact list keeps both offsets and merges by exact entry; `State` is `Clone`
+  rather than `Copy`. A store now clears a tracked slot only when it covers all
+  eight bytes: a partial-width store leaves the untouched bytes in place, and
+  the written bytes could match the old ones. In particular `str x21, [sp];
+  ldr w0, [sp]; str w0, [sp]; ldr x9, [sp]; br x9` rewrites the low half with
+  its own value and leaves the full address in the slot; that sequence,
+  together with the hash-collision one, is added to
+  `a_spilled_copy_of_the_arena_base_is_refused` (four cases). The partial-store
+  rule also moves the 32-bit single store over the spill in
+  `a_narrow_store_clears_only_its_own_slot` and the 32-bit `ldadd` over the
+  spill in `a_single_atomic_store_clears_only_its_own_slot` from admitted to
+  refused, because neither proves the old value gone.
+  Narrow loads that overlap a tracked slot now keep the slot's provenance in
+  the destination instead of dropping it: unsigned-offset and unscaled scalar
+  loads (including signed and sub-word sizes) use an overlap lookup in
+  `LoadFrame`, 32-bit pair loads use the new `LoadNarrowPairFrame`, and
+  pre/post-index truncated loads use `LoadTruncatedWriteback`. A store whose
+  source is one of those loaded values is refused before the slot can be
+  cleared, and a branch through it is refused. In particular `str x21, [sp];
+  ldp w10, w11, [sp]; stp w10, w11, [sp]; ldr x9, [sp]; br x9` is now refused
+  at the pair store and is added to
+  `a_truncating_pair_load_keeps_the_tracked_slot` (six refused cases and one
+  admitted control, the admitted control now loading from a different slot).
+  `an_ordered_pair_load_reads_the_spilled_slot` moves its 32-bit `ldiapp` case
+  to refused (five refused cases and one admitted control), and
+  `an_unprivileged_or_non_temporal_load_reads_the_spilled_slot` moves its
+  32-bit `ldtr` case to refused.
+  Measured: `cargo test --offline -p avm-exec --lib` → **142 passed**
+  (`a_moved_stack_pointer_ends_the_tracked_slots` now has fourteen refused
+  cases and four admitted controls; `a_tag_store_leaves_the_tracked_slot`
+  now has eleven refused cases and eight admitted controls;
+  `a_tagged_pair_store_covers_its_whole_range` has four refused cases and one
+  admitted control; `a_writeback_load_into_its_base_keeps_both_outcomes` has
+  six refused cases and two admitted controls;
+  `a_spilled_copy_of_the_arena_base_is_refused` has four cases;
+  `a_narrow_store_clears_only_its_own_slot` has six refused cases and one
+  admitted control; `a_single_atomic_store_clears_only_its_own_slot` has
+  fourteen refused cases and seven admitted controls), and
+  `./target/debug/lfi-verify --selftest` → **211 case(s) held (58 admitted,
+  153 refused)** (no selftest fixture changed). The shape pin adds
+  `shift_sp` and `Effect::LoadNarrowPairFrame`.
+  The remaining narrow-load forms now keep provenance too. `AtomicLoadFrame`
+  gains a `narrow` flag: the 32-bit returning atomics (`cas`/`casp`, the LSE
+  `ldadd`/`swp` family and `ldtadd`/`swpt`) read the old value through the
+  overlapping tracked slot (4-byte windows for a narrow single or pair), and
+  32-bit exclusive/ordered scalar loads use `LoadFrame` while pair loads use
+  `LoadNarrowPairFrame`. All `ldapur` spellings, including the 32-bit and
+  signed forms, use the signed-offset `LoadFrame`, and non-write-back 32-bit
+  ordered pair loads use `LoadNarrowPairFrame`. Store-only aliases still use
+  `AtomicStoreFrame` and clear only their byte range.
+  The unknown-offset ("affine") load check now also covers
+  `LoadNarrowPairFrame` and `LoadTruncatedWriteback`, so a 32-bit pair load or
+  a write-back load through a frame-derived base whose offset is unknown can
+  no longer launder a tracked slot.
+  Exact-offset load lookups (`LoadStack`, `LoadFrameWriteback`,
+  `LoadPairFrame`, `LoadBlockFrame`) now use the same overlap check, so an
+  unaligned tracked slot (for example `stur x21, [sp, #4]`) still names every
+  overlapping 8-byte load.
+  A branch join now keeps a fact both paths prove when the two paths copied the
+  same named register at different sites (or copied different named registers)
+  and when both spilled into the same slot at different sites; it also keeps
+  both spill facts when the paths spilled to overlapping-but-different offsets
+  (for example `[sp]` and `[sp, #4]`), so a later load across the overlap is
+  still attributed. A base that is `sp`-derived on both paths but at different
+  offsets (or affine on one path and a known frame offset on the other)
+  becomes affine, so a later load through it is still refused.
+  Register-offset scalar loads (`ldr`/`ldr w`/sign-extending, including the
+  32-bit and signed forms and zero-index `xzr`) are no longer decoded as if
+  the register, option and scale bits were an immediate offset. A zero index
+  (`xzr`) reads the exact slot at the base offset; any other index is an
+  unknown offset, so through `sp` or a frame-derived base the load keeps the
+  tracked provenance in its destination instead of admitting a branch through
+  a spilled address. Measured:
+  `cargo test --offline -p avm-exec --lib` → **145 passed**
+  (`an_exclusive_or_ordered_load_reads_the_spilled_slot` now has seventeen
+  refused cases and four admitted controls;
+  `an_unprivileged_acquire_load_reads_the_spilled_slot` has eight refused
+  cases and two admitted controls;
+  `an_ordered_pair_load_reads_the_spilled_slot` has seven refused cases and
+  one admitted control; `an_atomic_load_reads_the_spilled_slot` has seventeen
+  refused cases and five admitted controls (including a `casp` with an odd
+  `Rs` field that decodes both destinations to the same register, so the
+  second slot no longer erases the first slot's provenance);
+  `a_single_atomic_store_clears_only_its_own_slot` now has fifteen refused
+  cases and seven admitted controls (a `st64bv` whose status write
+  overwrites its own base still uses the old base address to clear only the
+  slots it stores to);
+  `an_unknown_frame_offset_still_names_the_spilled_slot` now has ten refused
+  cases and three admitted controls, and
+  `an_unaligned_tracked_slot_still_names_its_loads` has four refused cases
+  and one admitted control, and `a_join_keeps_the_provenance_both_paths_share`
+  has six refused cases, and
+  `a_register_offset_load_keeps_the_spilled_provenance` has five refused
+  cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (58 admitted, 153 refused)** (no selftest
+  fixture changed). The shape pin adds
+  `a_register_offset_load_keeps_the_spilled_provenance` and
+  `Effect::LoadRegisterOffsetFrame`.
+  A call (`bl` and `blr`) now keeps the provenance state on its fall-through
+  edge: both call forms return to the instruction after the call, and the old
+  control-flow graph gave `bl` only its target and gave `blr` no successor, so
+  `mov x5, x21; bl helper; br x5` and `mov x5, x21; blr x0; br x5` were
+  admitted because the branch saw an empty state. Measured: `cargo test
+  --offline -p avm-exec --lib` → **146 passed** (one new case,
+  `a_call_keeps_the_copy_across_its_return`, with two refused cases and two
+  admitted controls), and `./target/debug/lfi-verify --selftest` → **211
+  case(s) held (58 admitted, 153 refused)** (no selftest fixture changed). The
+  shape pin adds the new test name.
+  The always-taken conditional branches `b.al` and `b.nv` now carry only
+  their target edge, not a fall-through edge: the old graph added an
+  infeasible fall-through state to a join, which dropped a proven copy and
+  admitted a branch through it (`cbz`/`b.al` layout reaching `br x5` with
+  x5 copied from x21 on the real path). Measured: `cargo test --offline
+  -p avm-exec --lib` → **147 passed** (one new case,
+  `an_always_taken_conditional_does_not_fall_through`, with two refused
+  cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (58 admitted, 153 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  The 64-bit non-temporal pair store `stnp x` now scales its immediate by
+  eight and writes sixteen bytes: the generic pair-store decode used the
+  32-bit scale and size for the 64-bit class, so a tracked slot beside the
+  real range could be cleared and a later reload through `br` admitted
+  (`str x21, [sp, #8]; stnp x0, x1, [sp, #16]; ldr x10, [sp, #8]; br x10`).
+  Measured: `cargo test --offline -p avm-exec --lib` → **148 passed** (one
+  new case, `a_non_temporal_pair_store_covers_its_whole_range`, with two
+  refused cases and two admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (58 admitted, 153 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  A branch join now keeps a frame derivation when only one arm derives that
+  register: the old merge dropped the derivation when the other arm left the
+  register untracked, so a load through the joined base lost the tracked
+  slot's provenance and a later `br` was admitted
+  (`str x21, [sp, #16]; cbz x0, +8; add x9, sp, #16; ldr x10, [x9]; br x10`).
+  The join marks such a register as an affine base, and a load through an
+  affine base is refused while a tracked slot exists. Measured: `cargo test
+  --offline -p avm-exec --lib` → **149 passed** (one new case,
+  `a_join_keeps_a_single_path_frame_derivation`, with two refused cases and
+  one admitted control), and `./target/debug/lfi-verify --selftest` → **211
+  case(s) held (58 admitted, 153 refused)** (no selftest fixture changed).
+  The shape pin adds the new test name.
+  `cbz`/`cbnz` and `tbz`/`tbnz` on the zero register now carry only their
+  feasible edge: `cbz xzr` and `tbz xzr` are always taken, and `cbnz xzr` and
+  `tbnz xzr` never take the target. The old graph added both edges, and the
+  infeasible edge could drop a proven copy at a join and admit a branch
+  (`mov x5, x21; cbz xzr, +8; mov x5, x0; br x5`). Measured: `cargo test
+  --offline -p avm-exec --lib` → **150 passed** (one new case,
+  `a_zero_register_conditional_has_no_extra_edge`, with four refused cases and
+  two admitted controls), and `./target/debug/lfi-verify --selftest` → **211
+  case(s) held (58 admitted, 153 refused)** (no selftest fixture changed).
+  The shape pin adds the new test name.
+  Compare-and-branch (`cb<cc>`, FEAT_CMPBR) now carries only its feasible
+  edge when the two register operands are the same register and the condition
+  is constant (`cbge`/`cbhs`/`cbeq` always taken, `cbgt`/`cbhi`/`cbne` never
+  taken), and `cblo x, #0` never takes its target. The old graph added both
+  edges, and an infeasible edge could drop a proven copy at a join and admit a
+  branch (`mov x5, x21; cbeq x0, x0, +8; mov x5, x0; br x5`, and
+  `mov x5, x21; str x5, [sp]; mov x5, x0; cbne x0, x0, +8; ldr x5, [sp];
+  br x5`). Measured: `cargo test --offline -p avm-exec --lib` → **151 passed**
+  (one new case, `a_constant_compare_branch_has_no_extra_edge`, with seven
+  refused cases and two admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (58 admitted, 153 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  The 32-bit exclusive pair stores (`stxp w`/`stlxp w`, bits 31:30 = 10) also
+  store two source registers, `Rt` and `Rt2`, but `store_sources` only matched
+  the 64-bit encodings, so a copy of x21 could leave the registers through a
+  narrow pair store and a branch through the reassembled value was admitted
+  (`mov x5, x21; lsr x7, x5, #32; stxp w6, w5, w7, [sp]; ldr x9, [sp]; br
+  x9`). Both narrow encodings are now named. Measured: `cargo test --offline
+  -p avm-exec --lib` → **152 passed** (one new case,
+  `a_narrow_exclusive_pair_store_of_the_arena_base_is_refused`, with four
+  refused cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (58 admitted, 153 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  The pointer-authentication data-processing forms (FEAT_PAuth) now keep the
+  address operand's provenance instead of clearing it. `xpaci`/`xpacd` strip a
+  signed pointer back to the original address, the `pacia`-`autda` forms take
+  the address from Rn, and `paciza`-`autdzb` and `xpaci`/`xpacd` work on Rd
+  itself, so `mov x5, x21; xpaci x5; br x5`, `pacia x5, x21; xpaci x5; br x5`
+  and the in-place sign-then-strip forms were admitted (the signed pointer and
+  its stripped form reach x21). Measured: `cargo test --offline -p avm-exec
+  --lib` → **153 passed** (one new case,
+  `a_pointer_auth_strip_of_the_arena_base_is_followed`, with six refused cases
+  and three admitted controls), and `./target/debug/lfi-verify --selftest` →
+  **211 case(s) held (58 admitted, 153 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name.
+  A callee's return state now reaches the caller's call fall-through. `ret` had
+  no successor, so `bl helper; br x5` with helper `mov x5, x21; ret` was
+  admitted, as was a callee that spills x21 to the stack and returns into a
+  caller load. Every `ret` now contributes its state to every call
+  fall-through through a conservative join that keeps the caller's live facts
+  and adds the returned facts, and the worklist recomputes a word from all
+  predecessor outputs so an added callee fact is not lost at a later load.
+  Measured: `cargo test --offline -p avm-exec --lib` → **154 passed** (one new
+  case, `a_return_edge_keeps_the_callee_provenance`, with three refused cases
   and two admitted controls), and `./target/debug/lfi-verify --selftest` →
   **211 case(s) held (58 admitted, 153 refused)** (no selftest fixture
-  changed). The shape pin adds `shift_sp`.
+  changed). The shape pin adds the new test name.
+  A caller's copy now reaches a separate callee. A callee was seeded with the
+  empty state and ordinary joins intersect with that seed, so `main` setting
+  x5 = x21 and calling or branching to a helper that branches x5 was admitted
+  (`mov x5, x21; bl helper; helper: bti c; br x5`, the branch, call, and
+  indirect forms, for a separate symdef entry or an internal landing pad).
+  Calls, edges into a function entry, and indirect transfers to landing pads
+  now keep the caller's facts through fact-preserving edges; an indirect edge
+  back to the same function entry is skipped to keep a self-loop finite.
+  Measured: `cargo test --offline -p avm-exec --lib` → **155 passed** (one new
+  case, `a_caller_copy_reaches_a_separate_callee`, with five refused cases and
+  three admitted controls), and `./target/debug/lfi-verify --selftest` → **211
+  case(s) held (58 admitted, 153 refused)** (no selftest fixture changed). The
+  shape pin adds the new test name.
+  The narrow acquire loads now keep the spilled provenance too. `ldapr` in the
+  32-bit, byte and halfword sizes was decoded as only writing its destination,
+  so it dropped the tracked slot's fact instead of carrying it, and `str x21,
+  [sp]; ldapr w10, [sp]; br x10` (and the byte/halfword forms, through `sp` or
+  a frame-derived base) was admitted. Every `ldapr` size now uses the same
+  `LoadFrame` overlap check as the other narrow loads. Measured: `cargo test
+  --offline -p avm-exec --lib` → **156 passed** (one new case,
+  `a_narrow_acquire_load_keeps_the_spilled_provenance`, with five refused cases
+  and three admitted controls), and `./target/debug/lfi-verify --selftest` →
+  **211 case(s) held (58 admitted, 153 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name.
+  A `ret` now carries its state to landing pads too. `ret` was treated only as
+  a callee return, so a cell that copied x21 into x5 and returned to a `bti c`
+  pad through a PC-relative x30 (`mov x5, x21; adr x30, pad; ret; pad: bti c;
+  br x5`) lost the copy at the pad and was admitted. `ret` now adds the same
+  fact-preserving landing-pad predecessors as `br`/`blr`, keeping the state at
+  a pad reached by return. Measured: `cargo test --offline -p avm-exec --lib`
+  → **157 passed** (one new case,
+  `a_ret_edge_keeps_the_provenance_at_a_landing_pad`, with two refused cases
+  and two admitted controls), and `./target/debug/lfi-verify --selftest` →
+  **211 case(s) held (58 admitted, 153 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name.
+  A store through an unknown address now keeps the tracked slots instead of
+  clearing them. The old rule dropped every slot when a store's base or offset
+  was unknown, which is unsound: that store may miss the slot or cover only
+  part of it, so `str x21, [sp]; strb w0, [sp, x1]; ldr x9, [sp]; br x9` and
+  the same with an unknown base (`str x0, [x0]`, a narrow store, an exclusive
+  store, a vector store, a stzgm block, or an SME2 multi-vector store) were
+  admitted after dropping the fact. Every unknown-address store path now
+  leaves the slot list unchanged; only a known range that fully covers the
+  slot clears it. Measured: `cargo test --offline -p avm-exec --lib` →
+  **158 passed** (`a_store_through_another_base_keeps_the_tracked_slots` now
+  refuses six cases and admits two known full stores, and the new
+  `a_register_offset_store_keeps_the_spilled_slots` refuses two cases and
+  admits one), `./target/debug/lfi-verify --selftest` → **211 case(s) held
+  (57 admitted, 154 refused)** (one existing fixture,
+  `branch-through-a-copy-after-an-sme2-multi-vector-store-keeps-the-spill`, was
+  corrected from Admit to Refuse for this concrete soundness defect; no fixture
+  was added), and `scripts/lfi-object-check` stays clean. The shape pins add
+  both test names.
+  Scalar integer-to-FP conversions (`scvtf`/`ucvtf`, plain and fixed-point)
+  now refuse a named register or a copy of one at the conversion. They were
+  decoded as writing no general-purpose register, so `scvtf d0, x21; fcvtzs
+  x5, d0; br x5` (and the `ucvtf`, half/single/double and fixed-point forms,
+  or a `mov` copy of x21) reconstructed the arena base through an FP register
+  the pass does not follow and was admitted. Every scalar `scvtf`/`ucvtf`
+  destination (opcode 2/3 in the scalar FP one-source and fixed-point
+  classes) now goes through the same move-into-a-vector-register refusal as
+  `fmov`/`ins`/`dup`, and an ordinary value still converts. Measured: `cargo
+  test --offline -p avm-exec --lib` → **160 passed** (two new cases,
+  `an_integer_to_fp_conversion_of_the_arena_base_is_refused` and
+  `an_integer_to_fp_conversion_of_an_ordinary_value_is_admitted`, with twelve
+  refused conversion encodings, one refused copy chain and one admitted
+  control), and `./target/debug/lfi-verify --selftest` → **211 case(s) held (57
+  admitted, 154 refused)** (no selftest fixture changed). The shape pins add
+  both test names.
+  A call fall-through no longer assumes a callee keeps the caller's frame
+  offset. The return join kept a known `sp` offset from either side, so when
+  the caller had `x5 = sp` and the callee overwrote `x5` with an unrelated
+  value, the joined state still treated `x5` as `sp`; a store through `x5`
+  then cleared the caller's tracked slot on a path where the callee's store
+  missed it, and `str x21, [sp]; mov x5, sp; bl helper; str x0, [x5]; ldr x6,
+  [sp]; br x6` (helper `mov x5, x0; ret`) was admitted. The return join now
+  keeps a known offset only when both sides prove the same offset; otherwise
+  the register becomes affine, which keeps the slot on a store and refuses a
+  load through it. Measured: `cargo test --offline -p avm-exec --lib` →
+  **161 passed** (one new case,
+  `a_return_join_does_not_assume_a_callee_keeps_the_frame_offset`, with two
+  refused cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  Bitfield moves now keep the provenance they can carry. A 64-bit `ubfx`/`sxtw`
+  that extracts only the low 32 bits is `mov wD, wN` by another spelling, but
+  the bitfield decoder only matched full-width moves and returned `Writes`, so
+  `ubfx x5, x21, #0, #32; br x5` (and `mov w5, x21` was refused) was admitted.
+  A partial `bfm` was `Writes` too, which dropped the old destination's
+  provenance and made `mov x5, x21; bfxil x5, x5, #0, #32; br x5` admitted, and
+  the `bfm Xd, Xd, #0, #imm` identity dropped a frame base so
+  `str x21, [sp, #16]; add x9, sp, #16; bfm x9, x9, #0, #31; ldr x10, [x9]; br
+  x10` was admitted. The low-32 `ubfm`/`sbfm` forms are now `CopyTruncated`
+  (keeping provenance but not a frame slot), the `bfm` identity is `Inert`
+  (keeping both), and every other valid `bfm` keeps the provenance of its
+  source or its previous destination with no exact frame slot. Measured:
+  `cargo test --offline -p avm-exec --lib` → **162 passed** (one new case,
+  `a_bitfield_copy_keeps_the_provenance`, with six refused branch cases, two
+  refused store cases and three admitted controls), and
+  `./target/debug/lfi-verify --selftest` → **211 case(s) held (57 admitted, 154
+  refused)** (no selftest fixture changed). The shape pin adds the new test
+  name.
+  A compare-and-branch immediate form that compares the zero register is now
+  treated as constant. `cbeq xzr, #0`, `cbne xzr, #1`, `cblo xzr, #1` and
+  their 32-bit `wzr` spellings are always taken, while `cbeq xzr, #1`,
+  `cbne xzr, #0`, `cbgt xzr, #0` and `cbhi xzr, #1` (plus `cblo x, #0` for
+  any register) are never taken. Before, only the same-register forms and
+  `cblo x, #0` skipped the infeasible edge, so `bti c; mov x5, x21; cbeq xzr,
+  #0, +8; mov x5, x0; br x5` (and the never-taken shape spilling `x5` to
+  `[sp]` and reloading it) added the dead edge, dropped the copied provenance
+  at the join and admitted `br x5`. Measured: `cargo test --offline -p
+  avm-exec --lib` → **162 passed** (the existing
+  `a_constant_compare_branch_has_no_extra_edge` case extended with eight
+  refused constants, no new test name), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The existing shape pin already names the extended test.
+  Flag-setting `adds`/`subs` immediate now keep the frame base too. The
+  immediate add/sub decoder required S=0, so `adds x9, x9, #8` and `subs x9,
+  x9, #8` fell through to a plain write and dropped the frame offset, and
+  `adds x8, sp, #8` never named a frame base. A later `ldr` through that base
+  then found no tracked slot, so `bti c; str x21, [sp]; add x9, sp, #0; adds
+  x9, x9, #8; ldr x10, [x9, #-8]; br x10` was admitted. The mask now ignores
+  bit 29 for the value result, while a destination of `sp` with S=1 is still
+  the zero register and writes no stack pointer. Measured: `cargo test
+  --offline -p avm-exec --lib` → **163 passed** (one new case,
+  `a_flag_setting_frame_add_keeps_the_frame_base`, with five refused cases and
+  one admitted control), and `./target/debug/lfi-verify --selftest` → **211
+  case(s) held (57 admitted, 154 refused)** (no selftest fixture changed). The
+  shape pin adds the new test name.
+  A guarded-stack store of a named register is now named as a store too. The
+  FEAT_GCS stores `gcspushm`/`gcsss1` and the memory forms `gcsstr`/`gcssttr`
+  write a general register into guarded-stack memory, which `gcspopm`/`gcsss2`
+  can read back, but `store_sources` did not name them. So `bti c; gcsstr x21,
+  [x2]; ldr x5, [x2]; br x5` and `mov x5, x21; gcspushm x5; gcspopm x10; br
+  x10` were admitted. `store_sources` now names the two SYS aliases and the two
+  `gcsstr`/`gcssttr` forms, so the store-source check refuses a named register
+  or a copy of one at the store. Measured: `cargo test --offline -p avm-exec
+  --lib` → **164 passed** (one new case,
+  `a_guarded_stack_store_of_a_named_register_is_refused`, with four refused
+  cases and one admitted control), and `./target/debug/lfi-verify --selftest`
+  → **211 case(s) held (57 admitted, 154 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name.
+  A FEAT_MOPS memory copy that may touch a tracked slot is now refused at the
+  copy. The copy moves bytes between memory addresses and names no stored
+  general register, so the store-source check never saw it; `bti c; str x21,
+  [sp]; mov x0, sp; add x0, x0, #16; mov x3, sp; mov x1, #8; cpyfp [x0]!,
+  [x3]!, x1!; ldr x5, [sp, #16]; br x5` moved the spilled x21 into an
+  untracked slot and was admitted. `Effect::Registers` already cleared the
+  written-back pointers, but nothing checked where the copy could read or
+  write. The verifier now resolves each copy pointer (`Xd` bits 4:0, `Xs`
+  bits 20:16, excluding the memory-set group) and refuses the copy when
+  either pointer may start before the end of a tracked slot (`sp` offset 0,
+  a known frame offset, or an affine frame-derived base). Measured: `cargo
+  test --offline -p avm-exec --lib` → **165 passed** (one new case,
+  `a_memory_copy_touching_a_tracked_slot_is_refused`, with two refused cases
+  and one admitted disjoint control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  A zero-immediate, zero-tag `addg`/`subg` is now treated as a copy. Both
+  forms returned a plain write, so `bti c; addg x5, x21, #0, #0; br x5` and
+  the frame-base shape `str x21, [sp]; addg x9, sp, #0, #0; ldr x10, [x9]; br
+  x10` were admitted. With a zero address immediate and zero tag the
+  instruction computes its source address and tag unchanged (SP is allowed
+  in either register field), so the word now returns `Effect::Copy` and keeps
+  the source's provenance and frame offset. Measured: `cargo test --offline
+  -p avm-exec --lib` → **166 passed** (one new case,
+  `a_zero_tagged_add_copies_a_named_register_or_frame_base`, with three
+  refused cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name.
+  An unproven write to `sp` is now refused while a tracked slot is live. A
+  write to `sp` from a register whose `sp` offset is not known (an affine
+  frame-derived base, an untracked register, a 32-bit write or an unmodelled
+  write-back) cleared the tracked slots, but the unknown part can be zero at
+  runtime, so `sp` still names the old slot and a later load through `sp`
+  hands the named address to a branch. For example `str x21, [sp]; mov x1,
+  #0; add x0, sp, x1; mov sp, x0; ldr x5, [sp]; br x5` and `str x21, [sp];
+  add sp, sp, x1; ldr x5, [sp]; br x5` were admitted. The scan now refuses
+  any `sp` write whose offset is not a known immediate or a known frame
+  offset while a tracked slot is live; a known frame offset still shifts the
+  slots and is admitted. Measured: `cargo test --offline -p avm-exec --lib`
+  → **167 passed** (one new case, `an_unknown_write_to_sp_keeps_the_tracked_slot`,
+  with two refused cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name and the scan
+  condition.
+  Checked pointer arithmetic now keeps copies and frame bases. `addpt`/`subpt`
+  returned a plain write, so `bti c; str x21, [sp]; addpt x9, sp, xzr; ldr
+  x10, [x9]; br x10`, `bti c; addpt x5, x21, xzr; br x5` and
+  `bti c; str x21, [sp]; mov x6, #0; addpt x9, sp, x6; ldr x10, [x9]; br x10`
+  were admitted; `maddpt`/`msubpt` also returned a plain write, so
+  `bti c; maddpt x5, xzr, x7, x21; br x5` was admitted. A zero offset
+  register (`xzr`, or a register whose value is zero) leaves the base
+  unchanged, so `addpt`/`subpt` now return a copy for an `xzr` offset
+  register and a frame-derived affine base (or the unknown-`sp` refusal when
+  the destination or base is `sp`) for another register; a zero multiplicand
+  in `maddpt`/`msubpt` copies the addend. Measured: `cargo test --offline
+  -p avm-exec --lib` → **168 passed** (one new case,
+  `a_checked_pointer_arithmetic_copies_or_keeps_the_frame_base`, with ten
+  refused cases and five admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name and updates the
+  data-processing (3 source) condition.
+  SVE, SME and ZT0 memory loads through a tracked base are now refused while a
+  tracked slot is live, and ZT0 stores are decoded. `ldr z0, [sp]` after `str
+  x21, [sp]` loaded the slot into a vector register, and `umov x5, v0.d[0]`
+  moved it back into a general register without any provenance, so `bti c; str
+  x21, [sp]; ldr z0, [sp]; umov x5, v0.d[0]; br x5` was admitted; the same
+  shape worked through SVE contiguous, SME2 multi-vector, SME ZA tile and ZA
+  array loads and through `ldr zt0, [sp]; movt x5, zt0[0]`. A ZT0 store through
+  an unknown base (`str zt0, [x0]`) was undecoded and cleared the whole state,
+  dropping the tracked slot, so a later `ldr x9, [sp]; br x9` was admitted.
+  All these loads now use the base in bits 9:5: a load through `sp` or a
+  frame-derived base is refused while a tracked slot is live; a load or store
+  through an unrelated base stays admitted and keeps the slot. `str zt0`
+  decodes as a 64-byte store that clears only slots its covered range holds.
+  Measured: `cargo test --offline -p avm-exec --lib` → **169 passed** (one new
+  case, `an_unmodelled_vector_load_of_the_tracked_slot_is_refused`, with eight
+  refused cases and three admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name, the helper name and
+  the ZT0 mask.
+  Conditional atomic stores now keep the tracked slot. `stxr`/`stlxr` and
+  `stxp`/`stlxp` may fail the exclusive check without writing memory, and
+  `cas`/`casp` may fail the compare without writing memory, so the old bytes
+  can remain in the slot; clearing the slot there dropped a live fact. For
+  example `bti c; str x21, [sp]; mov x6, #0; stxr w5, x6, [sp]; ldr x7, [sp];
+  br x7` and the same shape through `stlxr`, `stxp`, `stlxp`, `cas` and `casp`
+  were admitted. `AtomicStoreFrame` and `AtomicLoadFrame` now carry a
+  `conditional` flag; a conditional form still clears its status register
+  but keeps the tracked slots, while `stlr` and the unconditional atomic
+  stores and read-modify-writes still clear the slots their byte range covers.
+  Measured: `cargo test --offline -p avm-exec --lib` → **170 passed** (one new
+  case, `a_conditional_atomic_store_keeps_the_tracked_slot`, with six refused
+  cases and one admitted control; `a_single_atomic_store_clears_only_its_own_slot`
+  moved its five conditional-store overwrite cases from admitted to refused), and `./target/debug/lfi-verify --selftest`
+  → **211 case(s) held (57 admitted, 154 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name and the conditional field.
+  A named pointer written into `sp` now keeps its provenance across a later
+  `sp` update. `mov sp, x21` recorded the copy in `regs[31]`, but a known
+  `sp` shift cleared `regs[31]`, and a `sp` write through an unknown offset
+  or an unmodelled write cleared it too, so `mov x5, sp; br x5` after the
+  write was admitted. For example `bti c; mov sp, x21; add sp, sp, #16; mov
+  x5, sp; br x5`, the same shape through `add sp, sp, x0`, `add sp, x21,
+  x0`, `add sp, x21, #16`, `and sp, x21, #0xfffffffffffff000`, `addg sp,
+  x21, #16, #0` and `addvl sp, x21, #1` were admitted. The transfer now keeps
+  the old `sp` provenance across known shifts and unknown writes, and decodes
+  the named source registers of writes to `sp` (`WritesSp`) so a direct named
+  source is not lost either. Measured: `cargo test --offline -p avm-exec
+  --lib` → **171 passed** (one new case,
+  `a_named_pointer_in_sp_keeps_its_provenance_across_writes`, with seven
+  refused cases and one admitted control), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (57 admitted, 154 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name, the provenance
+  helper and the `WritesSp` effect.
+  Guarded-stack memory stores now keep existing facts. `gcsstr`/`gcssttr`
+  were not decoded by `effect`, so they fell through to the undecoded clear
+  and dropped a live copy and every tracked `sp` slot. For example `bti c;
+  mov x5, x21; gcsstr x0, [x2]; br x5`, the same shape through `gcssttr`, and
+  `bti c; str x21, [sp]; gcsstr x0, [x2]; ldr x7, [sp]; br x7` were admitted.
+  Both now decode as `Registers` with an empty mask and `store: true`, so they
+  keep the slots and live copies; the store check still refuses a source that
+  holds a named register. Measured: `cargo test --offline -p avm-exec --lib`
+  → **172 passed** (one new case,
+  `a_guarded_stack_memory_store_keeps_existing_facts`, with three refused
+  cases and one admitted control), and `./target/debug/lfi-verify --selftest`
+  → **211 case(s) held (57 admitted, 154 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name and the guarded-stack
+  memory-store comment.
+  A normal branch join now keeps every copy and spill fact either arm proves.
+  The join used to be an intersection, so an arm that copied x21 into x5 (or
+  spilled it into an `sp` slot) and an arm that left the register or slot
+  untracked dropped the fact at the join, and `mov x5, x21; cbz x0, +8; mov
+  x5, x0; br x5` was admitted on the arm that still held x21. `merge` now
+  keeps a register provenance present on either arm and a tracked slot from
+  either arm, while a frame derivation from one arm stays affine as before.
+  Measured: `cargo test --offline -p avm-exec --lib` → **173 passed** (one new
+  case, `a_join_keeps_a_single_path_copy_or_spill`, with two refused cases and
+  one admitted control; `a_copy_chain_survives_a_branch_target` now refuses
+  that case and keeps an untracked-branch control, and the three conditional
+  edge tests keep their infeasible-edge controls as skipping paths), and
+  `./target/debug/lfi-verify --selftest` → **211 case(s) held (56 admitted,
+  155 refused)** (the existing `branch-through-a-copy-on-one-path-only`
+  fixture now expects refusal; no fixture added or removed). The shape pin adds
+  the new test name and the join comment.
+  Tagged pointer arithmetic now keeps its frame derivation and provenance.
+  `addg`/`subg` with a nonzero immediate or tag, `irg`, `gmi` and
+  `subp`/`subps` were decoded as plain writes, so the result lost the source's
+  frame offset or named provenance. For example `bti c; str x21, [sp, #16];
+  addg x9, sp, #16, #0; ldr x10, [x9]; br x10`, the same shape through
+  `subg`/`irg`/`subp`/`subps`, and `bti c; irg x9, x21, x0; br x9` or
+  `bti c; gmi x5, x0, x21; br x5` were admitted. `addg`/`subg` now return
+  `AdjustFrame` with the scaled immediate, `irg` returns a zero-delta
+  `AdjustFrame` from the address operand, `gmi` returns a zero-delta
+  `AdjustFrame` from the mask operand (the result can equal it when the tag
+  bit is already set), and `subp`/`subps` return `AdjustFrameByRegister` with
+  the subtract flag so a frame-derived base becomes affine through an
+  untracked offset. Measured: `cargo test --offline -p avm-exec --lib` →
+  **174 passed** (one new case,
+  `tagged_pointer_arithmetic_keeps_the_frame_derivation`, with nine refused
+  cases and three admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (56 admitted, 155 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name and the
+  `AdjustFrame` source expressions.
+  SVE address arithmetic now keeps a frame-derived source affine. `addvl`,
+  `addpl`, `addsvl` and `addspl` with a nonzero immediate add an unknown
+  multiple of the vector or predicate length to their source. Decoded as a
+  plain write, a result from `sp` or a copied frame base lost that derivation,
+  so `bti c; str x21, [sp, #16]; addvl x9, sp, #1; ldr x10, [x9]; br x10`
+  (and the same shape through `addpl`/`addsvl`/`addspl` or a copied `sp`) was
+  admitted. These forms now return `FrameAffine` from their source, and the
+  transfer function marks the destination affine when the source is
+  frame-derived, with a zero immediate still decoded as a copy and a write to
+  `sp` still refused while a tracked slot is live. Measured: `cargo test
+  --offline -p avm-exec --lib` → **175 passed** (one new case,
+  `sve_address_arithmetic_keeps_the_frame_base_affine`, with five refused
+  cases and two admitted controls), and `./target/debug/lfi-verify --selftest`
+  → **211 case(s) held (56 admitted, 155 refused)** (no selftest fixture
+  changed). The shape pin adds the new test name and the `FrameAffine` effect.
+  SVE scalar increment and decrement forms now keep a frame-derived
+  destination affine too. `incb`/`inch`/`incw`/`incd`, `decb`/`dech`/`decw`/
+  `decd`, and the saturating `sqinc*`/`sqdec*`/`uqinc*`/`uqdec*` families
+  update their destination in place by an unknown multiple of the active
+  element count. Decoded as a plain write, a destination copied from `sp` or
+  a frame base lost that derivation, so `bti c; str x21, [sp, #16]; mov x9,
+  sp; incb x9; ldr x10, [x9]; br x10` (and the same shape through `decb`,
+  `sqincb` or `uqdecd`) was admitted. These forms now return `FrameAffine`
+  from the destination itself when the destination is not `xzr`, so a
+  frame-derived destination becomes affine while an untracked or named
+  destination is still cleared. Measured: `cargo test --offline -p avm-exec
+  --lib` → **176 passed** (one new case,
+  `sve_scalar_increment_keeps_the_frame_base_affine`, with four refused
+  cases and three admitted controls), and `./target/debug/lfi-verify
+  --selftest` → **211 case(s) held (56 admitted, 155 refused)** (no selftest
+  fixture changed). The shape pin adds the new test name and the
+  `sve_scalar_increment` classification.
   **What still stays the general
   gap:** an address computed by arithmetic the pass does not follow (a nonzero
-  register offset, an arbitrary base, or a value loaded from the cell's own
-  data) can still name a slot or a branch target without attribution; closing
-  that needs the full memory model or cell-format guarantee named below.
+  register offset through an arbitrary base, an arbitrary base, or a value
+  loaded from the cell's own data) can still name a slot or a branch target
+  without attribution; closing that needs the full memory model or cell-format
+  guarantee named below.
 Blocked:
 - **HARD STOP RULE (2026-12-19):** Exotic ARMv8.5–v9.4 opcode-by-opcode
   decoding (SME/SME2/ZT0/SVE/MTE/MOPs/etc.) is **CLOSED / FROZEN at 211
@@ -2978,7 +3542,7 @@ Blocked:
 - Register-indirect branches (`br`/`blr`) are not tracked through memory *in
   general*, per “Not claimed” above: the two registers whose contents this tree
   defines are refused by name, the value's provenance is followed through `mov`
-  copies across branch targets (a must-analysis that intersects at joins), and
+  copies across branch targets (a join keeps a copy or spill fact that either arm proves), and
   since 2026-12-14 through the `sp`-relative spill/fill pair — the shape a
   register allocator emits — and a store of either register through anything
   else is refused outright, in every size and ordering the decode names, and
@@ -3000,8 +3564,9 @@ Blocked:
   writing bits 4:0, with register 31 as `xzr` in `subp`/`subps`/`gmi` (which
   writes no general-purpose register) and as `sp` in `irg`, and the
   data-processing (1 source) forms (`rbit`, `rev16`/`rev32`/`rev`,
-  `clz`/`cls`, `pac*`/`aut*`/`xpac*`) are decoded as writing bits 4:0 (no
-  general-purpose register when the destination is 31),   the min/max immediate forms (`smax`/`smin`/`umax`/`umin` with an 8-bit
+  `clz`/`cls`, and the `pac*`/`aut*`/`xpac*` forms are decoded as writing
+  bits 4:0 (no general-purpose register when the destination is 31), with the
+  pointer-authentication forms keeping the address operand's provenance),   the min/max immediate forms (`smax`/`smin`/`umax`/`umin` with an 8-bit
   immediate) are
   decoded as writing bits 4:0 (no general-purpose register when the
   destination is 31), the checked pointer add/subtract forms (`addpt`/`subpt`)
@@ -3059,18 +3624,19 @@ Blocked:
   subtracting an immediate, or indexing by `xzr` no longer launders a spilled
   address; SIMD/FP scalar, pair, unprivileged and advanced SIMD structure
   loads that overlap a tracked slot are refused and their stores clear only
-  the slots they cover, the 64-bit returning atomic read-modify-write and
-  compare-and-swap forms attribute the old value to their destination, the
-  64-bit `ldapur` load attributes its signed-offset slot, the 64-bit
-  ordered pair loads attribute both slots, `ld64b` attributes eight
-  consecutive slots, the authenticated `ldraa`/`ldrab` loads attribute
-  their signed-offset slot (and move their base on the pre-index form), and
-  the 64-bit unprivileged `ldtr` and non-temporal pair `ldnp` loads
-  attribute their signed-offset slots, zero-register destinations or an
-  identity `sp` write no longer drop the tracked slots, non-write-back 32-bit
-  pair loads keep the base and tracked slots, frame-derived bases at unknown
-  offsets are refused when a tracked slot exists, and narrow stores clear only
-  their own byte range;
+  the slots they cover, the 32- and 64-bit returning atomic
+  read-modify-write and compare-and-swap forms attribute the old value to
+  their destination, the 32- and 64-bit `ldapur` loads attribute their
+  signed-offset slot, the 32- and 64-bit ordered pair loads attribute both
+  slots, the 32- and 64-bit exclusive/ordered loads attribute the tracked
+  slot, `ld64b` attributes eight consecutive slots, the authenticated
+  `ldraa`/`ldrab` loads attribute their signed-offset slot (and move their
+  base on the pre-index form), and the 32- and 64-bit unprivileged `ldtr`
+  and non-temporal pair `ldnp` loads attribute their signed-offset slots,
+  zero-register destinations or an identity `sp` write no longer drop the
+  tracked slots, non-write-back 32-bit pair loads keep the base and tracked
+  slots, frame-derived bases at unknown offsets are refused when a tracked
+  slot exists, and narrow stores clear only their own byte range;
   addresses computed in any other way remain the stated gap.
 
 ### L5 — LFI register/ABI adaptation (started)

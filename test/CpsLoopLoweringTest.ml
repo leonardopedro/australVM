@@ -454,7 +454,7 @@ let test_an_escaping_allocator_buffer_is_not_a_tile _ =
    profile so the whole refusal is measured, not just the plan text. *)
 let tiny_machine_profile capacity =
   Printf.sprintf
-    {|{"name":"tiny_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8"]},"spaces":[{"space":"cpu_dram","capacity":%d,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
+    {|{"name":"tiny_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8","f64"]},"spaces":[{"space":"cpu_dram","capacity":%d,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}},{"space":"reg","capacity":256,"alignment":4,"granule":4,"replicas":1,"scope":"thread","visible_from":["thread"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
     capacity
 
 (* The profile lives in the bridge's environment, so the verdict is taken in a
@@ -653,6 +653,40 @@ let test_an_unreadable_module_sku_is_refused _ =
   assert_bool ("the unreadable SKU was not refused as E6001: " ^ out)
     (contains out "codes=E6001")
 
+let test_an_unreadable_explicit_env_profile_is_refused _ =
+  let mono = allocation_fixture ~bodies:[ escaping_allocation_body 4 ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:"/nonexistent/avm-ex6-env.json" ~pragmas mono
+  in
+  assert_bool ("the unreadable environment profile was not refused: " ^ out)
+    (contains out "codes=E6001");
+  assert_bool ("the refusal did not name the environment variable: " ^ out)
+    (contains out "AUSTRAL_HW_MACHINE");
+  let out =
+    gate_probe_in_child ~host:"{not-json" ~pragmas mono
+  in
+  assert_bool ("the unreadable host environment profile was not refused: " ^ out)
+    (contains out "codes=E6001");
+  assert_bool ("the host refusal did not name the environment variable: " ^ out)
+    (contains out "AUSTRAL_HW_HOST")
+
+let test_a_module_sku_wins_over_an_unreadable_environment_profile _ =
+  let path = write_temp_profile (tiny_machine_profile 256) in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" path ]
+      ~bodies:[ escaping_allocation_body 4 ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:"/nonexistent/avm-ex6-env.json" ~pragmas mono
+  in
+  (try Sys.remove path with _ -> ());
+  assert_bool ("the module SKU did not win over the environment profile: " ^ out)
+    (contains out "verdict=admitted");
+  assert_bool ("the verdict did not name the module SKU: " ^ out)
+    (contains out "machine_profile_name=tiny_fixture")
+
 let test_an_explicit_host_profile_is_recorded _ =
   let host =
     {|{"name":"host_fixture","compiler_arena":4096,"stack_max":64,"step_max":128,"provenance":{"kind":"spec","source":"EX6 test fixture"}}|}
@@ -744,9 +778,9 @@ let concrete_method_bodies =
      \            return t;\n\
      \        end;\n\
      \    end;";
-    "function caller(): Address[Float64] is\n\
+    "function caller(n: Index): Address[Float64] is\n\
      \        var u: Address[Float64] := allocateBuffer(4);\n\
-     \        u[0] := 2.5;\n\
+     \        u[n] := 2.5;\n\
      \        return fill((1 : Index));\n\
      \    end;" ]
 
@@ -1182,8 +1216,9 @@ let test_an_allocation_in_an_unknown_loop_is_refused _ =
     allocation_prepared ~bodies:[ unknown_loop_allocation_body ] ()
   in
   let control = gate_probe_in_child ~pragmas:pragmas2 mono2 in
-  assert_bool ("the no-capacity control was not admitted: " ^ control)
-    (contains control "verdict=admitted")
+  assert_bool ("the default-profile while-loop control was not refused E6051: "
+               ^ control)
+    (contains control "E6051")
 
 let unknown_condition_allocation_body =
   "function loopy(n: Nat64): Float64 is\n\
@@ -1213,9 +1248,9 @@ let test_a_while_condition_allocation_is_refused _ =
     allocation_prepared ~bodies:[ unknown_condition_allocation_body ] ()
   in
   let control = gate_probe_in_child ~pragmas:pragmas2 mono2 in
-  assert_bool ("the no-capacity while-condition control was not admitted: "
+  assert_bool ("the default-profile while-condition control was not refused E6051: "
                ^ control)
-    (contains control "verdict=admitted")
+    (contains control "E6051")
 
 let test_an_allocation_in_a_non_constant_for_loop_is_refused _ =
   let mono, pragmas =
@@ -1236,8 +1271,8 @@ let test_an_allocation_in_a_non_constant_for_loop_is_refused _ =
     allocation_prepared ~bodies:[ unknown_for_loop_allocation_body ] ()
   in
   let control = gate_probe_in_child ~pragmas:pragmas2 mono2 in
-  assert_bool ("the no-capacity for-loop control was not admitted: " ^ control)
-    (contains control "verdict=admitted")
+  assert_bool ("the default-profile for-loop control was not refused E6051: " ^ control)
+    (contains control "E6051")
 
 (* EX6b: sibling `if`/`case` branches execute one at a time, so the capacity
    fold joins them by `max` instead of adding both branches' allocations. Two
@@ -1313,8 +1348,9 @@ let test_an_indirect_call_is_refused_under_capacity _ =
   assert_bool ("the refusal did not name the caller and pointer: " ^ out)
     (contains out "'indirect' calls through function pointer 'fptr'");
   let control = gate_probe_in_child ~pragmas mono in
-  assert_bool ("the no-capacity control was not admitted: " ^ control)
-    (contains control "verdict=admitted")
+  assert_bool ("the default-profile indirect-call control was not refused E6050: "
+               ^ control)
+    (contains control "codes=E6050")
 
 (* UL5's producer: the rows `scripts/refinement-ledger-rows` certifies.
 
@@ -1963,6 +1999,10 @@ let suite =
         >:: test_conflicting_module_skus_are_refused;
       "an unreadable module SKU is refused"
         >:: test_an_unreadable_module_sku_is_refused;
+      "an unreadable explicit env profile is refused"
+        >:: test_an_unreadable_explicit_env_profile_is_refused;
+      "a module SKU wins over an unreadable environment profile"
+        >:: test_a_module_sku_wins_over_an_unreadable_environment_profile;
       "an explicit host profile is recorded with its digest"
         >:: test_an_explicit_host_profile_is_recorded;
       "a default profile is recorded"

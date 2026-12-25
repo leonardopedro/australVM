@@ -75,8 +75,8 @@ type verdict = {
   (* Set only when the pair re-checked in-process; a module that places nothing
      has no certificate and none to check. *)
   v_lrat_checked: LratBvCheck.checked option;
-  (* EX6b: the machine/host profiles the build was gated against, when the
-     profile came from a module pragma or an explicit environment value. *)
+  (* EX6b: the machine/host profiles the build was gated against (a module
+     pragma, an explicit environment value, or the bridge default profile). *)
   v_machine_profile: profile_evidence option;
   v_host_profile: profile_evidence option;
 }
@@ -171,8 +171,9 @@ let bump (w: walk) : int =
 let place (w: walk) (name: string) ~(first: int) ~(last: int) : unit =
   w.out <- { p_name = name; p_bytes = word_bytes; p_first = first; p_last = last } :: w.out
 
-let place_param (w: walk) (MValueParameter (name, _ty)) ~(last: int) : unit =
-  place w ("param " ^ ident_string name) ~first:1 ~last:(last + 1)
+let place_param (w: walk) (MValueParameter (name, _ty)) ~(first: int)
+    ~(last: int) : unit =
+  place w ("param " ^ ident_string name) ~first ~last:(last + 1)
 
 (* EX6 (../Vx working-set adaptation): a heap allocation with a statically
    known byte size is a placement in the host's `cpu_dram`, charged to the
@@ -514,27 +515,32 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
     (fun decl ->
       match decl with
       | MFunction (_, _name, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
           flush_allocations w ~last;
-          List.iter (fun param -> place_param w param ~last) params
+          List.iter (fun param -> place_param w param ~first ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
           flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
-              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+              place w ("param " ^ ident_string param ^ "@" ^ name)
+                ~first ~last:(last + 1))
             params
       | MMethodMonomorph (id, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
           let last = walk_stmt w body in
           flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
-              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+              place w ("param " ^ ident_string param ^ "@" ^ name)
+                ~first ~last:(last + 1))
             params
       | MConstant (_, name, _ty, value) ->
           let _ = walk_expr w value in
@@ -543,6 +549,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
       | MConcreteInstance (_, _, _, methods) ->
           List.iter
             (fun (MConcreteMethod (id, _name, params, _rt, body)) ->
+              let first = w.step + 1 in
               set_tiles ~allocators w body;
               let last = walk_stmt w body in
               flush_allocations w ~last;
@@ -550,7 +557,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
               List.iter
                 (fun (MValueParameter (param, _)) ->
                   place w ("param " ^ ident_string param ^ "@" ^ name)
-                    ~first:1 ~last:(last + 1))
+                    ~first ~last:(last + 1))
                 params)
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
@@ -2171,6 +2178,27 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
         v_machine_profile = None;
         v_host_profile = None }
   in
+  let explicit_env_value var =
+    match Sys.getenv_opt var with
+    | Some value when String.trim value <> "" -> Some (String.trim value)
+    | _ -> None
+  in
+  let explicit_env_error =
+    let check var =
+      match explicit_env_value var with
+      | None -> None
+      | Some value -> (
+          match resolve_profile_value ~label:var value with
+          | Ok _ -> None
+          | Error why -> Some (var, why))
+    in
+    match resolved_module_sku with
+    | Ok (Some _) -> check "AUSTRAL_HW_HOST"
+    | _ -> (
+        match check "AUSTRAL_HW_MACHINE" with
+        | Some _ as error -> error
+        | None -> check "AUSTRAL_HW_HOST")
+  in
   match conflict with
   | Some declared ->
       unadmitted "E6001"
@@ -2218,6 +2246,12 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
         (Printf.sprintf
            "this module's `Liquid_Hw_Requires` contract names function `%s`, \
             which the module does not define" fn)
+  | None when Option.is_some explicit_env_error ->
+      let (var, why) = Option.get explicit_env_error in
+      unadmitted "E6001"
+        (Printf.sprintf
+           "`%s` is set but could not be used as a hardware profile: %s"
+           var why)
   | None ->
     (* UL5's producer hook: `AUSTRAL_REFINEMENT_ROWS` names the file the rows go
        to, `AUSTRAL_COMPILER_ARENA` the host's declared ceiling. Both are build
@@ -2263,8 +2297,8 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
     (* An explicit SKU or environment value wins. When neither is given, the
        bridge's compiled-in default profile is what the gate checked against,
        so the verdict and ledger name that profile and its digest instead of
-       leaving provenance blank. The OCaml-side fold still runs only for an
-       explicit machine profile, matching its declared-capacity contract. *)
+       leaving provenance blank. The OCaml-side fold and unknown-loop/indirect
+       refusals run against that same effective profile. *)
     let machine_explicit =
       match module_machine with
       | Some _ as evidence -> evidence
@@ -2290,7 +2324,7 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
       | None -> None
     in
     let plan = plan_json ~lane mono in
-    let machine_json = Option.map (fun p -> p.pe_json) machine_explicit in
+    let machine_json = Option.map (fun p -> p.pe_json) machine_profile in
     let host_json = Option.map (fun p -> p.pe_json) host_profile in
     let extra_refusals =
       precheck_refusals ~plan ~mono ~machine_json ~host_json

@@ -1057,15 +1057,15 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         single(
-            "branch-through-a-copy-after-an-sme2-multi-vector-store-clears-the-spill",
+            "branch-through-a-copy-after-an-sme2-multi-vector-store-keeps-the-spill",
             "aarch64",
             // mov x5, x21; str x5, [sp, #16]; st1d {z0.d-z3.d}, pn8, [x0];
             // ldr x9, [sp, #16]; br x9
-            // (the store may alias the tracked spill slot, so the slot drops)
+            // (the store's address is unknown, so it may miss the tracked slot)
             &[BTI_C, 0xAA15_03E5, 0xF900_0BE5, 0xA060_E000, 0xF940_0BE9, 0xD61F_0120],
             vec![],
             vec![],
-            Expect::Admit,
+            Expect::Refuse("copied from x21"),
         ),
         single(
             "branch-through-a-copy-after-a-za-array-vector-move",
@@ -1934,8 +1934,9 @@ fn fixtures() -> Vec<Fixture> {
             Expect::Refuse("copied from x21"),
         ),
         // The same shape with one arm overwriting x5 before the join: the
-        // paths disagree, so the branch stays admitted (the merge keeps only
-        // what every path proves). `cbz x0, +8` = `0xb4000040`.
+        // one path copies x21 and the other overwrites x5, so the arm that
+        // still holds x21 reaches the branch and the cell is refused.
+        // `cbz x0, +8` = `0xb4000040`.
         single(
             "branch-through-a-copy-on-one-path-only",
             "aarch64",
@@ -1943,7 +1944,7 @@ fn fixtures() -> Vec<Fixture> {
             &[BTI_C, 0xAA15_03E5, 0xB400_0040, 0xAA00_03E5, 0xD61F_00A0],
             vec![],
             vec![],
-            Expect::Admit,
+            Expect::Refuse("copied from x21"),
         ),
         // A spill is the other way a copied value outlives the register it
         // was copied into: the pass tracks the `sp`-relative slots a `str`
