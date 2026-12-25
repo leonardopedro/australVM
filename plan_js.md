@@ -43,9 +43,17 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     initialised directly from one), `switch`/`case`/`default` with fallthrough,
     `break` inside `switch`, and `return` inside a switch case (an envelope
     lets a return bypass the code after the switch), `return`, expression
-    statements, `export` declarations, empty statements. Function declarations
-    hoist to the start of their block/function/program scope and are ordered by
-    direct call dependency; calls before a declaration work.
+    statements, `export` declarations, empty statements. A function declaration
+    referenced before its declaration position hoists to the start of its
+    block/function/program scope and is ordered by direct call dependency (calls
+    before a declaration work; a lifted function pulls in function declarations
+    it references so the mutual-recursion check still fires). A function used
+    from its declaration position onward stays in place, so its body captures
+    earlier `let`/`const` bindings in the same scope (for example
+    `let x = 2; function f() { return x * 2; } f()` works). A function whose
+    body writes an earlier outer binding keeps the lifted lowering (the write
+    becomes a local binding there), preserving the existing captured-mutation
+    behavior.
   - expressions: null/bool/number/string literals, untagged template literals,
     identifiers, parenthesized, arrow/function expressions, calls,
     `dnx.effect(...)`, conditional `?:`, arithmetic/comparison/equality/logical/
@@ -53,7 +61,9 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     `??` (nullish coalescing over the shared null/undefined value),
     unary `-`/`+`/`!`/`~`/`typeof`/`void`, update expressions as statements
     (`x++`, `--x`), simple/compound identifier assignments and short-circuit
-    logical assignments (`||=`, `&&=`, `??=`) as statements,
+    logical assignments (`||=`, `&&=`, `??=`) as statements, and chained
+    simple assignment statements (`a = b = 3` lowers the inner assignment and
+    binds the outer variable to its new value),
     object/array literals (including array spread, object spread and computed
     object keys; getters and setters are refused, array holes read as the shared
     null/undefined value), static member access, computed member access (literal
@@ -288,9 +298,20 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     keys and ignores new keys, and array mutators (`push`, `pop`, `shift`,
     `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`) fail on a
     frozen array (`pop`/`shift`/`push`/`unshift`/`splice` also on a sealed one);
-    hidden marker keys (`\u{0}js_array`, `\u{0}js_spread`, `\u{0}js_frozen`,
-    `\u{0}js_sealed`) are filtered from `Object.keys`/`values`/`entries`,
-    `getOwnPropertyNames`, JSON output and object spreads;
+    `Object.defineProperty`/`Object.defineProperties` (data descriptors with
+    `value` and `enumerable`; a non-enumerable key is stored in the hidden
+    `\u{0}js_non_enum` list and skipped by `Object.keys`/`values`/`entries`,
+    JSON output and object spreads but included by `getOwnPropertyNames`;
+    accessor descriptors are refused), `Object.getOwnPropertyDescriptor` (returns
+    `value`/`writable`/`enumerable`/`configurable`), `Object.preventExtensions`
+    / `Object.isExtensible` (hidden `\u{0}js_non_ext` marker; new keys are
+    ignored on a non-extensible object), `Object.create(null)` (empty object;
+    prototype objects are refused), and `valueOf` (returns the receiver for
+    primitives, arrays and objects); a statement `Object.defineProperty(o, ...)`
+    or `Object.defineProperties(o, ...)` rebinds the target variable like
+    `freeze`/`seal`; hidden marker keys (`\u{0}js_array`, `\u{0}js_spread`,
+    `\u{0}js_frozen`, `\u{0}js_sealed`, `\u{0}js_non_enum`, `\u{0}js_non_ext`)
+    are filtered from key listings, JSON output and object spreads;
     `JSON.stringify` (1 to 3 arguments: value, optional replacer (null or a
     non-array value with no effect; an array filters object keys and orders
     them by the array's string/number entries, duplicates ignored; a function
@@ -548,11 +569,23 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   matched Node on 49 after adding `Object.freeze`/`seal`/`isFrozen`/`isSealed`
   (with statement rebinding and mutation guards), ignoring a `null`/`undefined`
   `JSON.parse` second argument, and inlining single-use primitive-call bindings
-  inside loop bodies. The remaining differences are the expected error-text
-  difference on a frozen `push` (both error), regexp literals, `findLast`,
-  `Object.defineProperty`, shared null/undefined `JSON.stringify(undefined)`,
-  `Math.random`, spread call arguments, and loops whose condition reads a
-  field length or whose body has a mutating `if`/`switch`. Remaining measured differences: `fib(10)` and multi-argument/recursive or
+  inside loop bodies; a later pass that added `Object.defineProperty` brings
+  the same probe to 51. The remaining ten differences are the expected
+  error-text difference on a frozen `push` (both error), three
+  `Object.getPrototypeOf` cases (unimplemented), regexp literals, `findLast`,
+  the shared null/undefined `JSON.stringify(undefined)` and
+  `JSON.stringify(fn)` output, `Math.random`, and spread call arguments. A follow-up 47-case
+  probe for nested `for…of`, `break`/`continue`, `Object.defineProperty`/
+  `defineProperties`/`getOwnPropertyDescriptor`/`preventExtensions`/
+  `isExtensible`/`create`, `valueOf`, prototypes, labels, assignment chains,
+  rest parameters, closure capture and shared/mutual recursion matched Node on
+  33 after adding the data-descriptor statics, `Object.create(null)`, `valueOf`,
+  in-place lowering for non-hoisted function declarations with closure capture,
+  and chained assignment statements. The remaining 14 differences are expected
+  refusals or unsupported constructs: nested `for…of` over a variable (unknown
+  length), `break`/`continue` in loops, labels, rest parameters, object methods
+  and accessors, `Object.create` with a prototype, `Object.getPrototypeOf`,
+  and mutual recursion. Remaining measured differences: `fib(10)` and multi-argument/recursive or
   repeated switch calls in one expression hit `LO path depth exceeded (>384)`;
   nested loops and loops with a mutating `if` hang; loops with a mutating
   `switch` hang; `break` in loops and `continue` are refused; update
