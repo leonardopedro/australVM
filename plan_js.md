@@ -95,7 +95,12 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     internal loop-state and call bindings stay as `let`. Only nested `App` calls
     in strict operand positions are hoisted as `$callN` bindings; `FieldAccess`,
     `Index` and `UnaryOp` are no longer hoisted, so loops can read object fields
-    and array elements.
+    and array elements. A post-hoist `inline_fix_prim_calls` pass inlines a
+    single-use `$callN` binding inside a `Fix` body when its head is a
+    primitive call (`__jsprim_*`, any curried arity), because the reducer keeps
+    that primitive redex alive inside the cyclic net; user and recursive calls
+    stay hoisted. This makes primitive and method calls inside loops terminate
+    (for example `for (const c of 'abc') s += c.charCodeAt(0)`).
 - `src/runtime.rs` — `JsRuntime`: build the prelude (`nil`, `cons`), elaborate
   with the JS prim table, force WHNF, read back as `NixEvalResult` (same type
   as Nix/Python results). `compile_js_to_ast` is the compiler-level entry
@@ -273,7 +278,19 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     enumerable properties left to right into a new record; array targets keep
     the array marker and `length`, extending with shared-null holes when an
     index passes the old length; null/primitive sources are ignored; the target
-    value is not mutated in place);
+    value is not mutated in place); `Object.freeze`/`Object.seal` (mark the
+    object or array with a hidden attribute; `Object.freeze(o)`/`Object.seal(o)`
+    as a statement rebinds the variable to the marked value, and an expression
+    form returns the marked copy), `Object.isFrozen`/`Object.isSealed` (true for
+    marked objects, and arrays inherit both markers respectively; primitives
+    are true; null/undefined is a runtime error); on a frozen object property
+    writes and `delete` are ignored, a sealed object allows writes to existing
+    keys and ignores new keys, and array mutators (`push`, `pop`, `shift`,
+    `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`) fail on a
+    frozen array (`pop`/`shift`/`push`/`unshift`/`splice` also on a sealed one);
+    hidden marker keys (`\u{0}js_array`, `\u{0}js_spread`, `\u{0}js_frozen`,
+    `\u{0}js_sealed`) are filtered from `Object.keys`/`values`/`entries`,
+    `getOwnPropertyNames`, JSON output and object spreads;
     `JSON.stringify` (1 to 3 arguments: value, optional replacer (null or a
     non-array value with no effect; an array filters object keys and orders
     them by the array's string/number entries, duplicates ignored; a function
@@ -281,7 +298,8 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
     without space and two-space/string indented JSON with newlines when space
     is set) and `JSON.parse` (recursive
     JSON parser over strings, numbers, booleans, null, arrays as attrset
-    arrays, and objects; invalid JSON is a runtime error).
+    arrays, and objects; a second argument of `null`/`undefined` is ignored like
+    JS, a function reviver is refused; invalid JSON is a runtime error).
   - String methods: `toString`, `toUpperCase`, `toLowerCase`, `trim`,
     `trimStart`/`trimLeft`, `trimEnd`/`trimRight`, `charAt`, `charCodeAt`,
     `codePointAt`, `at`, `indexOf`, `lastIndexOf`, `includes`, `startsWith`,
@@ -509,10 +527,11 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   on 26; after adding `Array(...)`, `Object.getOwnPropertyNames`, array-target
   `Object.assign` and statement-level `copyWithin`, all 26 supported cases
   match. The other 15 are documented refusals or unsupported constructs:
-  `Object.freeze`/`seal`/`isFrozen`/`isSealed`, `Object.getPrototypeOf`,
+  `Object.getPrototypeOf`,
   `flatMap`, `match`, `normalize`, `reduceRight`, `findLast`, regexp literals,
-  `JSON.parse` reviver, and clean method refusals for
-  `toLocaleLowerCase`/`isWellFormed`/`toWellFormed`. Method calls that name a
+  `JSON.parse` reviver (null/undefined now accepted), and clean method refusals for
+  `toLocaleLowerCase`/`isWellFormed`/`toWellFormed`; `Object.freeze`/`seal`/
+  `isFrozen`/`isSealed` were added in a later pass. Method calls that name a
   known unsupported JS method now fail at lowering with a `method ... is not
   supported` message instead of reaching the runtime and failing with a net
   readback error. A 76-case probe for `typeof`, string/array/number/JSON/object
@@ -523,7 +542,17 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   `break` in a loop, and a refused captured-variable mutation. A follow-up
   37-case probe for those two features plus `in` matched Node on 34; the three
   differences are the shared null/undefined `typeof` caveat and two `in` error
-  texts where both sides error. Remaining measured differences: `fib(10)` and multi-argument/recursive or
+  texts where both sides error. A 61-case probe for `Object.freeze`/`seal`/
+  `isFrozen`/`isSealed`, a `null` reviver, prototypes, number statics, strings,
+  arrays, `Object` statics, JSON, `Math` and a `for…of` loop with a method call
+  matched Node on 49 after adding `Object.freeze`/`seal`/`isFrozen`/`isSealed`
+  (with statement rebinding and mutation guards), ignoring a `null`/`undefined`
+  `JSON.parse` second argument, and inlining single-use primitive-call bindings
+  inside loop bodies. The remaining differences are the expected error-text
+  difference on a frozen `push` (both error), regexp literals, `findLast`,
+  `Object.defineProperty`, shared null/undefined `JSON.stringify(undefined)`,
+  `Math.random`, spread call arguments, and loops whose condition reads a
+  field length or whose body has a mutating `if`/`switch`. Remaining measured differences: `fib(10)` and multi-argument/recursive or
   repeated switch calls in one expression hit `LO path depth exceeded (>384)`;
   nested loops and loops with a mutating `if` hang; loops with a mutating
   `switch` hang; `break` in loops and `continue` are refused; update

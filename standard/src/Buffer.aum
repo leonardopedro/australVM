@@ -5,6 +5,7 @@
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 --
 pragma Unsafe_Module;
+pragma Liquid_Hw_Relaxed;
 
 import Austral.Memory (
     Address,
