@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# extended.md EX7d control: root-only transitive delegation chains for host
+# cap-std verbs and explicit callback export allowlists.
+#
+# Static pins hold always. The real `modhost authorize` path is exercised when
+# a built modhost binary is present; without it the script exits 2 (explained
+# gap), never a silent pass.
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+fail=0
+pass() { echo "[pass] EX7d: $1"; }
+bad()  { echo "[FAIL] EX7d: $1"; fail=1; }
+gap()  { echo "[gap] EX7d: $1"; exit 2; }
+
+# 1. Static wiring pins.
+if python3 - "$repo_root" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+required = {
+    "safestos/cranelift/src/auth.rs": [
+        "au_cap_", "rs_cap_", "cap_call_allowed", "callback_allowed",
+        "check_exported_callbacks", "delegation", "allow_callbacks", "EPERM",
+    ],
+    "safestos/cranelift/src/module.rs": ["check_exported_callbacks"],
+    "safestos/pkg/avm-manifest/src/grants.rs": [
+        "DelegationChain", "CallbackAllowlist", "is_callback_symbol",
+    ],
+    "safestos/cranelift/tests/ex7d.rs": [
+        "a_root_needs_its_own_grant_for_a_host_cap_verb",
+        "a_transitive_cap_verb_requires_an_explicit_root_declared_chain",
+        "callback_exports_require_an_explicit_allowlist",
+    ],
+}
+bad = []
+for rel, needles in required.items():
+    p = root / rel
+    if not p.exists():
+        bad.append(f"{rel}: missing")
+        continue
+    text = p.read_text(errors="replace")
+    for n in needles:
+        if n not in text:
+            bad.append(f"{rel}: missing {n!r}")
+# module.rs must enforce callbacks in both cold load and hot swap.
+mod = (root / "safestos/cranelift/src/module.rs").read_text(errors="replace")
+if mod.count("check_exported_callbacks") < 2:
+    bad.append("module.rs: callback admission is wired in fewer than both load paths")
+if bad:
+    print("[FAIL] EX7d: " + "; ".join(bad))
+    sys.exit(1)
+print("[pass] EX7d: delegation and callback allowlist are wired in auth, module, and avm-manifest")
+PY
+then :; else fail=1; fi
+
+# 2. Real authorize path through modhost when built.
+modhost=""
+for candidate in safestos/cranelift/target/release/modhost safestos/cranelift/target/debug/modhost; do
+  if [ -x "$candidate" ]; then modhost="$candidate"; break; fi
+done
+if [ -z "$modhost" ]; then
+  gap "built modhost is absent; run make bridge to exercise the real authorize path"
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+expect_decision() {
+  local what="$1" want="$2" manifest="$3" principal="$4" symbol="$5"
+  local out rc
+  out="$("$modhost" authorize "$manifest" "$principal" "$symbol" 2>&1)"
+  rc=$?
+  if [ "$want" = allow ] && [ "$rc" -eq 0 ]; then
+    pass "$what (ALLOW)"
+  elif [ "$want" = deny ] && [ "$rc" -ne 0 ]; then
+    if printf '%s' "$out" | grep -q "UK-4001 CallDenied"; then
+      pass "$what (denied)"
+    else
+      bad "$what was denied without UK-4001: $out"
+    fi
+  else
+    bad "$what: expected $want, got exit $rc: $out"
+  fi
+}
+
+cat > "$tmp/no-delegation.toml" <<'EOF'
+[module]
+name = "root"
+
+[grants]
+kernel = ["rs_cap_read"]
+EOF
+
+cat > "$tmp/delegated.toml" <<'EOF'
+[module]
+name = "root"
+
+[grants]
+kernel = ["rs_cap_read"]
+allow_callbacks = ["cb_progress"]
+
+[[grants.delegation]]
+via = ["lib_a", "dep"]
+caps = ["rs_cap_read"]
+EOF
+
+cat > "$tmp/malformed.toml" <<'EOF'
+[module]
+name = "root"
+
+[grants]
+kernel = ["rs_cap_read"]
+
+[[grants.delegation]]
+via = []
+caps = ["rs_cap_read"]
+EOF
+
+expect_decision "a root with the cap verb is allowed" allow \
+  "$tmp/no-delegation.toml" root rs_cap_read
+expect_decision "a transitive dependency without a chain is refused" deny \
+  "$tmp/no-delegation.toml" dep rs_cap_read
+expect_decision "an ungranted host cap verb is refused even for the root" deny \
+  "$tmp/no-delegation.toml" root rs_cap_write
+expect_decision "a chain ending at the caller allows the listed verb" allow \
+  "$tmp/delegated.toml" dep rs_cap_read
+expect_decision "a chain does not authorize an intermediate hop" deny \
+  "$tmp/delegated.toml" lib_a rs_cap_read
+expect_decision "a chain does not lend an unlisted verb" deny \
+  "$tmp/delegated.toml" dep rs_cap_write
+
+if ! "$modhost" authorize "$tmp/malformed.toml" root rs_cap_read >/dev/null 2>&1; then
+  pass "an empty delegation chain is refused at manifest parse"
+else
+  bad "an empty delegation chain was accepted"
+fi
+
+if [ "$fail" -ne 0 ]; then exit 1; fi
+echo "[ok] EX7d: root-only cap delegation and callback allowlists hold"

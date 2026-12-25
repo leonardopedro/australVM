@@ -1,0 +1,7 @@
+; EX7a: audited environment-variable inventory and framed/tagged cache keys.
+; Reads the compiler sources directly so an unlisted env read fails the test.
+(tests
+ (names EnvDriftTest)
+ (modules EnvDriftTest)
+ (libraries austral_lib austral_liquid austral_core ounit2 str)
+ (deps (glob_files ../../lib/*.ml) (glob_files ../../lib/liquid/*.ml)))

@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""check-refusal-reachability — EX7c vacuous-pass guard.
+
+Pre-registers the refusal codes EX6/EX4 rely on and requires each one to be
+both *produced* by an implementation file and *exercised* by at least one test
+source. A deleted check (the code gone from lib/) or a deleted test (the code
+gone from test/) makes the reachability assertion fail instead of passing
+vacuously. `--selftest` mutates those two sides and requires the refusal.
+
+Exit codes: 0 ok, 1 a required code is unreachable, 2 usage/tool error.
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+AVM = pathlib.Path(__file__).resolve().parent.parent
+
+REQUIRED = [
+    "E6001", "E6009", "E6010", "E6027", "E6028",
+    "E6041", "E6042", "E6047", "E6048", "E6049", "E6050", "E6051", "E6052",
+]
+
+IMPL_FILES = [
+    AVM / "lib" / "HardwareBoundsGate.ml",
+    AVM / "lib" / "CertifiedRewrite.ml",
+    # E6009/E6010 are produced by the Rust placement gate and returned in the
+    # verdict JSON the OCaml gate reads.
+    AVM / "safestos" / "cranelift" / "src" / "hardware_gate.rs",
+    # E6009/E6010 are produced by the sibling probability kernel's profile
+    # checks; without that checkout the guard is an explained gap (exit 2).
+    AVM.parent / "unfer" / "prob_kernel" / "src" / "hwprofile.rs",
+]
+
+
+class Unreachable(Exception):
+    """A required refusal code has no live check or no test."""
+
+
+def audit(impl_texts: list[str], test_text: str) -> None:
+    impl = "\n".join(impl_texts)
+    missing_impl = [c for c in REQUIRED if f'"{c}"' not in impl]
+    missing_test = [c for c in REQUIRED if c not in test_text]
+    if missing_impl:
+        raise Unreachable(
+            "refusal code(s) with no live check in lib/: " + ", ".join(missing_impl))
+    if missing_test:
+        raise Unreachable(
+            "refusal code(s) never exercised by a test: " + ", ".join(missing_test))
+
+
+def read_tests() -> str:
+    files = sorted((AVM / "test").rglob("*.ml"))
+    return "\n".join(p.read_text() for p in files)
+
+
+def selftest() -> int:
+    impl = "\n".join(f'"{c}"' for c in REQUIRED)
+    tests = "\n".join(REQUIRED)
+    cases = {
+        "a live check deleted": ([impl.replace('"E6009"', "")], tests),
+        "a test deleted": ([impl], tests.replace("E6010", "")),
+        "an entirely absent implementation": ([""], tests),
+    }
+    refused = 0
+    for what, (impl_texts, test_text) in cases.items():
+        try:
+            audit(impl_texts, test_text)
+            print(f"[FAIL] selftest: the guard accepted {what}")
+        except Unreachable:
+            refused += 1
+    if refused != len(cases):
+        print(f"[FAIL] selftest: {refused}/{len(cases)} bad case(s) refused")
+        return 1
+    audit([impl], tests)
+    print(f"[ok] selftest: {refused}/{len(cases)} vacuous-pass case(s) refused")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) > 1 and argv[1] == "selftest":
+        return selftest()
+    if len(argv) > 1:
+        print(f"usage: {argv[0]} [selftest]", file=sys.stderr)
+        return 2
+    try:
+        missing = [p for p in IMPL_FILES if not p.exists()]
+        if missing:
+            print("[gap] refusal reachability: source tree lacks "
+                  + ", ".join(str(p) for p in missing), file=sys.stderr)
+            return 2
+        audit([p.read_text() for p in IMPL_FILES], read_tests())
+    except Unreachable as why:
+        print(f"[FAIL] refusal reachability: {why}")
+        return 1
+    print(f"[ok] refusal reachability: {len(REQUIRED)}/{len(REQUIRED)} codes "
+          "have a live check and a test")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

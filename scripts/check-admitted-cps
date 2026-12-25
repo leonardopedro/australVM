@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# extended.md EX7b control: CPS lowering requires the abstract AdmittedModule.t
+# token, the production tree mints it only in Admission.ml, and a caller that
+# emits CPS without a token is rejected by OCaml's typechecker.
+#
+# Exit 0: both the static checks and the real typechecker control hold.
+# Exit 1: a check failed.
+# Exit 2: the built library or the OCaml toolchain is absent (explained gap).
+set -uo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+fail=0
+pass() { echo "[pass] EX7b: $1"; }
+bad()  { echo "[FAIL] EX7b: $1"; fail=1; }
+gap()  { echo "[gap] EX7b: $1"; exit 2; }
+
+# 1. Production mint sites: only lib/Admission.ml may call AdmittedModule.mint.
+#    Tests under test/ may mint an explicit token to exercise the lowering.
+if python3 - "$repo_root" <<'PY'
+import pathlib, sys
+root = pathlib.Path(sys.argv[1])
+bad = []
+for p in sorted((root / "lib").rglob("*.ml")) + sorted((root / "bin").rglob("*.ml")):
+    if p.name == "Admission.ml":
+        continue
+    text = p.read_text(errors="replace")
+    if "AdmittedModule.mint" in text:
+        bad.append(str(p.relative_to(root)))
+if bad:
+    print("[FAIL] EX7b: production code mints AdmittedModule outside lib/Admission.ml: " + ", ".join(bad))
+    sys.exit(1)
+print("[pass] EX7b: only lib/Admission.ml mints AdmittedModule.t in lib/ and bin/")
+PY
+then :; else fail=1; fi
+
+# 2. Both CPS entry points take the token as a required labeled argument.
+for fn in compile_module_cps compile_and_save; do
+  if grep -qE "^let ${fn} ~\(admitted: AdmittedModule\.t\)" lib/Compiler_cps.ml; then
+    pass "$fn requires ~admitted:AdmittedModule.t"
+  else
+    bad "$fn does not require ~admitted:AdmittedModule.t"
+  fi
+done
+
+# 3. Caller controls through the real OCaml typechecker against the built cmi.
+OBJS_CP=""
+for d in _build/default/lib/.austral_cps_gen.objs/byte \
+         _build/default/lib/.austral_core.objs/byte \
+         _build/default/lib/.austral_lib.objs/byte \
+         _build/default/lib/.austral_rust_bridge.objs/byte; do
+  if [ -d "$d" ]; then
+    OBJS_CP="${OBJS_CP:+$OBJS_CP }-I $d"
+  fi
+done
+if [ -z "$OBJS_CP" ] || [ ! -f _build/default/lib/.austral_cps_gen.objs/byte/compiler_cps.cmi ]; then
+  gap "built OCaml library cmi files are absent; run make all first"
+fi
+if ! command -v ocamlfind >/dev/null 2>&1; then
+  gap "ocamlfind is not on PATH"
+fi
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# The positive control uses only the real modules and a minted token.
+cat > "$tmp/good.ml" <<'EOF'
+let good (mono : Compiler_cps.Mt.mono_module) =
+  let _ = Compiler_cps.compile_module_cps
+      ~admitted:(AdmittedModule.mint ~name:"EX7b" ~pragmas:[]) mono in
+  ()
+EOF
+if # shellcheck disable=SC2086
+  ocamlfind ocamlc $OBJS_CP -c "$tmp/good.ml" >"$tmp/good.log" 2>&1; then
+  pass "a caller with a minted AdmittedModule.t token typechecks"
+else
+  bad "a caller with a token failed to typecheck: $(tr '\n' ' ' < "$tmp/good.log")"
+fi
+
+# The negative control omits the token and destructures the result, which is
+# how every real CPS caller uses the return value. It must be rejected.
+cat > "$tmp/bad.ml" <<'EOF'
+let bad (mono : Compiler_cps.Mt.mono_module) =
+  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  funcs
+EOF
+if # shellcheck disable=SC2086
+  ocamlfind ocamlc $OBJS_CP -c "$tmp/bad.ml" >"$tmp/bad.log" 2>&1; then
+  bad "a caller without an AdmittedModule.t token typechecked"
+else
+  if grep -qE "admitted:AdmittedModule\.t|partial|expected of type 'a \\* 'b" "$tmp/bad.log"; then
+    pass "a caller without a token is rejected by the typechecker"
+  else
+    bad "caller without token failed for an unexpected reason: $(tr '\n' ' ' < "$tmp/bad.log")"
+  fi
+fi
+
+if [ "$fail" -ne 0 ]; then
+  exit 1
+fi
+echo "[ok] EX7b: CPS lowering requires a minted admission token"

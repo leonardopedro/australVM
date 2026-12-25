@@ -1,0 +1,6 @@
+; EX7c: seeded, shrinkable differential oracle comparing EX6 static byte bounds
+; with real arena high-water marks measured through the bridge.
+(tests
+ (names HwBoundsDiffTest)
+ (modules HwBoundsDiffTest)
+ (libraries austral_lib austral_core austral_liquid ounit2 unix str))
