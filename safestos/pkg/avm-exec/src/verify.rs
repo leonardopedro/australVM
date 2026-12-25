@@ -1448,18 +1448,11 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     state.regs[31] = old_provenance.or(source);
                 }
             } else {
-                // A zero immediate is the identity copy the later ADD/SUB
-                // immediate decode also names; a nonzero immediate keeps no
-                // provenance, but a frame-derived base still names an offset.
-                let copy = if delta == 0 {
-                    if named_register(base as u32).is_some() {
-                        Some((base, at))
-                    } else {
-                        state.regs[base]
-                    }
-                } else {
-                    None
-                };
+                // An immediate adjustment of a named register or of a copy
+                // still names an address derived from that register, so the
+                // origin survives the adjustment; a frame-derived base still
+                // names an offset.
+                let copy = provenance_from(&state, base, at);
                 let (frame, affine) = if base == 31 {
                     (Some(delta), false)
                 } else if let Some(offset) = state.frames[base] {
@@ -1509,15 +1502,24 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             }
             if dst == 31 {
                 state.regs[31] = old_sp.or(base_source).or(index_source);
+            } else {
+                // An addition or subtraction involving a named register or a
+                // copy keeps the destination derived from that address, so a
+                // branch or store through it is refused like the copy itself.
+                state.regs[dst] = base_source.or(index_source);
             }
         }
         Some(Effect::FrameAffine { dst, base }) => {
             let derived = base == 31
                 || state.frames[base].is_some()
                 || state.affine & (1u32 << base) != 0;
+            let provenance = provenance_from(&state, base, at);
             clear_write(&mut state, dst);
-            if dst != 31 && derived {
-                state.affine |= 1u32 << dst;
+            if dst != 31 {
+                state.regs[dst] = provenance;
+                if derived {
+                    state.affine |= 1u32 << dst;
+                }
             }
         }
         Some(Effect::Writes { dst }) => {
@@ -4917,22 +4919,20 @@ mod tests {
         }
     }
 
-    /// Words that only look like a copy are not one: a nonzero immediate, a
-    /// negation (`sub x5, xzr, x21`), an `and`/`orr` with a different second
-    /// register, a nonzero shift of a nonzero source, an `orn` that computes
-    /// all ones, an `and` with a zero source that computes zero, a `csel`
-    /// with different sources, a conditional select that computes a different
-    /// value (`csinc`/`csinv`), a zero-producing `eor`/`bic`, and a move of
-    /// the zero register itself all leave the destination without a named
-    /// origin, so the branch stays admitted.
+    /// Words that only look like a copy are not one: an `and`/`orr` with a
+    /// different second register, a nonzero shift of a nonzero source, an
+    /// `orn` that computes all ones, an `and` with a zero source that computes
+    /// zero, a `csel` with different sources, a conditional select that
+    /// computes a different value (`csinc`/`csinv`), a zero-producing
+    /// `eor`/`bic`, and a move of the zero register itself all leave the
+    /// destination without a named origin, so the branch stays admitted.
+    /// Adjustments (`add`/`sub`) are kept as derived provenance and tested
+    /// separately in `an_arithmetic_adjustment_keeps_the_named_origin`.
     #[test]
     fn a_non_copy_arithmetic_is_not_read_as_a_copy() {
         for word in [
-            0x9100_06A5u32, // add x5, x21, #1
-            0xCB15_03E5,    // sub x5, xzr, x21 (neg)
-            0xAA00_02A5,    // orr x5, x21, x0
+            0xAA00_02A5u32, // orr x5, x21, x0
             0xAA1F_03E5,    // mov x5, xzr
-            0x8B15_07E5,    // add x5, xzr, x21, lsl #1
             0xCA15_07E5,    // eor x5, xzr, x21, lsl #1
             0xAA15_07E5,    // orr x5, xzr, x21, lsl #1
             0xAA3F_02A5,    // orn x5, x21, xzr (all ones)
@@ -4967,6 +4967,143 @@ mod tests {
             );
             verify_cell(&cell(&doc), &VerifyOptions::default())
                 .unwrap_or_else(|error| panic!("{word:#010x}: {error}"));
+        }
+    }
+
+    /// An adjustment of a named register or of a copy keeps the address
+    /// derived from that named register, so it cannot launder a copy: an
+    /// immediate `add`/`sub`, a register-offset or negation `add`/`sub`, an
+    /// SVE address add, a tagged add and an in-place SVE increment all keep
+    /// the origin, and a branch or store through the result is refused like
+    /// the copy itself. An adjustment of an untracked register stays admitted.
+    #[test]
+    fn an_arithmetic_adjustment_keeps_the_named_origin() {
+        let refused_cases: [(&str, Vec<u32>, &str); 17] = [
+            (
+                "add x5, x21, #1; br x5",
+                vec![BTI_C, 0x9100_06A5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "sub x5, xzr, x21; br x5",
+                vec![BTI_C, 0xCB15_03E5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "add x5, xzr, x21, lsl #1; br x5",
+                vec![BTI_C, 0x8B15_07E5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; add x5, x5, #16; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x9100_40A5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; sub x5, x5, #8; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0xD100_20A5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; add x6, x5, x0; br x6",
+                vec![BTI_C, 0xAA15_03E5, 0x8B00_00A6, 0xD61F_00C0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x18; add x5, x5, #4; str x5, [x0]",
+                vec![BTI_C, 0xAA12_03E5, 0x9100_10A5, 0xF900_0005],
+                "copied from x18",
+            ),
+            (
+                "mov x5, x21; addvl x6, x5, #1; br x6",
+                vec![BTI_C, 0xAA15_03E5, 0x0425_5026, 0xD61F_00C0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; addvl x5, x5, #1; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0425_5025, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "addg x5, x21, #16, #2; br x5",
+                vec![BTI_C, 0x9181_0AA5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; incb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0430_E3E5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; decb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0430_E7E5, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; sqincb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0421_F105, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; sqdecb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0421_F905, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; uqincb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0420_F405, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; uqdecb x5; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0x0420_FC05, 0xD61F_00A0],
+                "copied from x21",
+            ),
+            (
+                "mov x5, x21; stg x0, [x5], #16; br x5",
+                vec![BTI_C, 0xAA15_03E5, 0xD920_14A0, 0xD61F_00A0],
+                "copied from x21",
+            ),
+        ];
+        for (label, words, needle) in refused_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            let refused = verify_cell(&cell(&doc), &VerifyOptions::default())
+                .expect_err(&format!("{label}: an adjusted copy must stay refused"));
+            assert!(
+                refused.contains(needle),
+                "{label}: the refusal must name the origin: {refused}"
+            );
+        }
+        let admitted_cases: [(&str, Vec<u32>); 2] = [
+            (
+                "add x5, x0, #1; br x5",
+                vec![BTI_C, 0x9100_0405, 0xD61F_00A0],
+            ),
+            (
+                "addvl x6, x0, #1; br x6",
+                vec![BTI_C, 0x0420_5026, 0xD61F_00C0],
+            ),
+        ];
+        for (label, words) in admitted_cases {
+            let doc = avce(
+                "aarch64",
+                vec![AvceFn {
+                    name: "main".to_string(),
+                    body: padded_body(&words),
+                    relocs: Vec::new(),
+                }],
+                vec![],
+            );
+            verify_cell(&cell(&doc), &VerifyOptions::default())
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
         }
     }
 
@@ -10086,10 +10223,12 @@ mod tests {
     /// `stlp`), a
     /// data-processing (1 source) form, a min/max immediate (CSSC) form or a
     /// checked pointer add/subtract (`addpt`/`subpt`) between `mov x5, x21`
-    /// and `br x5` does not launder the copy. A load that writes the copy itself, or a write-back,
-    /// exclusive
-    /// status or atomic destination that overwrites the copy's register, still
-    /// ends it.
+    /// and `br x5` does not launder the copy. A load that writes the copy
+    /// itself, an exclusive status or atomic destination that overwrites the
+    /// copy's register, or another write that clears it still ends it; a
+    /// write-back that recomputes the copy by an adjustment (such as `stg`'s
+    /// post-index) keeps the derived origin and is tested in
+    /// `an_arithmetic_adjustment_keeps_the_named_origin`.
     #[test]
     fn a_copy_survives_an_unrelated_load_or_store() {
         for word in [
@@ -10407,7 +10546,6 @@ mod tests {
             0xF940_0005,    // ldr x5, [x0]: writes the copy's register
             0xF840_84A6,    // ldr x6, [x5], #8: write-back overwrites x5
             0xF840_8CA6,    // ldr x6, [x5, #8]! (pre-index overwrites x5)
-            0xD920_14A0,    // stg x0, [x5], #16: post-index overwrites x5
             0xD9E0_2CA0,    // stz2g x0, [x5, #32]! (pre-index overwrites x5)
             0xD960_0005,    // ldg x5, [x0]: writes the copy's register
             0xD9E0_0005,    // ldgm x5, [x0]: writes the copy's register
@@ -10461,12 +10599,6 @@ mod tests {
             0xACC1_04A0,    // ldp q0, q1, [x5], #32: base counted as written
             0xAD81_04A0,    // stp q0, q1, [x5, #32]!: base counted as written
             0x0420_E3E5,    // cntb x5: writes the copy's register
-            0x0430_E3E5,    // incb x5
-            0x0430_E7E5,    // decb x5
-            0x0421_F105,    // sqincb x5, w5, vl8, mul #2
-            0x0421_F905,    // sqdecb x5, w5, vl8, mul #2
-            0x0420_F405,    // uqincb w5, pow2
-            0x0420_FC05,    // uqdecb w5, pow2
             0x252C_8805,    // incp x5, p0.b
             0x252D_8805,    // decp x5, p0.b
             0x2520_8025,    // cntp x5, p0, p1.b
@@ -10505,7 +10637,9 @@ mod tests {
                 vec![],
             );
             verify_cell(&cell(&doc), &VerifyOptions::default())
-                .expect("a word that overwrites the copied register ends the copy");
+                .unwrap_or_else(|error| {
+                    panic!("{word:#010x}: a word that overwrites the copied register ends the copy: {error}")
+                });
         }
     }
 

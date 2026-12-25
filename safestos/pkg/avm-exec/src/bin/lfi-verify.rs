@@ -644,11 +644,12 @@ fn fixtures() -> Vec<Fixture> {
         single(
             "branch-through-a-copy-after-a-writeback-memory-tag-store",
             "aarch64",
-            // mov x5, x21; stg x0, [x5], #16; br x5 (write-back overwrites x5)
+            // mov x5, x21; stg x0, [x5], #16; br x5 (the write-back recomputes
+            // x5 = x21 + 16, so the copy stays derived from x21)
             &[BTI_C, 0xAA15_03E5, 0xD920_14A0, 0xD61F_00A0],
             vec![],
             vec![],
-            Expect::Admit,
+            Expect::Refuse("copied from x21"),
         ),
         single(
             "branch-through-a-copy-after-a-memory-tag-load",

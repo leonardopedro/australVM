@@ -435,9 +435,13 @@ disassemble() {
                 }
                 if (mem_store || mem_pair_store) {
                     for (s in spill) delete spill[s]
+                    # stg/st2g write back base + immediate, so a copy in the
+                    # base stays derived from its origin (the scan keeps it in
+                    # AdjustFrame); the zeroing stzg/stz2g forms clear the base
+                    # copy like any other store.
                     if (base != "" && (mem_pair_store || writeback)) {
                         if (base == "sp") { for (s in spill) delete spill[s] }
-                        else delete copy[base]
+                        else if (m != "stg" && m != "st2g") delete copy[base]
                     }
                 } else {
                     dest = $(k + 1); sub(/,/, "", dest)

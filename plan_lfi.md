@@ -567,7 +567,7 @@ The paragraphs above are a log. What is left splits by what it needs:
 | host | L4: decode the tagged add/subtract forms (`addg`/`subg`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the tag arithmetic forms (`subp`/`subps`/`irg`/`gmi`) in the copy pass | done in this revision (§L4) |
 | host | L4: decode the signed load forms (`ldrsb`/`ldrsh`/`ldrsw`, unscaled, pre/post-index, unprivileged and register offset) in the copy pass | done in this revision (§L4) |
-| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-21: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores, direct spills, 32- and 64-bit atomic read-modify-write/compare-and-swap, `ldapur`, ordered-pair and block loads, authenticated loads, 32- and 64-bit unprivileged `ldtr` and non-temporal pair `ldnp` loads, zero-register destinations, identity `sp` writes, non-write-back 32-bit pair loads, narrow and write-back loads through an affine frame-derived base refused on tracked slots, unaligned tracked slots kept through overlap checks on every load form, shared provenance kept across branch joins with differing frame offsets becoming affine, narrow loads that overlap a tracked slot attributed through `LoadFrame`/`LoadNarrowPairFrame`/`LoadTruncatedWriteback` including narrow atomic, exclusive, ordered and acquire forms, narrow stores and non-zeroing memory-tag stores that leave tracked slots live, frame-derived bases at unknown offsets refused on tracked slots, and SIMD/FP scalar/pair/unprivileged and structure loads refused on tracked slots with slot-limited stores, unknown-address stores that keep the tracked slots, scalar integer-to-FP conversions (`scvtf`/`ucvtf`) refused at the move, bitfield copies (`ubfx`/`sxtw` low-32 extracts and `bfm` inserts/identities) keeping their provenance and frame slots, constant compare-and-branch edges on a zero-register immediate operand, flag-setting `adds`/`subs` immediate keeping their frame base, guarded-stack `gcspushm`/`gcsss1`/`gcsstr`/`gcssttr` stores of a named register refused at the store, FEAT_MOPS memory copies that may touch a tracked slot refused at the copy, zero-immediate zero-tag `addg`/`subg` treated as copies, unproven `sp` writes refused while a tracked slot is live, checked pointer `addpt`/`subpt` and `maddpt`/`msubpt` copies or frame bases kept when a zero register or zero-valued register is the offset/multiplicand, SVE/SME/ZT0 loads through a tracked base refused while a tracked slot is live and ZT0 stores decoded to clear only the covered range, conditional atomic stores (`stxr`/`stlxr`/`stxp`/`stlxp`/`cas`/`casp`) keeping tracked slots because a failed check leaves the old bytes, a return join that keeps a frame offset only when both sides prove it, a named pointer written into `sp` keeping its provenance across known and unknown `sp` updates (`mov sp, x21`, `add sp, x21, #imm`, register-offset extended adds, masked logical writes, `addg`/`addvl` writes to `sp`), guarded-stack memory stores (`gcsstr`/`gcssttr`) decoded as writing no general register and keeping the tracked slots and live copies, a normal branch join that keeps a copy or spill fact either path proves instead of intersecting it away, and tagged pointer arithmetic (`addg`/`subg`, `irg`, `gmi`, `subp`/`subps`) keeping its frame derivation or provenance or becoming affine instead of dropping it, SVE address arithmetic (`addvl`/`addpl`/`addsvl`/`addspl`) with a nonzero immediate keeping a frame-derived base affine, and the SVE scalar increment/decrement families (`incb`-`incd`, `decb`-`decd`, `sqinc*`/`sqdec*`/`uqinc*`/`uqdec*`) keeping a frame-derived destination affine); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
+| host | L4: the general memory gap ("Not claimed") | partly narrowed (2026-12-21: `sp`-derived bases, 64-bit pair/pre-post-index, zero-register-offset and exclusive/ordered/acquire loads, frame-base/pair stores, direct spills, 32- and 64-bit atomic read-modify-write/compare-and-swap, `ldapur`, ordered-pair and block loads, authenticated loads, 32- and 64-bit unprivileged `ldtr` and non-temporal pair `ldnp` loads, zero-register destinations, identity `sp` writes, non-write-back 32-bit pair loads, narrow and write-back loads through an affine frame-derived base refused on tracked slots, unaligned tracked slots kept through overlap checks on every load form, shared provenance kept across branch joins with differing frame offsets becoming affine, narrow loads that overlap a tracked slot attributed through `LoadFrame`/`LoadNarrowPairFrame`/`LoadTruncatedWriteback` including narrow atomic, exclusive, ordered and acquire forms, narrow stores and non-zeroing memory-tag stores that leave tracked slots live, frame-derived bases at unknown offsets refused on tracked slots, and SIMD/FP scalar/pair/unprivileged and structure loads refused on tracked slots with slot-limited stores, unknown-address stores that keep the tracked slots, scalar integer-to-FP conversions (`scvtf`/`ucvtf`) refused at the move, bitfield copies (`ubfx`/`sxtw` low-32 extracts and `bfm` inserts/identities) keeping their provenance and frame slots, constant compare-and-branch edges on a zero-register immediate operand, flag-setting `adds`/`subs` immediate keeping their frame base, guarded-stack `gcspushm`/`gcsss1`/`gcsstr`/`gcssttr` stores of a named register refused at the store, FEAT_MOPS memory copies that may touch a tracked slot refused at the copy, zero-immediate zero-tag `addg`/`subg` treated as copies, unproven `sp` writes refused while a tracked slot is live, checked pointer `addpt`/`subpt` and `maddpt`/`msubpt` copies or frame bases kept when a zero register or zero-valued register is the offset/multiplicand, SVE/SME/ZT0 loads through a tracked base refused while a tracked slot is live and ZT0 stores decoded to clear only the covered range, conditional atomic stores (`stxr`/`stlxr`/`stxp`/`stlxp`/`cas`/`casp`) keeping tracked slots because a failed check leaves the old bytes, a return join that keeps a frame offset only when both sides prove it, a named pointer written into `sp` keeping its provenance across known and unknown `sp` updates (`mov sp, x21`, `add sp, x21, #imm`, register-offset extended adds, masked logical writes, `addg`/`addvl` writes to `sp`), guarded-stack memory stores (`gcsstr`/`gcssttr`) decoded as writing no general register and keeping the tracked slots and live copies, a normal branch join that keeps a copy or spill fact either path proves instead of intersecting it away, and tagged pointer arithmetic (`addg`/`subg`, `irg`, `gmi`, `subp`/`subps`) keeping its frame derivation or provenance or becoming affine instead of dropping it, SVE address arithmetic (`addvl`/`addpl`/`addsvl`/`addspl`) with a nonzero immediate keeping a frame-derived base affine, and the SVE scalar increment/decrement families (`incb`-`incd`, `decb`-`decd`, `sqinc*`/`sqdec*`/`uqinc*`/`uqdec*`) keeping a frame-derived destination affine, and arithmetic adjustments (`add`/`sub` immediate, register and extended-register forms, SVE address arithmetic, SVE scalar increments, tagged adds and write-backs) keeping a named register's origin on a copy so a branch or store through the result is refused); the arbitrary-address case is still open and needs a full memory model or a cell-format feature (§L4 Blocked), not a decode patch |
 | host | L7: a real cell binds the host capability verb (`CapRead.aum`) | done (commit `3fa968ddf`, recorded under §L7) |
 | host | L10 stage C renderer; L11 applying a module's tick commands | host repository's work; not claimed here |
 | device | L11: memory and idle CPU per tier (`modhost host --ticks N` on a device) | gap; paused until a device session is wanted |
@@ -3527,11 +3527,37 @@ Done (elevated, 2026-12-05):
   --selftest` → **211 case(s) held (56 admitted, 155 refused)** (no selftest
   fixture changed). The shape pin adds the new test name and the
   `sve_scalar_increment` classification.
+  Arithmetic that adjusts a named register or its copy now keeps the derived
+  origin. `add`/`sub` with a nonzero immediate or register operand, the
+  extended-register and SVE address forms, the SVE scalar increments and the
+  tagged `addg`/`subg`/`subp`/`subps`/`irg`/`gmi` forms were decoded as plain
+  writes or copies, so a branch or store through the result was admitted:
+  `bti c; mov x5, x21; add x5, x5, #16; br x5`, `bti c; add x5, x21, #1;
+  br x5`, `bti c; mov x5, x21; add x6, x5, x0; br x6`, `bti c; mov x5, x18;
+  add x5, x5, #4; str x5, [x0]` and `bti c; mov x5, x21; stg x0, [x5], #16;
+  br x5` (and the same shapes through `addvl`, `incb`, `addg`/`subg`,
+  `subp`/`subps`, and the SVE scalar saturating increments) were admitted.
+  `AdjustFrame` now keeps `provenance_from` of its base for every immediate,
+  not only the zero immediate; `AdjustFrameByRegister` keeps the base or index
+  provenance; and `FrameAffine` keeps the base provenance, so a destination
+  derived from x18/x21 by an adjustment is refused by the branch, store,
+  vector-move and ZT0 checks like the copy itself. Measured: `cargo test
+  --offline -p avm-exec --lib` → **172 passed, 5 failed** (the five failures
+  are the hermetic runner/builder/loader tests that fail in this environment
+  with `/bin/sh: not found` inside the sandbox; `verify::` alone is **97
+  passed, 0 failed**, with the new case
+  `an_arithmetic_adjustment_keeps_the_named_origin` holding seventeen refused
+  cases and two admitted controls), and `./target/debug/lfi-verify --selftest`
+  → **211 case(s) held (55 admitted, 156 refused)** (the existing
+  `branch-through-a-copy-after-a-writeback-memory-tag-store` fixture now
+  expects refusal; no fixture added or removed). The shape pin adds the new
+  test name and the provenance lines.
   **What still stays the general
-  gap:** an address computed by arithmetic the pass does not follow (a nonzero
-  register offset through an arbitrary base, an arbitrary base, or a value
-  loaded from the cell's own data) can still name a slot or a branch target
-  without attribution; closing that needs the full memory model or cell-format
+  gap:** an address computed by arithmetic the pass does not follow (a logical
+  or multiply operation on a copied named register, a nonzero register offset
+  through an arbitrary base, an arbitrary base, or a value loaded from the
+  cell's own data) can still name a slot or a branch target without
+  attribution; closing that needs the full memory model or cell-format
   guarantee named below.
 Blocked:
 - **HARD STOP RULE (2026-12-19):** Exotic ARMv8.5–v9.4 opcode-by-opcode
@@ -3636,8 +3662,12 @@ Blocked:
   zero-register destinations or an identity `sp` write no longer drop the
   tracked slots, non-write-back 32-bit pair loads keep the base and tracked
   slots, frame-derived bases at unknown offsets are refused when a tracked
-  slot exists, and narrow stores clear only their own byte range;
-  addresses computed in any other way remain the stated gap.
+  slot exists, and narrow stores clear only their own byte range; arithmetic
+  that adjusts a copied named register (`add`/`sub` immediate, register and
+  extended-register forms, SVE address arithmetic, SVE scalar increments,
+  tagged adds and write-backs) keeps the origin since 2026-12-25, so a branch
+  or store through the result is refused; addresses computed in any other way
+  remain the stated gap.
 
 ### L5 — LFI register/ABI adaptation (started)
 **Decision (2026-12-03): neither A nor B as stated — use Cranelift's own
