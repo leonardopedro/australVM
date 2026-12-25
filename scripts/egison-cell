@@ -269,9 +269,15 @@ export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release${LD_LIBRAR
 
 # LFI-4003 admission requires the `bti c` pad on AArch64; ask cps2cell for it.
 AVM_LFI_BTI=${AVM_LFI_BTI:-1}
-# Reserve x21 (L5) so register allocation never spills a general pointer into it;
-# the cell verifier treats x21 as the pinned sandbox-base register.
-AVM_LFI_PINNED_REG=${AVM_LFI_PINNED_REG:-1}
+# Reserve x21 (L5) on AArch64 so register allocation never spills a general
+# pointer into it; the cell verifier treats x21 as the pinned sandbox-base
+# register. On another target the bridge refuses the setting (x21 does not
+# exist), so leave it off there.
+case "$(uname -m)" in
+  aarch64|arm64) AVM_LFI_PINNED_REG_DEFAULT=1 ;;
+  *) AVM_LFI_PINNED_REG_DEFAULT=0 ;;
+esac
+AVM_LFI_PINNED_REG=${AVM_LFI_PINNED_REG:-$AVM_LFI_PINNED_REG_DEFAULT}
 # cps2cell has no region flag; the bridge reads the arena from these env vars.
 # The image executor installs host allocations, not a fixed arena, so the
 # clamp is calibrated to admit the process address space; select_spectre_guard
@@ -592,9 +598,10 @@ PY
 import sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
-# Flip one byte in the cell body; the ML-DSA-65 signature covers every
-# preceding byte, so the loader must refuse the tampered cell.
-data[len(data) // 2] ^= 0x01
+# The final byte is inside the ML-DSA-65 signature trailer: flipping it keeps
+# the cell structure parseable, so the loader must refuse it by signature
+# verification rather than a parse error.
+data[-1] ^= 0x01
 open(path, "wb").write(data)
 PY
   local tampered_out tampered_rc

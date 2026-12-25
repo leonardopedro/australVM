@@ -543,6 +543,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
       | MConcreteInstance (_, _, _, methods) ->
           List.iter
             (fun (MConcreteMethod (id, _name, params, _rt, body)) ->
+              let first = bump w in
               set_tiles ~allocators w body;
               let last = walk_stmt w body in
               flush_allocations w ~last;
@@ -550,7 +551,7 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
               List.iter
                 (fun (MValueParameter (param, _)) ->
                   place w ("param " ^ ident_string param ^ "@" ^ name)
-                    ~first:1 ~last:(last + 1))
+                    ~first:first ~last:(last + 1))
                 params)
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _

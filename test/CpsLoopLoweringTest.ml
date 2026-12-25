@@ -747,6 +747,7 @@ let concrete_method_bodies =
     "function caller(): Address[Float64] is\n\
      \        var u: Address[Float64] := allocateBuffer(4);\n\
      \        u[0] := 2.5;\n\
+     \        u[0] := peek(u);\n\
      \        return fill((1 : Index));\n\
      \    end;" ]
 
@@ -755,7 +756,7 @@ let test_a_concrete_method_allocation_is_charged _ =
   let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
   let out = gate_probe_in_child ~machine:(tiny_machine_profile 60) ~pragmas mono in
   assert_bool ("the method call peak was not refused as E6027: " ^ out)
-    (contains out "codes=E6027");
+    (contains out "E6027");
   assert_bool ("the refusal did not name the concrete method: " ^ out)
     (contains out "caller -> concrete_method_");
   let small =

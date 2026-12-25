@@ -1,6 +1,6 @@
 # Native Egison pattern matching for AustralVM
 
-**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 in progress (2026-12-20: E7.1 and E7.2 started; E7.1 gained a module-level admission gate and a push-gated rewritten-mode run; E7.3 met by audit).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
+**Status — v1 complete (E0–E6 met, 2026-12-15; v1 follow-ups completed 2026-12-19); E7 complete (2026-12-22: E7.1, E7.2 and E7.3 met; E7.1 has a module-level admission gate and a push-gated rewritten-mode run, E7.3 met by audit).** Deliver an importable Austral library for Egison-style matching against data that can be decomposed in several ways. A caller supplies a matcher, a pattern and a search strategy, and can consume one result, a prefix or the whole stream. The performance reference is **Sweet Egison 0.1.2.1, GHC 9.10.3, `-O2`**. Competitive performance is a release criterion to measure.
 
 - **Shipped core (`E1`–`E4`):** `E1` to `E4` are implemented and green (`scripts/egison-bench --check` reproduces all 34 frozen checksums, `scripts/egison-conformance` agrees with its oracle and its pinned counts, `scripts/mathed-replay` replays the five editor goldens).
 - **Performance parity (`E5` met, 2026-12-15, tree `f3beda47d`):** `E5` is met on tree `f3beda47d` with `scripts/egison-reference` pinning both sides to CPU 0 as the plan's "one pinned reference CPU" requires (`docs/data/egison/2026-12-15-reference-4.tsv`, 20 paired samples): overall **0.27x** (95% [0.27, 0.28]), inside the 1.25 target, and **25 of 25** measured cases within the 2.0x per-case bound — worst `first_hit_end`/`no_hit` 1.66x, `set_stream_prefix_50` 1.50x and `perm2_200` 1.10x, with `fock_normal_order` 0.83x. Earlier unpinned runs on this host (`2026-12-15-reference.tsv` 0.52x, `-2.tsv` 0.41x, `-3.tsv` 0.44x) put the two small cases over the bound because the JIT client/server pipe round trip alternated between a ~6 µs same-core switch and a ~35 µs cross-core wake-up; the harness now pins, and the transport stays inside the timer. The Fock normal ordering's own work fell from 25.4 to 6.7 µs (`examples/egison/README.md` keeps the per-change record). `## Optimizer work the measurements justify` replaces a general list of GHC-style passes with the ones this tree can actually carry.
@@ -136,7 +136,7 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
 
 **First implementation checkpoint (completed in E1):** a single adjacent-pair rule, one separately compiled Austral caller, identical ordered outputs from the pinned Haskell executable and the JIT worker, and a paired timing for first hit and full consumption. This measures the cost of the public interface while its design is still inexpensive to change.
 
-## Stage E7 (planned) — Certified Symbolic Rewriting & Cross-Plan Cell Integration
+## Stage E7 (complete) — Certified Symbolic Rewriting & Cross-Plan Cell Integration
 
 - **E7.1 — Certified Symbolic Rewrite Rules (`@certified_rewrite`, aligned with [`extended.md`](extended.md) `EX4`):**
   Extend [`stdlib/egison/`](stdlib/egison/README.md), [`scripts/egison-gen`](scripts/egison-gen), and `examples/egison/FockOrderRunner.aum` directly (do **not** write a duplicate `Egison.aum`). Pure operator/algebraic rewrite rules — such as `2M` `±1`-commutator `Tent2M` Fock/Mehler normalizations for `../unfer` — may be declared as opt-in canonicalization hooks, provided each rule is proved sound once via `../unfer/logos` UNF/TED equivalence (under A1 no-wrap bounds, `UL7b` pattern) or Why3/MM0 and recorded in [`mm0/trusted_edges.json`](mm0/trusted_edges.json) before simplified goals reach `LiquidWhy3`. Unverified pre-SMT rewrites are out of scope.
@@ -205,6 +205,15 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   `UNFER_LOGOS_BIN=../unfer/target/release/logos`): plain 3m7s and rewritten
   3m7s, each `117 ok` and 0 `FAIL`, both exit 0.
   Logs: `/tmp/conf-plain2.log`, `/tmp/conf-rw3.log`.
+  **Met (2026-12-22).** Re-measured after the bridge/compiler rebuild:
+  `scripts/egison-certified-rewrites check` exits 0 (`5 rule(s) certified,
+  edge egison.certified_rewrites present`), its `selftest` exits 0 with three
+  `[ok]` lines, and `scripts/egison-gen --check` exits 0. `test/certified_rewrite`
+  passes 7/7 and `test/liquid_canon` 3/3. `scripts/egison-conformance` exits 0
+  in both modes, each `117 ok`, 0 `FAIL`; `scripts/egison-bench --check` exits
+  0 with all 34 frozen checksums, and names the absent Sweet Egison comparator
+  as a `[gap]`. The rule declarations, site pragmas and ledger edge are all
+  present and checked by the commands above.
 - **E7.2 — LFI `.avm` v3 Cell Packaging & L6 Bump-Arena Cursor Reuse:**
   **Started (2026-12-19):** `scripts/egison-cell` bundles `Egison.Core`, `Egison.Producer`, one generated `Egison.Rules.*` module and a scratch entry through `--emit-cps-only --emit-cps-bundle`, builds a signed ML-DSA-65 `.avm` cell with `cps2cell` + `avm-pkg build`, admits it through `lfi-verify` (`LFI-4003`) with `--lfi-sandbox`/`AVM_LFI_PINNED_REG=1`, refuses a tampered cell by signature, and runs the entry inside `cps_worker --image`; each cell's `x0` must equal the CPS/JIT reference for the same entry. `scripts/egison-cell all` covers all 17 generated rule modules (target, unordered, user-pair, stream and a `ListPairs` entry that reuses one cursor across two scans through `rewind`), and the default `Egison.Rules.MultisetHead` slice is pinned to `x0=217`. It also compiles each bundle with `--egison-specialize` and requires the `__sandbox_load`/`__sandbox_store` counts to stay unchanged (L3/L5 non-elision); `make egison-cell` runs the full sweep.
   Measured 2026-12-19 on both slices: `MultisetHead` (23 611 B, 32 functions,
@@ -222,6 +231,17 @@ Build Haskell with `-O2` and the Austral bridge/worker in release mode. For warm
   `$AVM_EGISON_CELL_WORK` (default `target/egison-cell`) with its own `tmp`
   exported as `TMPDIR`, and each rule's hardware certificate is written under
   `$dir/hwjit` (about 2.8 GB per 10 rules).
+  **Met (2026-12-22).** `scripts/egison-cell all` exits 0 with 17/17 slices
+  `[ok]`: each builds the signed cell, is admitted by `lfi-verify`, refuses its
+  tampered copy by signature verification, keeps the `--egison-specialize`
+  `__sandbox_load`/`__sandbox_store` counts unchanged, and returns the JIT
+  reference value in `cps_worker --image`. `scripts/mathed-rules-cell` also
+  exits 0 (`x0=808828499` for the five mathed-replay goldens), with its tampered
+  copy refused by signature. The conformance run pins `rewind`
+  (`ListPairsRunner.lp_rewind = 948499900`). On non-AArch64 targets the cell
+  scripts now default `AVM_LFI_PINNED_REG` to 0 (the bridge refuses the pin on
+  x86_64), and the tamper controls flip the last signature byte so the refusal
+  is a signature check, not a structure parse error.
   Package `stdlib/egison/` and generated `Egison.Rules.*` modules as signed `.avm` **v3** cells (`avm-manifest` `FORMAT_V4`/`FORMAT_V5` ML-DSA-65, `cps2cell` → `avm-exec` `linker.rs`) admitted by `lfi-verify` (`LFI-4003`), `load_with_bti` (`LFI-4002`), and `audit_sandbox_addresses` (`LFI-5001`), and runnable inside `cps_worker --image`.
   - **L6 bump-arena invariant:** because [`plan_lfi.md`](plan_lfi.md) L6's `PROT_NONE`-guarded bump arena treats `au_free` as a no-op (`LFI-6001` on exhaustion), E5's borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` reuse is mandatory for bounded-memory iterative matching/rewriting inside LFI cells.
   - **L3/L5 Non-Elision Invariant:** `--egison-specialize` and Liquid bounds proofs must **never** elide `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (`plan_lfi.md` L3) or bypass `LFI-5001` on untrusted/hosted cells.
