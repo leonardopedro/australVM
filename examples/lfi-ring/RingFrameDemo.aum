@@ -14,6 +14,7 @@
 -- slot headers. It proves the module half is the wire the host's decoder
 -- accepts, not a second format.
 pragma Unsafe_Module;
+pragma Liquid_Hw_Relaxed;
 
 import Austral.Memory (
     Address,

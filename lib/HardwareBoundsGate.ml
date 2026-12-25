@@ -102,8 +102,9 @@ type walk = {
      arena owns them until the function returns. *)
   mutable allocs: (string * int * int) list;
   (* EX6b strict mode: allocations whose byte size is not a static constant,
-     `(name, first)`. Charged by nothing today; a module that claims
-     `Liquid_Hw_Strict` refuses them instead of leaving them unbounded. *)
+     `(name, first)`. Charged by nothing today; the gate refuses them by
+     default unless a module declares `Liquid_Hw_Relaxed` or the allocation's
+     function carries an `Allocation` bound. *)
   mutable dynamic_allocs: (string * int) list;
   (* EX6b unknown callees: calls through a function pointer, `(name, first)`.
      The callee is unknown at compile time, so the cross-call fold cannot bound
@@ -113,15 +114,24 @@ type walk = {
      bounds are constants (`Some 1` outside every loop), or `None` inside a
      `while` or a non-constant `for`. An allocation in a constant-trip loop is
      charged once per iteration because the arena never frees it; an
-     allocation in an unknown-trip loop is recorded in {!loop_allocs} and
-     refused under a declared capacity (`E6051`). *)
+     allocation in an unknown-trip loop is charged at saturation and refused
+     by the separate unbounded-loop scan (`E6051`). *)
   mutable loop_mult: int option;
-  mutable loop_allocs: (string * int) list;
+  (* EX6b: the declared `Allocation` bound of the declaration being walked,
+     when it has one. A dynamic-size allocation covered by the bound is charged
+     in the placement plan at that bound, so E6009/E6010 see the bytes. *)
+  mutable dynamic_bound: int option;
   (* EX6b loop bounds: the constants bound to temps before a `for` reads them. *)
   const_temps: (string, int64) Hashtbl.t;
+  (* EX6b constant resolution: the module's `constant` initializers by name. *)
+  consts: (string, mexpr) Hashtbl.t;
+  (* EX6b union layouts: a union monomorph's widest case field count. *)
+  unions: (Id.mono_id, int) Hashtbl.t;
 }
 
-let new_walk ?(allocators = []) () =
+let new_walk ?(allocators = [])
+    ?(consts: (string, mexpr) Hashtbl.t = Hashtbl.create 4)
+    ?(unions: (Id.mono_id, int) Hashtbl.t = Hashtbl.create 4) () =
   {
     step = 0;
     nodes = 0;
@@ -136,8 +146,10 @@ let new_walk ?(allocators = []) () =
     dynamic_allocs = [];
     fptr_calls = [];
     loop_mult = Some 1;
-    loop_allocs = [];
+    dynamic_bound = None;
     const_temps = Hashtbl.create 16;
+    consts;
+    unions;
   }
 
 (* The declaration's tiles, installed before its body is walked. A tile's
@@ -145,6 +157,15 @@ let new_walk ?(allocators = []) () =
    both would charge the buffer to memory it does not occupy. `allocators` is
    the module's allocator monomorphs, so a `Memory.allocateBuffer(n)` buffer and
    the CPS lowering's own tile set agree about what stays resident. *)
+(* EX6b: the lowering promotes a recognized static tile only when sandbox
+   lowering is off (`Compiler_cps.prepare_tiles`); under `AVM_LFI_SANDBOX` or
+   `--lfi-sandbox` the allocation stays a heap block. The gate must use the
+   same decision, or it would report registers and skip charges for a buffer
+   the emitted code really allocates (including inside a `while` loop). *)
+let body_tiles ?(allocators = []) (body: mstmt) : RegTile.tile list =
+  if Compiler_cps.sandbox_lowering () then []
+  else RegTile.tiles ~allocators body
+
 let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   Hashtbl.reset w.tiles;
   Hashtbl.reset w.tile_temps;
@@ -152,9 +173,9 @@ let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   w.dynamic_allocs <- [];
   w.fptr_calls <- [];
   w.loop_mult <- Some 1;
-  w.loop_allocs <- [];
+  w.dynamic_bound <- None;
   Hashtbl.reset w.const_temps;
-  let tiles = RegTile.tiles ~allocators body in
+  let tiles = body_tiles ~allocators body in
   List.iter
     (fun (tile: RegTile.tile) ->
       Hashtbl.replace w.tiles tile.RegTile.t_name tile;
@@ -171,8 +192,8 @@ let bump (w: walk) : int =
 let place (w: walk) (name: string) ~(first: int) ~(last: int) : unit =
   w.out <- { p_name = name; p_bytes = word_bytes; p_first = first; p_last = last } :: w.out
 
-let place_param (w: walk) (MValueParameter (name, _ty)) ~(last: int) : unit =
-  place w ("param " ^ ident_string name) ~first:1 ~last:(last + 1)
+let place_param (w: walk) (MValueParameter (name, _ty)) ~(first: int) ~(last: int) : unit =
+  place w ("param " ^ ident_string name) ~first ~last:(last + 1)
 
 (* EX6 (../Vx working-set adaptation): a heap allocation with a statically
    known byte size is a placement in the host's `cpu_dram`, charged to the
@@ -189,64 +210,232 @@ let mono_ty_bytes = function
   | MonoNamedType _ | MonoReadRef _ | MonoWriteRef _ | MonoSpan _
   | MonoSpanMut _ | MonoFnPtr _ -> 0
 
-let rec const_bytes (e: mexpr) : int64 option =
+(* EX6b: a module-level `constant` is a compile-time value, so an allocation
+   sized by one (`constant CAP: Index := 4; allocateBuffer(CAP)`) is static.
+   The initializers are indexed by name; a constant may name another constant,
+   so resolution is depth-bounded and stops on any non-literal shape. *)
+let module_constants (MonoModule (_, decls) : mono_module) :
+    (string, mexpr) Hashtbl.t =
+  let consts = Hashtbl.create 16 in
+  List.iter
+    (function
+      | MConstant (_, name, _ty, value) ->
+          Hashtbl.replace consts (ident_string name) value
+      | _ -> ())
+    decls;
+  consts
+
+(* EX6b: record and union constructors lower to `__record_new`/`__union_new`,
+   which allocate the constructed value in the module arena through `au_alloc`.
+   Their byte sizes are the lowering's own: a record is `max(fields * 8, 8)`,
+   and a union is `(max_fields + 1) * 8` from its monomorph layout (16 when the
+   layout is not registered). *)
+let union_fields_of_decls (MonoModule (_, decls) : mono_module) :
+    (Id.mono_id, int) Hashtbl.t =
+  let unions = Hashtbl.create 8 in
+  List.iter
+    (function
+      | MUnionMonomorph (id, cases) ->
+          let max_fields =
+            List.fold_left
+              (fun acc (MonoCase (_, slots)) -> max acc (List.length slots))
+              0 cases
+          in
+          Hashtbl.replace unions id max_fields
+      | _ -> ())
+    decls;
+  unions
+
+let constructor_bytes ~(unions: (Id.mono_id, int) Hashtbl.t) (e: mexpr) :
+    int option =
   match e with
-  | MIntConstant text -> Int64.of_string_opt (String.trim text)
-  | MCast (inner, _) | MTypecast (inner, _) -> const_bytes inner
-  | MSizeOf ty -> Some (Int64.of_int (mono_ty_bytes ty))
-  | MNegation inner -> Option.map Int64.neg (const_bytes inner)
+  | MRecordConstructor (_, fields) -> Some (max (List.length fields * 8) 8)
+  | MUnionConstructor (MonoNamedType id, _, _) -> (
+      match Hashtbl.find_opt unions id with
+      | Some max_fields -> Some ((max_fields + 1) * 8)
+      | None -> Some 16)
+  | MUnionConstructor (_, _, _) -> Some 16
   | _ -> None
 
-(* The frontend binds an integer literal to a temporary (`MLetTmp _t207,
-   MIntConstant "0"`) before the `for` uses it, so the loop-bound reader also
-   resolves those temps from the walk's constant map. *)
-let rec const_bytes_lookup (temps: (string, int64) Hashtbl.t) (e: mexpr) :
-    int64 option =
-  match e with
-  | MLocalVar (name, _) | MTemporary (name, _) ->
-      Hashtbl.find_opt temps (ident_string name)
-  | MIntConstant text -> Int64.of_string_opt (String.trim text)
-  | MCast (inner, _) | MTypecast (inner, _) -> const_bytes_lookup temps inner
-  | MSizeOf ty -> Some (Int64.of_int (mono_ty_bytes ty))
-  | MNegation inner -> Option.map Int64.neg (const_bytes_lookup temps inner)
-  | _ -> None
+(* EX6b local constant resolution: the frontend binds an integer literal to a
+   temporary (`MLetTmp _t207, MIntConstant "0"`) before it is used, and a
+   local `let` binding gets an `MInitialAssign` whose value may be constant.
+   `temps` maps both to their known value. A mutated `var` is removed from the
+   map, and a shadowing binding hides the outer entry for its scope. *)
+(* EX6b constant arithmetic: the frontend turns `a + b`, `a - b`, `a * b`
+   and `a / b` into calls to `Austral.Pervasive`'s `trapping*` methods. A
+   constant expression over known values is still a compile-time constant, so
+   `allocateBuffer(sizeof(Float64) * 2)` or `for i from 0 to n - 1` can be
+   charged. Each operation is overflow-checked: a result that would wrap is
+   not treated as a known constant. *)
+(* Only `Austral.Pervasive`'s own trapping methods are arithmetic. A user
+   function or method with a name that merely ends in `trappingAdd` (for
+   example `faketrappingAdd`) returns what its body says, not the sum of its
+   two arguments, so it must not be folded as a constant. *)
+let const_arith_op (q: qident) : [ `Add | `Sub | `Mul | `Div ] option =
+  if
+    not
+      (equal_module_name (source_module_name q)
+         BuiltIn.pervasive_module_name)
+  then None
+  else
+    match ident_string (original_name q) with
+    | "trappingAdd" -> Some `Add
+    | "trappingSubtract" -> Some `Sub
+    | "trappingMultiply" -> Some `Mul
+    | "trappingDivide" -> Some `Div
+    | _ -> None
+
+let checked_add64 a b =
+  if (b > 0L && a > Int64.sub Int64.max_int b)
+     || (b < 0L && a < Int64.add Int64.min_int b)
+  then None
+  else Some (Int64.add a b)
+
+let checked_sub64 a b =
+  if (b < 0L && a > Int64.add Int64.max_int b)
+     || (b > 0L && a < Int64.sub Int64.min_int b)
+  then None
+  else Some (Int64.sub a b)
+
+let checked_mul64 a b =
+  if a = 0L || b = 0L then Some 0L
+  else if b = -1L then
+    if a = Int64.min_int then None else Some (Int64.neg a)
+  else if b > 0L then
+    if a > Int64.div Int64.max_int b || a < Int64.div Int64.min_int b
+    then None
+    else Some (Int64.mul a b)
+  else
+    if a < Int64.div Int64.max_int b || a > Int64.div Int64.min_int b
+    then None
+    else Some (Int64.mul a b)
+
+let checked_div64 a b =
+  if b = 0L || (a = Int64.min_int && b = -1L) then None
+  else Some (Int64.div a b)
+
+let rec const_bytes_in ?(depth = 8) (consts: (string, mexpr) Hashtbl.t)
+    (temps: (string, int64) Hashtbl.t) (e: mexpr) : int64 option =
+  if depth <= 0 then None
+  else
+    match e with
+    | MIntConstant text -> Int64.of_string_opt (String.trim text)
+    | MLocalVar (name, _) | MTemporary (name, _) ->
+        Hashtbl.find_opt temps (ident_string name)
+    | MConstVar (q, _) -> (
+        match Hashtbl.find_opt consts (ident_string (original_name q)) with
+        | Some value -> const_bytes_in ~depth:(depth - 1) consts temps value
+        | None -> None)
+    | MCast (inner, _) | MTypecast (inner, _) ->
+        const_bytes_in ~depth consts temps inner
+    | MSizeOf ty -> Some (Int64.of_int (mono_ty_bytes ty))
+    | MNegation inner ->
+        Option.map Int64.neg (const_bytes_in ~depth consts temps inner)
+    | MConcreteFuncall (_, q, [ left; right ], _)
+    | MConcreteMethodCall (_, q, [ left; right ], _) -> (
+        match const_arith_op q,
+              const_bytes_in ~depth:(depth - 1) consts temps left,
+              const_bytes_in ~depth:(depth - 1) consts temps right with
+        | Some `Add, Some a, Some b -> checked_add64 a b
+        | Some `Sub, Some a, Some b -> checked_sub64 a b
+        | Some `Mul, Some a, Some b -> checked_mul64 a b
+        | Some `Div, Some a, Some b -> checked_div64 a b
+        | _ -> None)
+    | _ -> None
+
+let hide_consts (temps: (string, int64) Hashtbl.t) (names: string list) =
+  let saved =
+    List.map (fun name -> (name, Hashtbl.find_opt temps name)) names
+  in
+  List.iter (Hashtbl.remove temps) names;
+  saved
+
+let restore_consts (temps: (string, int64) Hashtbl.t) saved =
+  List.iter
+    (fun (name, value) ->
+      match value with
+      | Some n -> Hashtbl.replace temps name n
+      | None -> Hashtbl.remove temps name)
+    saved
 
 let checked_product (a: int64) (b: int64) : int option =
-  if a <= 0L || b <= 0L || a > Int64.div Int64.max_int b then None
+  if a <= 0L || b <= 0L then None
+  else if a > Int64.div Int64.max_int b then Some max_int
   else
     let bytes = Int64.mul a b in
-    if bytes > Int64.of_int max_int then None else Some (Int64.to_int bytes)
+    if bytes > Int64.of_int max_int then Some max_int
+    else Some (Int64.to_int bytes)
+
+(* A negative constant size or count is not a zero-byte allocation: the
+   lowering passes it to `au_calloc`, so it must be charged and refused, not
+   dropped. Saturate it to the largest byte figure like an overflow. *)
+let checked_allocation_product (a: int64) (b: int64) : int option =
+  if a < 0L || b < 0L then Some max_int
+  else checked_product a b
+
+(* A one-argument allocation size (`au_realloc`'s total bytes): zero charges
+   nothing, a negative figure saturates like a negative product, and a figure
+   over OCaml's `max_int` saturates so the placement gate refuses it. *)
+let checked_allocation_bytes (b: int64) : int option =
+  if b < 0L then Some max_int
+  else if b = 0L then None
+  else if b > Int64.of_int max_int then Some max_int
+  else Some (Int64.to_int b)
 
 let checked_mul_int (a: int) (b: int) : int option =
   if a < 0 || b < 0 || (a > 0 && b > max_int / a) then None
   else Some (a * b)
 
+(* The multiplier of a loop body against its enclosing loop. An empty
+   constant range (`from 1 to 0`) executes no iteration, so its product is 0
+   even inside an unknown outer loop (whose multiplier is `None`). *)
+let loop_product (outer: int option) (iterations: int option) : int option =
+  match iterations with
+  | Some 0 -> Some 0
+  | _ -> (
+      match outer, iterations with
+      | Some mult, Some iterations -> checked_mul_int mult iterations
+      | _ -> None)
+
 (* EX6b: a `for i from A to B` loop runs `B - A + 1` times (inclusive, as the
    lowering does); two constant bounds give that count, anything else is
    unknown. A `while` loop is always unknown. *)
-let loop_iterations (temps: (string, int64) Hashtbl.t) (from_value: mexpr)
+let loop_iterations (consts: (string, mexpr) Hashtbl.t)
+    (temps: (string, int64) Hashtbl.t) (from_value: mexpr)
     (to_value: mexpr) : int option =
-  match const_bytes_lookup temps from_value, const_bytes_lookup temps to_value with
+  match const_bytes_in consts temps from_value,
+        const_bytes_in consts temps to_value with
   | Some lo, Some hi ->
       if hi < lo then Some 0
-      else if Int64.sub hi lo >= Int64.of_int (max_int - 1) then None
-      else Some (Int64.to_int (Int64.add (Int64.sub hi lo) 1L))
+      else
+        (match checked_sub64 hi lo with
+        | None -> None
+        | Some diff ->
+            if diff >= Int64.of_int (max_int - 1) then None
+            else Some (Int64.to_int diff + 1))
   | _ -> None
 
-let allocation_bytes (allocators: RegTile.allocators) (e: mexpr) : int option =
+let allocation_bytes (consts: (string, mexpr) Hashtbl.t)
+    (temps: (string, int64) Hashtbl.t) (allocators: RegTile.allocators)
+    (e: mexpr) : int option =
   match e with
   | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" -> (
-      match const_bytes size, const_bytes count with
-      | Some s, Some c -> checked_product s c
+      match const_bytes_in consts temps size, const_bytes_in consts temps count with
+      | Some s, Some c -> checked_allocation_product s c
       | _ -> None)
+  | MEmbed (_, code, [_ptr; total]) when String.trim code = "au_realloc($1, $2)" -> (
+      match const_bytes_in consts temps total with
+      | Some bytes -> checked_allocation_bytes bytes
+      | None -> None)
   | MGenericFuncall (id, [count], _rt) -> (
-      match List.assoc_opt id allocators, const_bytes count with
+      match List.assoc_opt id allocators, const_bytes_in consts temps count with
       | Some pointer_ty, Some c -> (
           match RegTile.element_of pointer_ty with
           | Some element ->
               let size = mono_ty_bytes element in
               if size <= 0 then None
-              else checked_product (Int64.of_int size) c
+              else checked_allocation_product (Int64.of_int size) c
           | None -> None)
       | _ -> None)
   | _ -> None
@@ -255,34 +444,46 @@ let allocation_bytes (allocators: RegTile.allocators) (e: mexpr) : int option =
    compile-time constant. It is the shape `allocateBuffer(count)` or
    `allocateExact((count * 3) + 16)` takes, and it cannot be charged against a
    declared capacity until the module bounds it. *)
-let allocation_is_dynamic (allocators: RegTile.allocators) (e: mexpr) : bool =
+let allocation_is_dynamic (consts: (string, mexpr) Hashtbl.t)
+    (temps: (string, int64) Hashtbl.t) (allocators: RegTile.allocators)
+    (e: mexpr) : bool =
   match e with
   | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" ->
-      Option.is_none (const_bytes size) || Option.is_none (const_bytes count)
+      Option.is_none (const_bytes_in consts temps size)
+      || Option.is_none (const_bytes_in consts temps count)
+  | MEmbed (_, code, [_ptr; total]) when String.trim code = "au_realloc($1, $2)" ->
+      Option.is_none (const_bytes_in consts temps total)
   | MGenericFuncall (id, [count], _rt) when List.mem_assoc id allocators ->
-      Option.is_none (const_bytes count)
+      Option.is_none (const_bytes_in consts temps count)
   | _ -> false
 
-let charge_allocation (w: walk) ~(name: string) ~(first: int) (e: mexpr) : unit =
-  match allocation_bytes w.allocators e with
-  | Some bytes -> (
-      match w.loop_mult with
+let charge_allocation_bytes (w: walk) ~(name: string) ~(first: int)
+    (bytes: int) : unit =
+  match w.loop_mult with
+  | None -> w.allocs <- (name, max_int, first) :: w.allocs
+  | Some mult -> (
+      match checked_mul_int bytes mult with
+      | Some 0 -> ()
+      | Some total -> w.allocs <- (name, total, first) :: w.allocs
       | None ->
-          w.loop_allocs <- (name, first) :: w.loop_allocs;
-          w.allocs <- (name, bytes, first) :: w.allocs
-      | Some mult -> (
-          match checked_mul_int bytes mult with
-          | Some 0 -> ()
-          | Some total -> w.allocs <- (name, total, first) :: w.allocs
-          | None ->
-              w.loop_allocs <- (name, first) :: w.loop_allocs;
-              w.allocs <- (name, bytes, first) :: w.allocs))
-  | None ->
-      if allocation_is_dynamic w.allocators e then begin
-        w.dynamic_allocs <- (name, first) :: w.dynamic_allocs;
-        if w.loop_mult = None then
-          w.loop_allocs <- (name, first) :: w.loop_allocs
-      end
+          (* The per-iteration byte count times the trip count overflows: the
+             total is still a known oversized figure, so saturate to the
+             largest byte count and let the placement gate refuse it (E6009)
+             instead of charging one iteration. *)
+          w.allocs <- (name, max_int, first) :: w.allocs)
+
+let charge_allocation (w: walk) ~(name: string) ~(first: int) (e: mexpr) : unit =
+  match allocation_bytes w.consts w.const_temps w.allocators e with
+  | Some bytes -> charge_allocation_bytes w ~name ~first bytes
+  | None -> (
+      match constructor_bytes ~unions:w.unions e with
+      | Some bytes -> charge_allocation_bytes w ~name ~first bytes
+      | None ->
+          if allocation_is_dynamic w.consts w.const_temps w.allocators e then begin
+            match w.dynamic_bound with
+            | Some bytes -> charge_allocation_bytes w ~name ~first bytes
+            | None -> w.dynamic_allocs <- (name, first) :: w.dynamic_allocs
+          end)
 
 let flush_allocations (w: walk) ~(last: int) : unit =
   List.iter
@@ -297,25 +498,41 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
   match s with
   | MSkip -> start
   | MLet (name, _ty, body) ->
-      let last = walk_stmt w body in
       let key = ident_string name in
+      let saved = hide_consts w.const_temps [ key ] in
+      let last = walk_stmt w body in
+      restore_consts w.const_temps saved;
       if not (Hashtbl.mem w.tiles key) then
         place w ("local " ^ key) ~first:start ~last:(last + 1);
       last
   | MDestructure (bindings, value, body) ->
       let _ = walk_expr w value in
+      let names = List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings in
+      let saved = hide_consts w.const_temps names in
       let last = walk_stmt w body in
+      restore_consts w.const_temps saved;
       List.iter
         (fun (MonoBinding { name; ty = _; rename = _ }) ->
           place w ("local " ^ ident_string name) ~first:start ~last:(last + 1))
         bindings;
       last
   | MAssign (left, right) -> max (walk_expr w left) (walk_expr w right)
-  | MAssignVar (name, value) | MInitialAssign (name, value) ->
+  | MAssignVar (name, value) ->
       let key = ident_string (original_name name) in
       if not (Hashtbl.mem w.tiles key || Hashtbl.mem w.tile_temps key) then
         charge_allocation w ~name:("alloc " ^ key) ~first:start value;
+      (* A reassigned variable is no longer a compile-time constant. *)
+      Hashtbl.remove w.const_temps key;
       walk_expr ~skip_alloc:true w value
+  | MInitialAssign (name, value) ->
+      let key = ident_string (original_name name) in
+      if not (Hashtbl.mem w.tiles key || Hashtbl.mem w.tile_temps key) then
+        charge_allocation w ~name:("alloc " ^ key) ~first:start value;
+      let last = walk_expr ~skip_alloc:true w value in
+      (match const_bytes_in w.consts w.const_temps value with
+      | Some n -> Hashtbl.replace w.const_temps key n
+      | None -> Hashtbl.remove w.const_temps key);
+      last
   | MIf (condition, then_branch, else_branch) ->
       let _ = walk_expr w condition in
       max (walk_stmt w then_branch) (walk_stmt w else_branch)
@@ -323,11 +540,17 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       let after = walk_expr w scrutinee in
       List.fold_left
         (fun acc (MTypedWhen (_, bindings, body)) ->
+          let names =
+            List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings
+          in
+          let saved = hide_consts w.const_temps names in
+          let last = walk_stmt w body in
+          restore_consts w.const_temps saved;
           List.iter
             (fun (MonoBinding { name; ty = _; rename = _ }) ->
-              place w ("case " ^ ident_string name) ~first:start ~last:(after + 1))
+              place w ("case " ^ ident_string name) ~first:start ~last:(last + 1))
             bindings;
-          max acc (walk_stmt w body))
+          max acc last)
         after whens
   | MWhile (condition, body) ->
       (* The condition is re-evaluated on every iteration, so an allocation
@@ -347,16 +570,21 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       w.loops <- start :: w.loops;
       let saved = w.loop_mult in
       w.loop_mult <-
-        (match w.loop_mult, loop_iterations w.const_temps from_value to_value with
-        | Some mult, Some iterations -> checked_mul_int mult iterations
-        | _ -> None);
+        loop_product w.loop_mult
+          (loop_iterations w.consts w.const_temps from_value to_value);
+      let index_key = ident_string index in
+      let hidden = hide_consts w.const_temps [ index_key ] in
       let last = walk_stmt w body in
+      restore_consts w.const_temps hidden;
       w.loop_mult <- saved;
-      place w ("for " ^ ident_string index) ~first:start ~last:(last + 1);
+      place w ("for " ^ index_key) ~first:start ~last:(last + 1);
       last
   | MBorrow { original = _; rename; region = _; orig_type = _; ref_type = _; body; mode = _ } ->
+      let key = ident_string rename in
+      let saved = hide_consts w.const_temps [ key ] in
       let last = walk_stmt w body in
-      place w ("borrow " ^ ident_string rename) ~first:start ~last:(last + 1);
+      restore_consts w.const_temps saved;
+      place w ("borrow " ^ key) ~first:start ~last:(last + 1);
       last
   | MBlock (first, second) ->
       let _ = walk_stmt w first in
@@ -365,7 +593,7 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
   | MReturn value -> walk_expr w value
   | MLetTmp (name, _ty, value) ->
       let key = ident_string name in
-      (match const_bytes value with
+      (match const_bytes_in w.consts w.const_temps value with
       | Some n -> Hashtbl.replace w.const_temps key n
       | None -> Hashtbl.remove w.const_temps key);
       if not (Hashtbl.mem w.seen_temps key) then begin
@@ -507,50 +735,66 @@ let rec stmt_depth (s: mstmt) : int =
    `registers` lists the static tiles the lowering keeps as CPS variables
    ({!RegTile}); an empty list is the claim "no array stays resident", which is
    what a body with no recognized tile really does. *)
-let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) : string =
+let plan_json ?(lane = "emit") ?(allocation_bounds = [])
+    (MonoModule (module_name, decls) : mono_module) : string =
   let allocators = RegTile.allocators_of_decls decls in
-  let w = new_walk ~allocators () in
+  let consts = module_constants (MonoModule (module_name, decls)) in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
+  let w = new_walk ~allocators ~consts ~unions () in
+  let set_bound name =
+    w.dynamic_bound <- List.assoc_opt name allocation_bounds
+  in
   List.iter
     (fun decl ->
       match decl with
-      | MFunction (_, _name, params, _rt, body) ->
+      | MFunction (_, name, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
+          set_bound (ident_string name);
           let last = walk_stmt w body in
           flush_allocations w ~last;
-          List.iter (fun param -> place_param w param ~last) params
+          List.iter (fun param -> place_param w param ~first ~last) params
       | MFunctionMonomorph (id, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
+          set_bound (mono_label id);
           let last = walk_stmt w body in
           flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
-              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+              place w ("param " ^ ident_string param ^ "@" ^ name) ~first ~last:(last + 1))
             params
       | MMethodMonomorph (id, params, _rt, body) ->
+          let first = w.step + 1 in
           set_tiles ~allocators w body;
+          set_bound (mono_label id);
           let last = walk_stmt w body in
           flush_allocations w ~last;
           let name = mono_label id in
           List.iter
             (fun (MValueParameter (param, _)) ->
-              place w ("param " ^ ident_string param ^ "@" ^ name) ~first:1 ~last:(last + 1))
+              place w ("param " ^ ident_string param ^ "@" ^ name) ~first ~last:(last + 1))
             params
       | MConstant (_, name, _ty, value) ->
+          set_bound "";
           let _ = walk_expr w value in
           let last = w.step in
+          flush_allocations w ~last;
           place w ("constant " ^ ident_string name) ~first:1 ~last:(last + 1)
       | MConcreteInstance (_, _, _, methods) ->
           List.iter
             (fun (MConcreteMethod (id, _name, params, _rt, body)) ->
+              let first = w.step + 1 in
               set_tiles ~allocators w body;
+              let name = concrete_method_label id in
+              set_bound name;
               let last = walk_stmt w body in
               flush_allocations w ~last;
-              let name = concrete_method_label id in
               List.iter
                 (fun (MValueParameter (param, _)) ->
                   place w ("param " ^ ident_string param ^ "@" ^ name)
-                    ~first:1 ~last:(last + 1))
+                    ~first ~last:(last + 1))
                 params)
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
@@ -596,27 +840,33 @@ let plan_json ?(lane = "emit") (MonoModule (module_name, decls) : mono_module) :
    calls compose by max, bytes held across a call compose by +), an allocating
    SCC refuses `E6028`, and a path over capacity refuses `E6027`. The host
    profile's declared `step_max`/`stack_max` are charged against the plan's own
-   `steps`/`depth` (`E6047`), and a module that declares `Liquid_Hw_Strict`
-   refuses an allocation whose byte size is not a compile-time constant
-   (`E6048`) instead of leaving it uncharged. *)
+   `steps`/`depth` (`E6047`), and an allocation whose byte size is not a
+   compile-time constant is refused (`E6048`) by default unless the module
+   declares `Liquid_Hw_Relaxed` or the allocation's function carries an
+   `Allocation` bound. *)
 
 let alignment_up bytes granule =
   if granule <= 1 then bytes
   else
     let rem = bytes mod granule in
-    if rem = 0 then bytes else bytes + (granule - rem)
+    if rem = 0 then bytes
+    else if bytes > max_int - (granule - rem) then max_int
+    else bytes + (granule - rem)
 
 (* The module's dynamic-size allocations, at every expression position (a
    binding, a return, a call argument or a nested expression). A binding is
    named `alloc <name>`; any other shape is named `dynamic allocation`.
    `scan_expr ~skip_root` avoids recording a binding's own value twice. *)
-let dynamic_allocations (MonoModule (_, decls) : mono_module) :
+let dynamic_allocations (MonoModule (module_name, decls) : mono_module) :
     (string * string) list =
   let allocators = RegTile.allocators_of_decls decls in
-  let is_dynamic = allocation_is_dynamic allocators in
-  let rec scan_expr ?(skip_root = false) acc (e: mexpr) : string list =
+  let consts = module_constants (MonoModule (module_name, decls)) in
+  let is_dynamic temps =
+    allocation_is_dynamic consts temps allocators
+  in
+  let rec scan_expr ?(skip_root = false) temps acc (e: mexpr) : string list =
     let acc =
-      if (not skip_root) && is_dynamic e then "dynamic allocation" :: acc
+      if (not skip_root) && is_dynamic temps e then "dynamic allocation" :: acc
       else acc
     in
     match e with
@@ -626,73 +876,130 @@ let dynamic_allocations (MonoModule (_, decls) : mono_module) :
     | MConcreteFuncall (_, _, args, _) | MGenericFuncall (_, args, _)
     | MConcreteMethodCall (_, _, args, _) | MGenericMethodCall (_, _, args, _)
     | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
-        List.fold_left scan_expr acc args
+        List.fold_left (scan_expr temps) acc args
     | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _)
     | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
-        scan_expr acc inner
+        scan_expr temps acc inner
     | MComparison (_, left, right) | MConjunction (left, right)
     | MDisjunction (left, right) | MArrayIndex (left, right, _)
     | MSpanIndex (left, right, _) ->
-        scan_expr (scan_expr acc left) right
+        scan_expr temps (scan_expr temps acc left) right
     | MIfExpression (condition, then_value, else_value) ->
-        scan_expr (scan_expr (scan_expr acc condition) then_value) else_value
+        scan_expr temps
+          (scan_expr temps (scan_expr temps acc condition) then_value)
+          else_value
     | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
-        List.fold_left (fun acc (_, field) -> scan_expr acc field) acc fields
-  and scan_stmt acc (s: mstmt) : string list =
+        List.fold_left
+          (fun acc (_, field) -> scan_expr temps acc field)
+          acc fields
+  and scan_stmt temps acc (s: mstmt) : string list =
     match s with
     | MSkip -> acc
-    | MLet (_, _, body) -> scan_stmt acc body
-    | MDestructure (_, value, body) ->
-        scan_stmt (scan_expr acc value) body
-    | MAssign (left, right) -> scan_expr (scan_expr acc left) right
-    | MAssignVar (name, value) | MInitialAssign (name, value) ->
+    | MLet (name, _, body) ->
+        let saved = hide_consts temps [ ident_string name ] in
+        let acc = scan_stmt temps acc body in
+        restore_consts temps saved;
+        acc
+    | MDestructure (bindings, value, body) ->
+        let acc = scan_expr temps acc value in
+        let names =
+          List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings
+        in
+        let saved = hide_consts temps names in
+        let acc = scan_stmt temps acc body in
+        restore_consts temps saved;
+        acc
+    | MAssign (left, right) -> scan_expr temps (scan_expr temps acc left) right
+    | MAssignVar (name, value) ->
         let label = "alloc " ^ ident_string (original_name name) in
-        let root_dynamic = is_dynamic value in
+        let root_dynamic = is_dynamic temps value in
         let acc = if root_dynamic then label :: acc else acc in
-        scan_expr ~skip_root:root_dynamic acc value
+        Hashtbl.remove temps (ident_string (original_name name));
+        scan_expr ~skip_root:root_dynamic temps acc value
+    | MInitialAssign (name, value) ->
+        let label = "alloc " ^ ident_string (original_name name) in
+        let root_dynamic = is_dynamic temps value in
+        let acc = if root_dynamic then label :: acc else acc in
+        let acc = scan_expr ~skip_root:root_dynamic temps acc value in
+        let key = ident_string (original_name name) in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key);
+        acc
     | MIf (condition, then_branch, else_branch) ->
-        scan_stmt (scan_stmt (scan_expr acc condition) then_branch) else_branch
+        scan_stmt temps
+          (scan_stmt temps (scan_expr temps acc condition) then_branch)
+          else_branch
     | MCase (scrutinee, whens, _) ->
         List.fold_left
-          (fun acc (MTypedWhen (_, _, branch)) -> scan_stmt acc branch)
-          (scan_expr acc scrutinee) whens
+          (fun acc (MTypedWhen (_, bindings, branch)) ->
+            let names =
+              List.map (fun (MonoBinding { name; _ }) -> ident_string name)
+                bindings
+            in
+            let saved = hide_consts temps names in
+            let acc = scan_stmt temps acc branch in
+            restore_consts temps saved;
+            acc)
+          (scan_expr temps acc scrutinee) whens
     | MWhile (condition, body) ->
-        scan_stmt (scan_expr acc condition) body
-    | MFor (_, from_value, to_value, body) ->
-        scan_stmt (scan_expr (scan_expr acc from_value) to_value) body
-    | MBorrow { body; _ } -> scan_stmt acc body
-    | MBlock (first, second) -> scan_stmt (scan_stmt acc first) second
-    | MDiscarding value | MReturn value -> scan_expr acc value
+        scan_stmt temps (scan_expr temps acc condition) body
+    | MFor (index, from_value, to_value, body) ->
+        let acc = scan_expr temps (scan_expr temps acc from_value) to_value in
+        let saved = hide_consts temps [ ident_string index ] in
+        let acc = scan_stmt temps acc body in
+        restore_consts temps saved;
+        acc
+    | MBorrow { rename; body; _ } ->
+        let saved = hide_consts temps [ ident_string rename ] in
+        let acc = scan_stmt temps acc body in
+        restore_consts temps saved;
+        acc
+    | MBlock (first, second) ->
+        scan_stmt temps (scan_stmt temps acc first) second
+    | MDiscarding value | MReturn value -> scan_expr temps acc value
     | MLetTmp (name, _ty, value) ->
         let label = "alloc " ^ ident_string name in
-        let root_dynamic = is_dynamic value in
+        let root_dynamic = is_dynamic temps value in
         let acc = if root_dynamic then label :: acc else acc in
-        scan_expr ~skip_root:root_dynamic acc value
-    | MAssignTmp (_, value) -> scan_expr acc value
+        let acc = scan_expr ~skip_root:root_dynamic temps acc value in
+        let key = ident_string name in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key);
+        acc
+    | MAssignTmp (name, value) ->
+        Hashtbl.remove temps (ident_string name);
+        scan_expr temps acc value
   in
   List.concat_map
     (fun decl ->
       match decl with
       | MFunction (_, name, _, _, body) ->
           let fn = ident_string name in
-          List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt [] body))
+          let temps = Hashtbl.create 16 in
+          List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt temps [] body))
       | MFunctionMonomorph (id, _, _, body) ->
           (* The allocator monomorphs' own bodies are the allocation primitive,
              not an allocation site in this module. *)
           if List.mem_assoc id allocators then []
           else
             let fn = mono_label id in
-            List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt [] body))
+            let temps = Hashtbl.create 16 in
+            List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt temps [] body))
       | MMethodMonomorph (id, _, _, body) ->
           let fn = mono_label id in
-          List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt [] body))
+          let temps = Hashtbl.create 16 in
+          List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt temps [] body))
       | MConstant (_, _, _, value) ->
-          List.rev_map (fun n -> ("", n)) (List.rev (scan_expr [] value))
+          List.rev_map (fun n -> ("", n))
+            (List.rev (scan_expr (Hashtbl.create 4) [] value))
       | MConcreteInstance (_, _, _, methods) ->
           List.concat_map
             (fun (MConcreteMethod (id, _, _, _, body)) ->
               let fn = concrete_method_label id in
-              List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt [] body)))
+              let temps = Hashtbl.create 16 in
+              List.rev_map (fun n -> (fn, n)) (List.rev (scan_stmt temps [] body)))
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
       | MForeignFunction _ -> [])
@@ -702,20 +1009,111 @@ let dynamic_allocations (MonoModule (_, decls) : mono_module) :
    constant. The installed arena never frees, so every iteration adds a new
    block and the working set is unbounded; the scanner names each site for the
    `E6051` refusal. *)
-let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
+let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
     (string * string) list =
   let allocators = RegTile.allocators_of_decls decls in
-  let is_alloc e =
-    allocation_bytes allocators e <> None || allocation_is_dynamic allocators e
+  let consts = module_constants (MonoModule (module_name, decls)) in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
+  let is_alloc temps e =
+    allocation_bytes consts temps allocators e <> None
+    || constructor_bytes ~unions e <> None
+    || allocation_is_dynamic consts temps allocators e
   in
-  let label_of e =
-    if allocation_is_dynamic allocators e then "dynamic allocation"
+  let label_of temps e =
+    if allocation_is_dynamic consts temps allocators e then "dynamic allocation"
     else "allocation"
+  in
+  (* A static tile is promoted to register variables by the lowering, so no
+     heap block is allocated for it inside a loop either. The names of the
+     tile's local and its allocation temporary are bound to the current
+     declaration before it is scanned, the same way the placement walk skips
+     a tile's charge. *)
+  let tile_names : (string, unit) Hashtbl.t = Hashtbl.create 8 in
+  let set_tiles body =
+    Hashtbl.reset tile_names;
+    List.iter
+      (fun (tile: RegTile.tile) ->
+        Hashtbl.replace tile_names tile.RegTile.t_name ();
+        if tile.RegTile.t_tmp <> "" then
+          Hashtbl.replace tile_names tile.RegTile.t_tmp ())
+      (body_tiles ~allocators body)
+  in
+  (* EX6b: a call to a local callee that allocates is an allocation site of
+     the caller too. The callee allocates when its body allocates directly or
+     calls another local callee that does; the arena never frees, so a call
+     inside an unknown-trip loop adds one block per iteration. *)
+  let allocating : (string, unit) Hashtbl.t = Hashtbl.create 8 in
+  let decl_names = Hashtbl.create 16 in
+  let meth_names = Hashtbl.create 8 in
+  let known = Hashtbl.create 32 in
+  let foreign_ids = Hashtbl.create 8 in
+  let call_bodies = ref [] in
+  List.iter
+    (function
+      | MFunction (id, name, _, _, body) ->
+          let label = ident_string name in
+          Hashtbl.replace decl_names id label;
+          Hashtbl.replace known label ();
+          call_bodies := (label, body) :: !call_bodies
+      | MForeignFunction (id, name, _, _, _, _) ->
+          let label = ident_string name in
+          Hashtbl.replace decl_names id label;
+          Hashtbl.replace known label ();
+          Hashtbl.replace foreign_ids id ()
+      | MFunctionMonomorph (id, _, _, body) ->
+          let label = mono_label id in
+          Hashtbl.replace known label ();
+          if not (List.mem_assoc id allocators) then
+            call_bodies := (label, body) :: !call_bodies
+      | MMethodMonomorph (id, _, _, body) ->
+          let label = mono_label id in
+          Hashtbl.replace known label ();
+          call_bodies := (label, body) :: !call_bodies
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (id, _, _, _, body)) ->
+              let label = concrete_method_label id in
+              Hashtbl.replace meth_names id label;
+              Hashtbl.replace known label ();
+              call_bodies := (label, body) :: !call_bodies)
+            methods
+      | _ -> ())
+    decls;
+  let call_bodies = List.rev !call_bodies in
+  let resolve_concrete decl_id q =
+    if Hashtbl.mem foreign_ids decl_id then None
+    else
+      match Hashtbl.find_opt decl_names decl_id with
+      | Some name -> Some name
+      | None ->
+          if equal_module_name (source_module_name q) module_name then
+            let name = ident_string (original_name q) in
+            if Hashtbl.mem known name then Some name else None
+          else None
+  in
+  let resolve_method meth_id q =
+    match Hashtbl.find_opt meth_names meth_id with
+    | Some name -> Some name
+    | None ->
+        if equal_module_name (source_module_name q) module_name then
+          let name = ident_string (original_name q) in
+          if Hashtbl.mem known name then Some name else None
+        else None
+  in
+  let callee_label e =
+    match e with
+    | MConcreteFuncall (decl_id, q, _, _) -> resolve_concrete decl_id q
+    | MConcreteMethodCall (meth_id, q, _, _) -> resolve_method meth_id q
+    | MGenericFuncall (id, _, _) | MGenericMethodCall (_, id, _, _) ->
+        let name = mono_label id in
+        if Hashtbl.mem known name then Some name else None
+    | _ -> None
   in
   let rec scan_expr ~(unknown: bool) ~(skip_root: bool)
       (temps: (string, int64) Hashtbl.t) acc (e: mexpr) : string list =
     let acc =
-      if unknown && (not skip_root) && is_alloc e then label_of e :: acc
+      if unknown && (not skip_root) && is_alloc temps e then
+        label_of temps e :: acc
       else acc
     in
     match e with
@@ -725,6 +1123,14 @@ let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
     | MConcreteFuncall (_, _, args, _) | MGenericFuncall (_, args, _)
     | MConcreteMethodCall (_, _, args, _) | MGenericMethodCall (_, _, args, _)
     | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+        let acc =
+          if unknown then
+            match callee_label e with
+            | Some name when Hashtbl.mem allocating name ->
+                ("call to " ^ name) :: acc
+            | _ -> acc
+          else acc
+        in
         List.fold_left
           (fun acc arg -> scan_expr ~unknown ~skip_root:false temps acc arg)
           acc args
@@ -751,19 +1157,44 @@ let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
       (s: mstmt) : string list =
     match s with
     | MSkip -> acc
-    | MLet (_, _, body) -> scan_stmt ~unknown temps acc body
-    | MDestructure (_, value, body) ->
-        scan_stmt ~unknown temps
-          (scan_expr ~unknown ~skip_root:false temps acc value)
-          body
+    | MLet (name, _, body) ->
+        let saved = hide_consts temps [ ident_string name ] in
+        let acc = scan_stmt ~unknown temps acc body in
+        restore_consts temps saved;
+        acc
+    | MDestructure (bindings, value, body) ->
+        let acc = scan_expr ~unknown ~skip_root:false temps acc value in
+        let names =
+          List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings
+        in
+        let saved = hide_consts temps names in
+        let acc = scan_stmt ~unknown temps acc body in
+        restore_consts temps saved;
+        acc
     | MAssign (left, right) ->
         scan_expr ~unknown ~skip_root:false temps
           (scan_expr ~unknown ~skip_root:false temps acc left) right
-    | MAssignVar (name, value) | MInitialAssign (name, value) ->
-        let root_alloc = is_alloc value in
-        let lab = "alloc " ^ ident_string (original_name name) in
+    | MAssignVar (name, value) ->
+        let key = ident_string (original_name name) in
+        let tile = Hashtbl.mem tile_names key in
+        let root_alloc = (not tile) && is_alloc temps value in
+        let lab = "alloc " ^ key in
         let acc = if unknown && root_alloc then lab :: acc else acc in
-        scan_expr ~unknown ~skip_root:root_alloc temps acc value
+        Hashtbl.remove temps key;
+        scan_expr ~unknown ~skip_root:(root_alloc || tile) temps acc value
+    | MInitialAssign (name, value) ->
+        let key = ident_string (original_name name) in
+        let tile = Hashtbl.mem tile_names key in
+        let root_alloc = (not tile) && is_alloc temps value in
+        let lab = "alloc " ^ key in
+        let acc = if unknown && root_alloc then lab :: acc else acc in
+        let acc =
+          scan_expr ~unknown ~skip_root:(root_alloc || tile) temps acc value
+        in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key);
+        acc
     | MIf (condition, then_branch, else_branch) ->
         scan_stmt ~unknown temps
           (scan_stmt ~unknown temps
@@ -772,59 +1203,106 @@ let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
           else_branch
     | MCase (scrutinee, whens, _) ->
         List.fold_left
-          (fun acc (MTypedWhen (_, _, branch)) ->
-            scan_stmt ~unknown temps acc branch)
+          (fun acc (MTypedWhen (_, bindings, branch)) ->
+            let names =
+              List.map (fun (MonoBinding { name; _ }) -> ident_string name)
+                bindings
+            in
+            let saved = hide_consts temps names in
+            let acc = scan_stmt ~unknown temps acc branch in
+            restore_consts temps saved;
+            acc)
           (scan_expr ~unknown ~skip_root:false temps acc scrutinee) whens
     | MWhile (condition, body) ->
         scan_stmt ~unknown:true temps
           (scan_expr ~unknown:true ~skip_root:false temps acc condition) body
-    | MFor (_, from_value, to_value, body) ->
+    | MFor (index, from_value, to_value, body) ->
         let acc = scan_expr ~unknown ~skip_root:false temps acc from_value in
         let acc = scan_expr ~unknown ~skip_root:false temps acc to_value in
-        let loop_unknown =
-          unknown
-          || Option.is_none (loop_iterations temps from_value to_value)
-        in
-        scan_stmt ~unknown:loop_unknown temps acc body
-    | MBorrow { body; _ } -> scan_stmt ~unknown temps acc body
+        let iterations = loop_iterations consts temps from_value to_value in
+        (* An empty constant range (`from 1 to 0`) runs no iteration, so its
+           body allocates and calls nothing, even inside an unknown loop or
+           the allocating-callee fixed point. *)
+        if iterations = Some 0 then acc
+        else
+          let loop_unknown = unknown || Option.is_none iterations in
+          let saved = hide_consts temps [ ident_string index ] in
+          let acc = scan_stmt ~unknown:loop_unknown temps acc body in
+          restore_consts temps saved;
+          acc
+    | MBorrow { rename; body; _ } ->
+        let saved = hide_consts temps [ ident_string rename ] in
+        let acc = scan_stmt ~unknown temps acc body in
+        restore_consts temps saved;
+        acc
     | MBlock (first, second) ->
         scan_stmt ~unknown temps (scan_stmt ~unknown temps acc first) second
     | MDiscarding value | MReturn value ->
         scan_expr ~unknown ~skip_root:false temps acc value
     | MLetTmp (name, _ty, value) ->
         let key = ident_string name in
-        (match const_bytes value with
-        | Some n -> Hashtbl.replace temps key n
-        | None -> Hashtbl.remove temps key);
-        let root_alloc = is_alloc value in
+        let tile = Hashtbl.mem tile_names key in
+        let root_alloc = (not tile) && is_alloc temps value in
         let lab = "alloc " ^ key in
         let acc = if unknown && root_alloc then lab :: acc else acc in
-        scan_expr ~unknown ~skip_root:root_alloc temps acc value
+        let acc =
+          scan_expr ~unknown ~skip_root:(root_alloc || tile) temps acc value
+        in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key);
+        acc
     | MAssignTmp (name, value) ->
         Hashtbl.remove temps (ident_string name);
         scan_expr ~unknown ~skip_root:false temps acc value
   in
+  let scan_sites ~unknown body =
+    set_tiles body;
+    let temps = Hashtbl.create 16 in
+    List.rev (scan_stmt ~unknown temps [] body)
+  in
+  (* Fixed point: a callee that allocates itself or calls one that does is an
+     allocating callee. *)
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun (label, body) ->
+        if
+          (not (Hashtbl.mem allocating label))
+          && scan_sites ~unknown:true body <> []
+        then begin
+          Hashtbl.replace allocating label ();
+          changed := true
+        end)
+      call_bodies
+  done;
   List.concat_map
     (fun decl ->
       match decl with
       | MFunction (_, name, _, _, body) ->
+          set_tiles body;
           let fn = ident_string name in
           let temps = Hashtbl.create 16 in
           List.rev_map (fun n -> (fn, n))
             (List.rev (scan_stmt ~unknown:false temps [] body))
       | MFunctionMonomorph (id, _, _, body) ->
           if List.mem_assoc id allocators then []
-          else
+          else begin
+            set_tiles body;
             let fn = mono_label id in
             let temps = Hashtbl.create 16 in
             List.rev_map (fun n -> (fn, n))
               (List.rev (scan_stmt ~unknown:false temps [] body))
+          end
       | MMethodMonomorph (id, _, _, body) ->
+          set_tiles body;
           let fn = mono_label id in
           let temps = Hashtbl.create 16 in
           List.rev_map (fun n -> (fn, n))
             (List.rev (scan_stmt ~unknown:false temps [] body))
       | MConstant (_, _, _, value) ->
+          Hashtbl.reset tile_names;
           List.rev_map (fun n -> ("", n))
             (List.rev
                (scan_expr ~unknown:false ~skip_root:false
@@ -832,6 +1310,7 @@ let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
       | MConcreteInstance (_, _, _, methods) ->
           List.concat_map
             (fun (MConcreteMethod (id, _, _, _, body)) ->
+              set_tiles body;
               let fn = concrete_method_label id in
               let temps = Hashtbl.create 16 in
               List.rev_map (fun n -> (fn, n))
@@ -843,10 +1322,11 @@ let unbounded_loop_allocations (MonoModule (_, decls) : mono_module) :
 
 (* EX6b unknown callees: the calls through a function pointer in this module,
    each paired with the function that makes the call. *)
-let indirect_calls (MonoModule (_, decls) : mono_module) :
+let indirect_calls (MonoModule (module_name, decls) : mono_module) :
     (string * string) list =
   let allocators = RegTile.allocators_of_decls decls in
-  let w = new_walk ~allocators () in
+  let consts = module_constants (MonoModule (module_name, decls)) in
+  let w = new_walk ~allocators ~consts () in
   let collect fn_name =
     let found =
       List.rev_map
@@ -943,12 +1423,16 @@ type capacity_contract = {
 type cap_summary = {
   cs_name: string;
   cs_self_peak: int;
-  cs_calls: (string * int) list;
+  (* EX6b: `(callee, held bytes, call multiplicity)`. A call inside a
+     constant-bound `for` loop runs once per iteration, and the arena never
+     frees, so the callee's footprint repeats with the loop's trip count. *)
+  cs_calls: (string * int * int) list;
 }
 
 type cap_walk = {
   cw_allocators: RegTile.allocators;
   cw_known: (string, unit) Hashtbl.t;
+  cw_module: module_name;
   cw_decl_names: (decl_id, string) Hashtbl.t;
   cw_meth_names: (ins_meth_id, string) Hashtbl.t;
   cw_tiles: (string, unit) Hashtbl.t;
@@ -957,9 +1441,12 @@ type cap_walk = {
   cw_dynamic_bound: int option;
   mutable cw_mult: int option;
   cw_const_temps: (string, int64) Hashtbl.t;
+  cw_consts: (string, mexpr) Hashtbl.t;
+  cw_unions: (Id.mono_id, int) Hashtbl.t;
+  cw_external_contracts: (string, unit) Hashtbl.t;
   mutable cw_live: int;
   mutable cw_peak: int;
-  mutable cw_calls: (string * int) list;
+  mutable cw_calls: (string * int * int) list;
 }
 
 let cap_add (a: int) (b: int) : int =
@@ -976,40 +1463,76 @@ let cap_charge (cw: cap_walk) (value: mexpr) : unit =
     cw.cw_live <- cap_add cw.cw_live aligned;
     cw.cw_peak <- max cw.cw_peak cw.cw_live
   in
-  match allocation_bytes cw.cw_allocators value with
+  match allocation_bytes cw.cw_consts cw.cw_const_temps cw.cw_allocators value with
   | Some bytes -> charge bytes
-  | None ->
-      if allocation_is_dynamic cw.cw_allocators value then
-        match cw.cw_dynamic_bound with
-        | Some bytes -> charge bytes
-        | None -> ()
+  | None -> (
+      match constructor_bytes ~unions:cw.cw_unions value with
+      | Some bytes -> charge bytes
+      | None ->
+          if allocation_is_dynamic cw.cw_consts cw.cw_const_temps cw.cw_allocators value then
+            match cw.cw_dynamic_bound with
+            | Some bytes -> charge bytes
+            | None -> ())
 
 let cap_record_call (cw: cap_walk) (name: string) : unit =
-  cw.cw_calls <- (name, cw.cw_live) :: cw.cw_calls
+  let mult = Option.value cw.cw_mult ~default:max_int in
+  (* A call inside a constant-bound loop whose range is empty (`from 1 to 0`)
+     never runs. Recording it as an edge with multiplicity 0 would still make
+     the callee look reachable, so a self-call there refused E6028 wrongly. *)
+  if mult > 0 then cw.cw_calls <- (name, cw.cw_live, mult) :: cw.cw_calls
+
+let external_contract_for (cw: cap_walk) (q: qident) : string option =
+  let original = ident_string (original_name q) in
+  let local = ident_string (local_name q) in
+  List.find_opt
+    (fun name -> Hashtbl.mem cw.cw_external_contracts name)
+    [ original; local ]
 
 let resolve_concrete_call (cw: cap_walk) (decl_id: decl_id) (q: qident) : string option =
   match Hashtbl.find_opt cw.cw_decl_names decl_id with
   | Some name -> Some name
   | None ->
-      let name = ident_string (original_name q) in
-      if Hashtbl.mem cw.cw_known name then Some name else None
+      if
+        equal_module_name (source_module_name q) cw.cw_module
+      then
+        let name = ident_string (original_name q) in
+        if Hashtbl.mem cw.cw_known name then Some name else None
+      else None
 
 let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
   match s with
   | MSkip -> ()
-  | MLet (_, _, body) -> cap_walk_stmt cw body
-  | MDestructure (_, value, body) ->
+  | MLet (name, _, body) ->
+      let saved = hide_consts cw.cw_const_temps [ ident_string name ] in
+      cap_walk_stmt cw body;
+      restore_consts cw.cw_const_temps saved
+  | MDestructure (bindings, value, body) ->
       cap_walk_expr cw value;
-      cap_walk_stmt cw body
+      let names =
+        List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings
+      in
+      let saved = hide_consts cw.cw_const_temps names in
+      cap_walk_stmt cw body;
+      restore_consts cw.cw_const_temps saved
   | MAssign (left, right) ->
       cap_walk_expr cw left;
       cap_walk_expr cw right
-  | MAssignVar (name, value) | MInitialAssign (name, value) ->
+  | MAssignVar (name, value) ->
       let key = ident_string (original_name name) in
       let skip =
         Hashtbl.mem cw.cw_tiles key || Hashtbl.mem cw.cw_tile_temps key
       in
+      Hashtbl.remove cw.cw_const_temps key;
       cap_walk_expr ~skip_alloc:skip cw value
+  | MInitialAssign (name, value) ->
+      let key = ident_string (original_name name) in
+      let skip =
+        Hashtbl.mem cw.cw_tiles key || Hashtbl.mem cw.cw_tile_temps key
+      in
+      cap_walk_expr ~skip_alloc:skip cw value;
+      (match const_bytes_in cw.cw_consts cw.cw_const_temps value with
+      | Some n -> Hashtbl.replace cw.cw_const_temps key n
+      | None -> Hashtbl.remove cw.cw_const_temps key)
   | MIf (condition, then_branch, else_branch) ->
       cap_walk_expr cw condition;
       (* Sibling branches execute one at a time: they join by `max`, not by
@@ -1029,10 +1552,16 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
       let start_live = cw.cw_live and start_peak = cw.cw_peak in
       let best_live = ref start_live and best_peak = ref start_peak in
       List.iter
-        (fun (MTypedWhen (_, _, branch)) ->
+        (fun (MTypedWhen (_, bindings, branch)) ->
           cw.cw_live <- start_live;
           cw.cw_peak <- start_peak;
+          let names =
+            List.map (fun (MonoBinding { name; _ }) -> ident_string name)
+              bindings
+          in
+          let saved = hide_consts cw.cw_const_temps names in
           cap_walk_stmt cw branch;
+          restore_consts cw.cw_const_temps saved;
           best_live := max !best_live cw.cw_live;
           best_peak := max !best_peak cw.cw_peak)
         whens;
@@ -1044,25 +1573,46 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
       cap_walk_expr cw condition;
       cap_walk_stmt cw body;
       cw.cw_mult <- saved
-  | MFor (_, from_value, to_value, body) ->
+  | MFor (index, from_value, to_value, body) ->
       cap_walk_expr cw from_value;
       cap_walk_expr cw to_value;
       let saved = cw.cw_mult in
       cw.cw_mult <-
-        (match cw.cw_mult,
-               loop_iterations cw.cw_const_temps from_value to_value with
-        | Some mult, Some iterations -> checked_mul_int mult iterations
-        | _ -> None);
+        loop_product cw.cw_mult
+          (loop_iterations cw.cw_consts cw.cw_const_temps from_value
+             to_value);
+      let before_calls = cw.cw_calls in
+      let hidden = hide_consts cw.cw_const_temps [ ident_string index ] in
       cap_walk_stmt cw body;
+      restore_consts cw.cw_const_temps hidden;
+      (* A call inside the loop body sees the allocations of every earlier
+         iteration too: the arena never frees them. The live count at the end
+         of the body walk is the loop's full allocation total, an upper bound
+         for every call site in the body. *)
+      let rec split_new acc = function
+        | xs when xs == before_calls -> (acc, xs)
+        | x :: rest -> split_new (x :: acc) rest
+        | [] -> (acc, [])
+      in
+      let new_calls, old_calls = split_new [] cw.cw_calls in
+      let end_live = cw.cw_live in
+      cw.cw_calls <-
+        List.map
+          (fun (name, live, mult) -> (name, max live end_live, mult))
+          (List.rev new_calls)
+        @ old_calls;
       cw.cw_mult <- saved
-  | MBorrow { body; _ } -> cap_walk_stmt cw body
+  | MBorrow { rename; body; _ } ->
+      let saved = hide_consts cw.cw_const_temps [ ident_string rename ] in
+      cap_walk_stmt cw body;
+      restore_consts cw.cw_const_temps saved
   | MBlock (first, second) ->
       cap_walk_stmt cw first;
       cap_walk_stmt cw second
   | MDiscarding value | MReturn value -> cap_walk_expr cw value
   | MLetTmp (name, _ty, value) ->
       let key = ident_string name in
-      (match const_bytes value with
+      (match const_bytes_in cw.cw_consts cw.cw_const_temps value with
       | Some n -> Hashtbl.replace cw.cw_const_temps key n
       | None -> Hashtbl.remove cw.cw_const_temps key);
       let skip = Hashtbl.mem cw.cw_tile_temps key in
@@ -1085,7 +1635,19 @@ and cap_walk_expr ?(skip_alloc = false) (cw: cap_walk) (e: mexpr) : unit =
       List.iter (cap_walk_expr cw) args;
       (match resolve_concrete_call cw decl_id q with
       | Some name -> cap_record_call cw name
-      | None -> ())
+      | None ->
+          (* An imported callee is not a local declaration. When the module
+             declares a contract for it, record the call so the fold composes
+             against that bound; an uncontracted imported call stays unknown
+             and contributes nothing, as before. *)
+          (if
+             not
+               (equal_module_name (source_module_name q)
+                  BuiltIn.pervasive_module_name)
+           then
+             match external_contract_for cw q with
+             | Some name -> cap_record_call cw name
+             | None -> ()))
   | MGenericFuncall (id, args, _) ->
       List.iter (cap_walk_expr cw) args;
       if not (List.mem_assoc id cw.cw_allocators) then begin
@@ -1098,8 +1660,11 @@ and cap_walk_expr ?(skip_alloc = false) (cw: cap_walk) (e: mexpr) : unit =
         match Hashtbl.find_opt cw.cw_meth_names id with
         | Some name -> Some name
         | None ->
-            let name = ident_string (original_name q) in
-            if Hashtbl.mem cw.cw_known name then Some name else None
+            if equal_module_name (source_module_name q) cw.cw_module then
+              let name = ident_string (original_name q) in
+              if Hashtbl.mem cw.cw_known name then Some name
+              else external_contract_for cw q
+            else external_contract_for cw q
       in
       (match name with Some name -> cap_record_call cw name | None -> ())
   | MGenericMethodCall (_, id, args, _) ->
@@ -1129,14 +1694,305 @@ and cap_walk_expr ?(skip_alloc = false) (cw: cap_walk) (e: mexpr) : unit =
   | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
       List.iter (fun (_, field) -> cap_walk_expr cw field) fields
 
-let call_summaries ~granule ~contracts (MonoModule (_, decls) : mono_module) : cap_summary list =
+(* EX6b: concrete calls whose declaration is not in this module — imported
+   functions from another module. Their source names are what a capacity
+   contract may name to bound them. *)
+let external_call_scan (MonoModule (_, decls) : mono_module) :
+    (string, unit) Hashtbl.t * (string * string) list =
+  let local_ids = Hashtbl.create 16 in
+  let local_meth_ids = Hashtbl.create 8 in
+  let local_names = Hashtbl.create 16 in
+  List.iter
+    (function
+      | MFunction (id, name, _, _, _) ->
+          Hashtbl.replace local_ids id ();
+          Hashtbl.replace local_names (ident_string name) ()
+      | MForeignFunction (id, name, _, _, _, _) ->
+          Hashtbl.replace local_ids id ();
+          Hashtbl.replace local_names (ident_string name) ()
+      | MFunctionMonomorph (id, _, _, _) | MMethodMonomorph (id, _, _, _) ->
+          Hashtbl.replace local_names (mono_label id) ()
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (id, name, _, _, _)) ->
+              Hashtbl.replace local_meth_ids id ();
+              Hashtbl.replace local_names (ident_string name) ())
+            methods
+      | _ -> ())
+    decls;
+  let names = Hashtbl.create 8 in
+  let aliases = Hashtbl.create 8 in
+  let note original local =
+    Hashtbl.replace names local ();
+    (* A local declaration owns its source name. If an imported callee has the
+       same declaration name, only the import nickname can name the import. *)
+    if local <> original && not (Hashtbl.mem local_names original) then begin
+      Hashtbl.replace names original ();
+      if not (Hashtbl.mem aliases (original, local)) then
+        Hashtbl.replace aliases (original, local) ()
+    end
+  in
+  let rec scan_expr (e: mexpr) : unit =
+    match e with
+    | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
+    | MStringConstant _ | MConstVar _ | MParamVar _ | MConcreteFunVar _
+    | MLocalVar _ | MTemporary _ | MGenericFunVar _ | MSizeOf _ -> ()
+    | MConcreteFuncall (decl_id, q, args, _) ->
+        List.iter scan_expr args;
+        if
+          (not (Hashtbl.mem local_ids decl_id))
+          && not
+               (equal_module_name (source_module_name q)
+                  BuiltIn.pervasive_module_name)
+        then
+          note (ident_string (original_name q)) (ident_string (local_name q))
+    | MConcreteMethodCall (meth_id, q, args, _) ->
+        List.iter scan_expr args;
+        if
+          (not (Hashtbl.mem local_meth_ids meth_id))
+          && not
+               (equal_module_name (source_module_name q)
+                  BuiltIn.pervasive_module_name)
+        then
+          note (ident_string (original_name q)) (ident_string (local_name q))
+    | MGenericFuncall (_, args, _) | MGenericMethodCall (_, _, args, _)
+    | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+        List.iter scan_expr args
+    | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _)
+    | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
+        scan_expr inner
+    | MComparison (_, left, right) | MConjunction (left, right)
+    | MDisjunction (left, right) | MArrayIndex (left, right, _)
+    | MSpanIndex (left, right, _) ->
+        scan_expr left;
+        scan_expr right
+    | MIfExpression (condition, then_value, else_value) ->
+        scan_expr condition;
+        scan_expr then_value;
+        scan_expr else_value
+    | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
+        List.iter (fun (_, field) -> scan_expr field) fields
+  and scan_stmt (s: mstmt) : unit =
+    match s with
+    | MSkip -> ()
+    | MLet (_, _, body) -> scan_stmt body
+    | MDestructure (_, value, body) ->
+        scan_expr value;
+        scan_stmt body
+    | MAssign (left, right) ->
+        scan_expr left;
+        scan_expr right
+    | MAssignVar (_, value) | MInitialAssign (_, value) -> scan_expr value
+    | MIf (condition, then_branch, else_branch) ->
+        scan_expr condition;
+        scan_stmt then_branch;
+        scan_stmt else_branch
+    | MCase (scrutinee, whens, _) ->
+        scan_expr scrutinee;
+        List.iter (fun (MTypedWhen (_, _, branch)) -> scan_stmt branch) whens
+    | MWhile (condition, body) ->
+        scan_expr condition;
+        scan_stmt body
+    | MFor (_, from_value, to_value, body) ->
+        scan_expr from_value;
+        scan_expr to_value;
+        scan_stmt body
+    | MBorrow { body; _ } -> scan_stmt body
+    | MBlock (first, second) ->
+        scan_stmt first;
+        scan_stmt second
+    | MDiscarding value | MReturn value -> scan_expr value
+    | MLetTmp (_, _, value) | MAssignTmp (_, value) -> scan_expr value
+  in
+  List.iter
+    (function
+      | MFunction (_, _, _, _, body) | MFunctionMonomorph (_, _, _, body)
+      | MMethodMonomorph (_, _, _, body) -> scan_stmt body
+      | MConstant (_, _, _, value) -> scan_expr value
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (_, _, _, _, body)) -> scan_stmt body)
+            methods
+      | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
+      | MForeignFunction _ -> ())
+    decls;
+  (names, Hashtbl.fold (fun pair () acc -> pair :: acc) aliases [])
+
+let external_call_names (mono : mono_module) : (string, unit) Hashtbl.t =
+  fst (external_call_scan mono)
+
+(* EX6b strict mode: foreign and imported concrete calls whose callee has no
+   declared capacity contract. The fold cannot bound an unknown callee, so an
+   explicit `Liquid_Hw_Strict` module refuses these calls instead of silently
+   dropping them; `Austral.Pervasive` built-ins are not user callees. *)
+let uncontracted_calls ~(contracts: (string * capacity_contract) list)
+    (MonoModule (_, decls) : mono_module) : (string * string) list =
+  let local_ids = Hashtbl.create 16 in
+  let local_meth_ids = Hashtbl.create 8 in
+  let local_names = Hashtbl.create 16 in
+  let foreign = Hashtbl.create 8 in
+  List.iter
+    (function
+      | MFunction (id, name, _, _, _) ->
+          Hashtbl.replace local_ids id ();
+          Hashtbl.replace local_names (ident_string name) ()
+      | MForeignFunction (id, name, _, _, _, _) ->
+          let label = ident_string name in
+          Hashtbl.replace foreign id label;
+          Hashtbl.replace local_names label ()
+      | MFunctionMonomorph (id, _, _, _) | MMethodMonomorph (id, _, _, _) ->
+          Hashtbl.replace local_names (mono_label id) ()
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (id, name, _, _, _)) ->
+              Hashtbl.replace local_meth_ids id ();
+              Hashtbl.replace local_names (ident_string name) ())
+            methods
+      | _ -> ())
+    decls;
+  let seen = Hashtbl.create 8 in
+  let found = ref [] in
+  let note caller callee =
+    if not (Hashtbl.mem seen (caller, callee)) then begin
+      Hashtbl.replace seen (caller, callee) ();
+      found := (caller, callee) :: !found
+    end
+  in
+  let check_call caller decl_id q =
+    match Hashtbl.find_opt foreign decl_id with
+    | Some label ->
+        if not (List.mem_assoc label contracts) then note caller label
+    | None ->
+        if not (Hashtbl.mem local_ids decl_id) then begin
+          let original = ident_string (original_name q) in
+          let local = ident_string (local_name q) in
+          let contracted name = List.mem_assoc name contracts in
+          let original_owned = original <> local && Hashtbl.mem local_names original in
+          if not
+               (equal_module_name (source_module_name q)
+                  BuiltIn.pervasive_module_name)
+          then
+            if not
+                 ((contracted original && not original_owned)
+                 || contracted local)
+            then
+              note caller original
+        end
+  in
+  let rec scan_expr caller (e: mexpr) : unit =
+    match e with
+    | MNilConstant | MBoolConstant _ | MIntConstant _ | MFloatConstant _
+    | MStringConstant _ | MConstVar _ | MParamVar _ | MConcreteFunVar _
+    | MLocalVar _ | MTemporary _ | MGenericFunVar _ | MSizeOf _ -> ()
+    | MConcreteFuncall (decl_id, q, args, _) ->
+        List.iter (scan_expr caller) args;
+        check_call caller decl_id q
+    | MConcreteMethodCall (meth_id, q, args, _) ->
+        List.iter (scan_expr caller) args;
+        if not (Hashtbl.mem local_meth_ids meth_id) then begin
+          let original = ident_string (original_name q) in
+          let local = ident_string (local_name q) in
+          let contracted name = List.mem_assoc name contracts in
+          let original_owned = original <> local && Hashtbl.mem local_names original in
+          if not
+               (equal_module_name (source_module_name q)
+                  BuiltIn.pervasive_module_name)
+          then
+            if not
+                 ((contracted original && not original_owned)
+                 || contracted local)
+            then
+              note caller original
+        end
+    | MGenericFuncall (_, args, _) | MGenericMethodCall (_, _, args, _)
+    | MEmbed (_, _, args) ->
+        List.iter (scan_expr caller) args
+    | MFptrCall (id, args, _) ->
+        List.iter (scan_expr caller) args;
+        note caller
+          (Printf.sprintf "function pointer '%s'" (ident_string id))
+    | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _)
+    | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
+        scan_expr caller inner
+    | MComparison (_, left, right) | MConjunction (left, right)
+    | MDisjunction (left, right) | MArrayIndex (left, right, _)
+    | MSpanIndex (left, right, _) ->
+        scan_expr caller left;
+        scan_expr caller right
+    | MIfExpression (condition, then_value, else_value) ->
+        scan_expr caller condition;
+        scan_expr caller then_value;
+        scan_expr caller else_value
+    | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
+        List.iter (fun (_, field) -> scan_expr caller field) fields
+  and scan_stmt caller (s: mstmt) : unit =
+    match s with
+    | MSkip -> ()
+    | MLet (_, _, body) -> scan_stmt caller body
+    | MDestructure (_, value, body) ->
+        scan_expr caller value;
+        scan_stmt caller body
+    | MAssign (left, right) ->
+        scan_expr caller left;
+        scan_expr caller right
+    | MAssignVar (_, value) | MInitialAssign (_, value) ->
+        scan_expr caller value
+    | MIf (condition, then_branch, else_branch) ->
+        scan_expr caller condition;
+        scan_stmt caller then_branch;
+        scan_stmt caller else_branch
+    | MCase (scrutinee, whens, _) ->
+        scan_expr caller scrutinee;
+        List.iter
+          (fun (MTypedWhen (_, _, branch)) -> scan_stmt caller branch)
+          whens
+    | MWhile (condition, body) ->
+        scan_expr caller condition;
+        scan_stmt caller body
+    | MFor (_, from_value, to_value, body) ->
+        scan_expr caller from_value;
+        scan_expr caller to_value;
+        scan_stmt caller body
+    | MBorrow { body; _ } -> scan_stmt caller body
+    | MBlock (first, second) ->
+        scan_stmt caller first;
+        scan_stmt caller second
+    | MDiscarding value | MReturn value -> scan_expr caller value
+    | MLetTmp (_, _, value) | MAssignTmp (_, value) ->
+        scan_expr caller value
+  in
+  List.iter
+    (function
+      | MFunction (_, name, _, _, body) ->
+          scan_stmt (ident_string name) body
+      | MFunctionMonomorph (id, _, _, body)
+      | MMethodMonomorph (id, _, _, body) ->
+          scan_stmt (mono_label id) body
+      | MConstant (_, _, _, value) -> scan_expr "" value
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (id, _, _, _, body)) ->
+              scan_stmt (concrete_method_label id) body)
+            methods
+      | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
+      | MForeignFunction _ -> ())
+    decls;
+  List.rev !found
+
+let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_module) : cap_summary list =
   let allocators = RegTile.allocators_of_decls decls in
+  let consts = module_constants (MonoModule (module_name, decls)) in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
   let known = Hashtbl.create 16 in
   let decl_names = Hashtbl.create 16 in
   let meth_names = Hashtbl.create 16 in
   List.iter
     (function
       | MFunction (id, name, _, _, _) ->
+          let label = ident_string name in
+          Hashtbl.replace known label ();
+          Hashtbl.replace decl_names id label
+      | MForeignFunction (id, name, _, _, _, _) ->
           let label = ident_string name in
           Hashtbl.replace known label ();
           Hashtbl.replace decl_names id label
@@ -1165,6 +2021,60 @@ let call_summaries ~granule ~contracts (MonoModule (_, decls) : mono_module) : c
         | _ -> [])
       decls
   in
+  (* A foreign function has no body to walk, so its declared capacity
+     contract is its whole summary: the declared byte bound is the cut point
+     callers compose against. A foreign call with no contract stays unknown
+     and contributes nothing, as before. *)
+  let foreign_summaries =
+    List.filter_map
+      (function
+        | MForeignFunction (_, name, _, _, _, _) ->
+            let label = ident_string name in
+            (match List.assoc_opt label contracts with
+             | Some contract ->
+                 Some { cs_name = label;
+                        cs_self_peak = contract.cc_bytes;
+                        cs_calls = [] }
+             | None -> None)
+        | _ -> None)
+      decls
+  in
+  let external_contracts =
+    let called = external_call_names (MonoModule (module_name, decls)) in
+    let names = Hashtbl.create 8 in
+    let summaries =
+      List.filter_map
+        (fun (name, contract) ->
+          if Hashtbl.mem called name && not (Hashtbl.mem known name) then begin
+            Hashtbl.replace names name ();
+            Some { cs_name = name;
+                   cs_self_peak = contract.cc_bytes;
+                   cs_calls = [] }
+          end else None)
+        contracts
+    in
+    (names, summaries)
+  in
+  let external_contract_names, external_summaries = external_contracts in
+  let make_cw dynamic_bound =
+    { cw_allocators = allocators;
+      cw_known = known;
+      cw_module = module_name;
+      cw_decl_names = decl_names;
+      cw_meth_names = meth_names;
+      cw_tiles = Hashtbl.create 8;
+      cw_tile_temps = Hashtbl.create 8;
+      cw_granule = granule;
+      cw_dynamic_bound = dynamic_bound;
+      cw_mult = Some 1;
+      cw_const_temps = Hashtbl.create 16;
+      cw_consts = consts;
+      cw_unions = unions;
+      cw_external_contracts = external_contract_names;
+      cw_live = 0;
+      cw_peak = 0;
+      cw_calls = [] }
+  in
   List.map
     (fun (name, body) ->
       let dynamic_bound =
@@ -1172,22 +2082,8 @@ let call_summaries ~granule ~contracts (MonoModule (_, decls) : mono_module) : c
         | Some contract -> contract.cc_allocation
         | None -> None
       in
-      let cw =
-        { cw_allocators = allocators;
-          cw_known = known;
-          cw_decl_names = decl_names;
-          cw_meth_names = meth_names;
-          cw_tiles = Hashtbl.create 8;
-          cw_tile_temps = Hashtbl.create 8;
-          cw_granule = granule;
-          cw_dynamic_bound = dynamic_bound;
-          cw_mult = Some 1;
-          cw_const_temps = Hashtbl.create 16;
-          cw_live = 0;
-          cw_peak = 0;
-          cw_calls = [] }
-      in
-      let tiles = RegTile.tiles ~allocators body in
+      let cw = make_cw dynamic_bound in
+      let tiles = body_tiles ~allocators body in
       List.iter
         (fun (tile: RegTile.tile) ->
           if tile.RegTile.t_name <> "" then
@@ -1200,8 +2096,25 @@ let call_summaries ~granule ~contracts (MonoModule (_, decls) : mono_module) : c
         cs_self_peak = cw.cw_peak;
         cs_calls = List.rev cw.cw_calls })
     bodies
+  (* A module `constant` initializer runs at startup and can hold bytes across
+     a call (for example an allocated buffer passed to a function). It is a
+     separate root like a function body, so its call is composed against the
+     callee's summary instead of being dropped from the fold. *)
+  @ List.filter_map
+      (function
+        | MConstant (_, name, _, value) ->
+            let cw = make_cw None in
+            cap_walk_expr cw value;
+            Some
+              { cs_name = "constant " ^ ident_string name;
+                cs_self_peak = cw.cw_peak;
+                cs_calls = List.rev cw.cw_calls }
+        | _ -> None)
+      decls
+  @ foreign_summaries
+  @ external_summaries
 
-let tarjan_sccs (count: int) (edges: (int * int) list array) : int list list =
+let tarjan_sccs (count: int) (edges: (int * 'a) list array) : int list list =
   let index = Array.make count (-1) in
   let low = Array.make count 0 in
   let onstack = Array.make count false in
@@ -1263,22 +2176,44 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
       (fun i node ->
         let per_callee = Hashtbl.create 4 in
         List.iter
-          (fun (callee, live) ->
+          (fun (callee, live, mult) ->
             match Hashtbl.find_opt index callee with
-            | Some j -> (
-                match Hashtbl.find_opt per_callee j with
-                | Some old when old >= live -> ()
-                | _ -> Hashtbl.replace per_callee j live)
+            | Some j ->
+                let sites =
+                  Option.value (Hashtbl.find_opt per_callee j) ~default:[]
+                in
+                if not (List.mem (live, mult) sites) then
+                  Hashtbl.replace per_callee j ((live, mult) :: sites)
             | None -> ())
           node.cs_calls;
         edges.(i) <-
-          Hashtbl.fold (fun j live acc -> (j, live) :: acc) per_callee [])
+          Hashtbl.fold (fun j sites acc -> (j, sites) :: acc) per_callee [])
       nodes;
-    let total = Array.make count 0 in
+    let sat_mul a b =
+      if a <= 0L || b <= 0L then 0L
+      else if a > Int64.div Int64.max_int b then Int64.max_int
+      else Int64.mul a b
+    in
+    let sat_add a b =
+      if a > Int64.sub Int64.max_int b then Int64.max_int else Int64.add a b
+    in
+    let site_reach ((live, mult): int * int) (callee_total: int64) : int64 =
+      sat_add (Int64.of_int live) (sat_mul (Int64.of_int mult) callee_total)
+    in
+    (* Sums use int64 so a contract or capacity near OCaml's `max_int` cannot
+       wrap a reach below its bound: two int values add up inside int64. *)
+    let total = Array.make count 0L in
     let peak_edge = Array.make count None in
     let reported = Array.make count false in
+    (* A contracted SCC's total is its declared contract, not its own peak;
+       a caller that composes against it must name that bound, not the smaller
+       self peak it was computed from. *)
+    let contracted_terminal = Array.make count false in
+    let capacity64 = Int64.of_int capacity in
     Array.iteri
-      (fun i node -> if node.cs_self_peak > capacity then reported.(i) <- true)
+      (fun i node ->
+        if Int64.of_int node.cs_self_peak > capacity64 then
+          reported.(i) <- true)
       nodes;
     let refusals = ref [] in
     List.iter
@@ -1290,28 +2225,35 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                (fun i -> List.exists (fun (j, _) -> j = i) edges.(i))
                scc
         in
-        let per_activation =
-          List.fold_left
-            (fun peak i -> max peak nodes.(i).cs_self_peak)
-            0 scc
-        in
         List.iter
           (fun i ->
-            let best = ref nodes.(i).cs_self_peak in
+            let best = ref (Int64.of_int nodes.(i).cs_self_peak) in
             let best_edge = ref None in
             List.iter
-              (fun (j, live) ->
-                if not (in_scc j) then begin
-                  let reach = live + total.(j) in
-                  if reach > !best then begin
-                    best := reach;
-                    best_edge := Some (j, live)
-                  end
-                end)
+              (fun (j, sites) ->
+                if not (in_scc j) then
+                  List.iter
+                    (fun ((live, mult) as site) ->
+                      let reach = site_reach site total.(j) in
+                      if reach > !best then begin
+                        best := reach;
+                        best_edge := Some (j, live, mult)
+                      end)
+                    sites)
               edges.(i);
             total.(i) <- !best;
             peak_edge.(i) <- !best_edge)
           scc;
+        (* An activation's footprint is its own peak and the bytes reachable
+           through callees outside the group: the arena never frees, so bytes
+           an allocating callee leaves behind grow with the recursion depth
+           too. A cycle whose members allocate nothing themselves but call an
+           allocating callee is therefore unbounded as well. *)
+        let per_activation =
+          List.fold_left
+            (fun peak i -> max peak total.(i))
+            0L scc
+        in
         let all_contracted =
           List.for_all
             (fun i -> Hashtbl.mem contract_of nodes.(i).cs_name)
@@ -1320,7 +2262,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
         if all_contracted then begin
           let violations = ref [] in
           let bound_of i =
-            (Hashtbl.find contract_of nodes.(i).cs_name).cc_bytes
+            Int64.of_int (Hashtbl.find contract_of nodes.(i).cs_name).cc_bytes
           in
           let depth_of i =
             (Hashtbl.find contract_of nodes.(i).cs_name).cc_depth
@@ -1333,7 +2275,6 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                 if List.for_all (fun d -> d = d0) rest then Some d0
                 else None
           in
-          let bases = List.map (fun i -> (i, total.(i))) scc in
           (match uniform_depth with
           | None ->
               violations :=
@@ -1347,33 +2288,35 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
             (fun i ->
               let name = nodes.(i).cs_name in
               let bound = bound_of i in
-              if bound > capacity then
+              if bound > capacity64 then
                 violations :=
                   Printf.sprintf
-                    "'%s' declares a %d byte capacity contract, over the %d byte \
+                    "'%s' declares a %Ld byte capacity contract, over the %Ld byte \
                      capacity of memory space '%s'"
-                    name bound capacity space
+                    name bound capacity64 space
                   :: !violations;
-              if nodes.(i).cs_self_peak > bound then
+              if Int64.of_int nodes.(i).cs_self_peak > bound then
                 violations :=
                   Printf.sprintf
-                    "'%s' declares a %d byte capacity contract, but its own peak \
+                    "'%s' declares a %Ld byte capacity contract, but its own peak \
                      is %d bytes"
                     name bound nodes.(i).cs_self_peak
                   :: !violations;
               List.iter
-                (fun (j, live) ->
-                  if not (in_scc j) then begin
-                    let callee = nodes.(j).cs_name in
-                    let reach = live + total.(j) in
-                    if reach > bound then
-                      violations :=
-                        Printf.sprintf
-                          "'%s' declares a %d byte capacity contract, but its call \
-                           to '%s' reaches %d bytes"
-                          name bound callee reach
-                        :: !violations
-                  end)
+                (fun (j, sites) ->
+                  if not (in_scc j) then
+                    List.iter
+                      (fun (site) ->
+                        let callee = nodes.(j).cs_name in
+                        let reach = site_reach site total.(j) in
+                        if reach > bound then
+                          violations :=
+                            Printf.sprintf
+                              "'%s' declares a %Ld byte capacity contract, but its call \
+                               to '%s' reaches %Ld bytes"
+                              name bound callee reach
+                            :: !violations)
+                      sites)
                 edges.(i)
             )
             scc;
@@ -1386,19 +2329,25 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                   let name = nodes.(i).cs_name in
                   let bound = bound_of i in
                   List.iter
-                    (fun (j, live) ->
+                    (fun (j, sites) ->
                       if in_scc j then begin
                         let callee = nodes.(j).cs_name in
                         let callee_bound = bound_of j in
-                        if live + callee_bound > bound then
-                          violations :=
-                            Printf.sprintf
-                              "'%s' declares a %d byte capacity contract, but \
-                               holds %d bytes across its call to '%s', whose \
-                               contract is %d bytes (sum %d)"
-                              name bound live callee callee_bound
-                              (live + callee_bound)
-                            :: !violations
+                        List.iter
+                          (fun (live, mult) ->
+                            let sum =
+                              sat_add (Int64.of_int live)
+                                (sat_mul (Int64.of_int mult) callee_bound)
+                            in
+                            if sum > bound then
+                              violations :=
+                                Printf.sprintf
+                                  "'%s' declares a %Ld byte capacity contract, but \
+                                   holds %d bytes across its call to '%s', whose \
+                                   contract is %Ld bytes (sum %Ld)"
+                                  name bound live callee callee_bound sum
+                                :: !violations)
+                          sites
                       end)
                     edges.(i))
                 scc
@@ -1406,43 +2355,119 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
               (* Depth-parameterized bound: compute the peak reachable through
                  at most `depth` nested activations. The contracts bound the
                  result; they are not yet assumed while computing it, so a
-                 group whose declared depth is too small refuses `E6049`. *)
-              let base = Array.make count 0 in
-              List.iter
-                (fun (i, b) -> base.(i) <- b)
-                bases;
-              let cur = Array.copy base in
-              let next = Array.make count 0 in
-              for _step = 2 to depth do
-                List.iter
-                  (fun i ->
-                    let best = ref base.(i) in
-                    List.iter
-                      (fun (j, live) ->
-                        if in_scc j then
-                          best := max !best (live + cur.(j)))
-                      edges.(i);
-                    next.(i) <- !best)
-                  scc;
-                List.iter (fun i -> cur.(i) <- next.(i)) scc
-              done;
-              List.iter
-                (fun i ->
+                 group whose declared depth is too small refuses `E6049`.
+                 The reach is the max-plus expression
+                 (I ⊕ A ⊕ ... ⊕ A^{depth-1}) ⊗ v1 over the group's internal
+                 call edges (A[i][j] = bytes held on i -> j, v1 = each
+                 member's own reachable total). Binary exponentiation of
+                 that max-plus sum takes O(|group|^3 log depth) steps;
+                 iterating once per declared depth let a huge `Depth` stall
+                 the gate. *)
+              let members = scc in
+              let nmem = List.length members in
+              let slot = Hashtbl.create (max 4 nmem) in
+              List.iteri (fun p i -> Hashtbl.replace slot i p) members;
+              let base =
+                Array.of_list (List.map (fun i -> total.(i)) members)
+              in
+              let neg = Int64.min_int in
+              let add a b =
+                if a = neg || b = neg then neg
+                else if a > Int64.sub Int64.max_int b then Int64.max_int
+                else Int64.add a b
+              in
+              let max_mat u v =
+                Array.init nmem (fun p ->
+                  Array.init nmem (fun q -> max u.(p).(q) v.(p).(q)))
+              in
+              let mul u v =
+                let r = Array.make_matrix nmem nmem neg in
+                for p = 0 to nmem - 1 do
+                  for k = 0 to nmem - 1 do
+                    let uk = u.(p).(k) in
+                    if uk <> neg then
+                      for q = 0 to nmem - 1 do
+                        let vkq = v.(k).(q) in
+                        if vkq <> neg then
+                          let cand = add uk vkq in
+                          if cand > r.(p).(q) then r.(p).(q) <- cand
+                      done
+                  done
+                done;
+                r
+              in
+              let a_mat = Array.make_matrix nmem nmem neg in
+              List.iteri
+                (fun p i ->
+                  List.iter
+                    (fun (j, sites) ->
+                      match Hashtbl.find_opt slot j with
+                      | Some q ->
+                          List.iter
+                            (fun (live, mult) ->
+                              (* A call repeated by a constant loop keeps
+                                 one callee footprint per iteration. The
+                                 group's contract bounds that footprint, so
+                                 `(mult - 1) * bound` is a safe addition. *)
+                              let w =
+                                sat_add (Int64.of_int live)
+                                  (sat_mul (Int64.of_int (mult - 1))
+                                     (bound_of j))
+                              in
+                              if w > a_mat.(p).(q) then a_mat.(p).(q) <- w)
+                            sites
+                      | None -> ())
+                    edges.(i))
+                members;
+              let ident = Array.make_matrix nmem nmem neg in
+              for p = 0 to nmem - 1 do ident.(p).(p) <- 0L done;
+              let zero = Array.make_matrix nmem nmem neg in
+              (* `res_sum` = I ⊕ ... ⊕ A^{used-1}; `block_sum`/`block_pow`
+                 cover the current power-of-two block. *)
+              let rec power_sum n res_sum res_pow blk_sum blk_pow =
+                if n = 0 then res_sum
+                else
+                  let res_sum, res_pow =
+                    if n land 1 = 1 then
+                      (max_mat res_sum (mul res_pow blk_sum),
+                       mul res_pow blk_pow)
+                    else (res_sum, res_pow)
+                  in
+                  let blk_sum = max_mat blk_sum (mul blk_pow blk_sum) in
+                  let blk_pow = mul blk_pow blk_pow in
+                  power_sum (n lsr 1) res_sum res_pow blk_sum blk_pow
+              in
+              let total_mat =
+                power_sum depth zero ident ident a_mat
+              in
+              let cur =
+                Array.init nmem (fun p ->
+                  let best = ref 0L in
+                  for q = 0 to nmem - 1 do
+                    let cand = add total_mat.(p).(q) base.(q) in
+                    if cand > !best then best := cand
+                  done;
+                  !best)
+              in
+              List.iteri
+                (fun p i ->
                   let bound = bound_of i in
-                  if cur.(i) > bound then
+                  if cur.(p) > bound then
                     violations :=
                       Printf.sprintf
-                        "'%s' declares a %d byte capacity contract for depth %d, \
-                         but its recursive working set reaches %d bytes"
-                        nodes.(i).cs_name bound depth cur.(i)
+                        "'%s' declares a %Ld byte capacity contract for depth %d, \
+                         but its recursive working set reaches %Ld bytes"
+                        nodes.(i).cs_name bound depth cur.(p)
                       :: !violations)
-                scc
+                members
           | None -> ());
           List.iter
             (fun i ->
               total.(i) <- bound_of i;
               peak_edge.(i) <- None)
             scc;
+          if !violations = [] then
+            List.iter (fun i -> contracted_terminal.(i) <- true) scc;
           if !violations <> [] then begin
             let detail = String.concat "; " (List.rev !violations) in
             let what =
@@ -1453,7 +2478,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
             List.iter (fun i -> reported.(i) <- true) scc
           end
         end
-        else if cyclic && per_activation > 0 then begin
+        else if cyclic && per_activation > 0L then begin
           let names =
             List.map (fun i -> nodes.(i).cs_name) scc |> List.sort String.compare
           in
@@ -1466,7 +2491,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
           in
           let what =
             Printf.sprintf
-              "%s and places up to %d bytes in memory space '%s' per activation; \
+              "%s and places up to %Ld bytes in memory space '%s' per activation; \
                the recursion depth is not known at compile time, so its working \
                set is unbounded"
               cycle per_activation space
@@ -1477,7 +2502,8 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
         else
           List.iter
             (fun i ->
-              if total.(i) > capacity && nodes.(i).cs_self_peak <= capacity
+              if total.(i) > capacity64
+                 && Int64.of_int nodes.(i).cs_self_peak <= capacity64
                  && not reported.(i)
               then begin
                 let path_rev = ref [i] in
@@ -1487,9 +2513,9 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                 let already = ref false in
                 while !more do
                   match peak_edge.(!cur) with
-                  | Some (next, live) ->
+                  | Some (next, live, mult) ->
                       if reported.(next) then already := true;
-                      hops_rev := (!cur, live) :: !hops_rev;
+                      hops_rev := (!cur, live, mult) :: !hops_rev;
                       path_rev := next :: !path_rev;
                       cur := next
                   | None -> more := false
@@ -1499,22 +2525,40 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                      List.rev_map (fun idx -> nodes.(idx).cs_name) !path_rev
                    in
                    let terminal = !cur in
+                   let terminal_figure =
+                     let tname = nodes.(terminal).cs_name in
+                     if contracted_terminal.(terminal) then
+                       match Hashtbl.find_opt contract_of tname with
+                       | Some contract ->
+                           Printf.sprintf
+                             "'%s' is bounded by its %d byte capacity contract"
+                             tname contract.cc_bytes
+                       | None ->
+                           Printf.sprintf "'%s' itself peaks at %d bytes"
+                             tname nodes.(terminal).cs_self_peak
+                     else
+                       Printf.sprintf "'%s' itself peaks at %d bytes"
+                         tname nodes.(terminal).cs_self_peak
+                   in
                    let held =
                      List.rev_map
-                       (fun (idx, live) ->
-                         Printf.sprintf "'%s' holds %d bytes across its call"
-                           nodes.(idx).cs_name live)
+                       (fun (idx, live, mult) ->
+                         if mult = 1 then
+                           Printf.sprintf "'%s' holds %d bytes across its call"
+                             nodes.(idx).cs_name live
+                         else
+                           Printf.sprintf
+                             "'%s' holds %d bytes across %d calls"
+                             nodes.(idx).cs_name live mult)
                        !hops_rev
-                     @ [ Printf.sprintf "'%s' itself peaks at %d bytes"
-                           nodes.(terminal).cs_name
-                           nodes.(terminal).cs_self_peak ]
+                     @ [ terminal_figure ]
                    in
                    let what =
                      Printf.sprintf
                        "the working set along call path '%s' in memory space '%s' \
-                        peaks at %d bytes, over its %d byte capacity: %s"
+                        peaks at %Ld bytes, over its %Ld byte capacity: %s"
                        (String.concat " -> " path)
-                       space total.(i) capacity (String.concat ", " held)
+                       space total.(i) capacity64 (String.concat ", " held)
                    in
                    refusals := { r_code = "E6027"; r_what = what } :: !refusals
                  end);
@@ -1525,33 +2569,55 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
     List.rev !refusals
   end
 
-let strict_requested (pragmas: pragma list) : bool =
+let pragma_marker (name: string) (pragmas: pragma list) : bool =
   List.exists
     (function
       | LiquidPragma (kind, value)
-        when String.lowercase_ascii (String.trim kind) = "hw_strict"
+        when String.lowercase_ascii (String.trim kind) = name
              && String.trim value = "" -> true
       | _ -> false)
     pragmas
+
+let strict_requested (pragmas: pragma list) : bool =
+  pragma_marker "hw_strict" pragmas
+
+(* EX6b: `Liquid_Hw_Strict` is the accepted spelling of the default refusal.
+   `Liquid_Hw_Relaxed` opts a module out of it when its dynamic allocations
+   cannot be bounded. Declaring both is a conflict (`E6001`). *)
+let relaxed_requested (pragmas: pragma list) : bool =
+  pragma_marker "hw_relaxed" pragmas
 
 (* EX6b: the declared capacity contracts, one per function. A module may name
    the same function more than once with the same bound (a repeated claim is
    not a conflict), but two different bounds for one function refuse the build
    (`E6001`) the way conflicting lanes or SKUs do. A contract with a `Depth`
    turns the constant bound into a depth-parameterized one: `cc_bytes` is the
-   peak allowed at that declared recursion depth. *)
+   peak allowed at that declared recursion depth. The gate validates the values
+   itself, matching the pragma parser's rules (`Bytes >= 0`, `Depth >= 1`,
+   `Allocation >= 1`), because `gate ~pragmas` can be called without the parser
+   and a bad bound must be refused, not charged as zero bytes. *)
 let declared_capacity_contracts (pragmas: pragma list) :
     ((string * capacity_contract) list * string option) =
+  let invalid = ref None in
   let parse_value value =
+    let reject () =
+      if !invalid = None then
+        invalid :=
+          Some
+            (Printf.sprintf
+               "`%s` is not a valid capacity contract (Bytes must be >= 0, \
+                Depth >= 1, Allocation >= 1)" value);
+      None
+    in
     match String.index_opt value '=' with
-    | None -> None
+    | None -> reject ()
     | Some i ->
         let fn = String.trim (String.sub value 0 i) in
         let rest =
           String.trim
             (String.sub value (i + 1) (String.length value - i - 1))
         in
-        if fn = "" then None
+        if fn = "" then reject ()
         else
           let parts = String.split_on_char ';' rest in
           let bytes_text, option_parts =
@@ -1561,30 +2627,33 @@ let declared_capacity_contracts (pragmas: pragma list) :
           in
           let depth = ref None in
           let allocation = ref None in
+          let options_ok = ref true in
           List.iter
             (fun part ->
               let part = String.trim part in
-              if part <> "" then
-                match String.index_opt part '=' with
-                | None -> ()
-                | Some j ->
-                    let key = String.trim (String.sub part 0 j) in
-                    let text =
-                      String.trim
-                        (String.sub part (j + 1)
-                           (String.length part - j - 1))
-                    in
-                    (match key, int_of_string_opt text with
-                    | "depth", Some n -> depth := Some n
-                    | "alloc", Some n -> allocation := Some n
-                    | _ -> ()))
+              match String.index_opt part '=' with
+              | None -> options_ok := false
+              | Some j ->
+                  let key = String.trim (String.sub part 0 j) in
+                  let text =
+                    String.trim
+                      (String.sub part (j + 1)
+                         (String.length part - j - 1))
+                  in
+                  (match key, int_of_string_opt text with
+                  | "depth", Some n when n >= 1 && !depth = None ->
+                      depth := Some n
+                  | "alloc", Some n when n >= 1 && !allocation = None ->
+                      allocation := Some n
+                  | _ -> options_ok := false))
             option_parts;
-          Option.map
-            (fun bytes ->
-              (fn, { cc_bytes = bytes;
-                     cc_depth = !depth;
-                     cc_allocation = !allocation }))
-            (int_of_string_opt bytes_text)
+          match int_of_string_opt bytes_text, !options_ok with
+          | Some bytes, true when bytes >= 0 ->
+              Some
+                (fn, { cc_bytes = bytes;
+                       cc_depth = !depth;
+                       cc_allocation = !allocation })
+          | _ -> reject ()
   in
   let entries =
     List.filter_map
@@ -1595,41 +2664,44 @@ let declared_capacity_contracts (pragmas: pragma list) :
         | _ -> None)
       pragmas
   in
-  let seen = Hashtbl.create 8 in
-  let order = ref [] in
-  let conflict = ref None in
-  List.iter
-    (fun (fn, contract) ->
-      match Hashtbl.find_opt seen fn with
-      | Some old when old <> contract ->
-          if !conflict = None then
-            conflict :=
-              Some
-                (if old.cc_bytes <> contract.cc_bytes then
-                   Printf.sprintf "'%s' is declared both %d and %d bytes" fn
-                     old.cc_bytes contract.cc_bytes
-                 else if old.cc_depth <> contract.cc_depth then
-                   let show = function
-                     | None -> "no Depth"
-                     | Some d -> Printf.sprintf "Depth %d" d
-                   in
-                   Printf.sprintf
-                     "'%s' is declared with both %s and %s" fn
-                     (show old.cc_depth) (show contract.cc_depth)
-                 else
-                   let show = function
-                     | None -> "no allocation bound"
-                     | Some a -> Printf.sprintf "allocation bound %d bytes" a
-                   in
-                   Printf.sprintf
-                     "'%s' is declared with both %s and %s" fn
-                     (show old.cc_allocation) (show contract.cc_allocation))
-      | Some _ -> ()
-      | None ->
-          Hashtbl.add seen fn contract;
-          order := (fn, contract) :: !order)
-    entries;
-  (List.rev !order, !conflict)
+  match !invalid with
+  | Some why -> ([], Some why)
+  | None ->
+    let seen = Hashtbl.create 8 in
+    let order = ref [] in
+    let conflict = ref None in
+    List.iter
+      (fun (fn, contract) ->
+        match Hashtbl.find_opt seen fn with
+        | Some old when old <> contract ->
+            if !conflict = None then
+              conflict :=
+                Some
+                  (if old.cc_bytes <> contract.cc_bytes then
+                     Printf.sprintf "'%s' is declared both %d and %d bytes" fn
+                       old.cc_bytes contract.cc_bytes
+                   else if old.cc_depth <> contract.cc_depth then
+                     let show = function
+                       | None -> "no Depth"
+                       | Some d -> Printf.sprintf "Depth %d" d
+                     in
+                     Printf.sprintf
+                       "'%s' is declared with both %s and %s" fn
+                       (show old.cc_depth) (show contract.cc_depth)
+                   else
+                     let show = function
+                       | None -> "no allocation bound"
+                       | Some a -> Printf.sprintf "allocation bound %d bytes" a
+                     in
+                     Printf.sprintf
+                       "'%s' is declared with both %s and %s" fn
+                       (show old.cc_allocation) (show contract.cc_allocation))
+        | Some _ -> ()
+        | None ->
+            Hashtbl.add seen fn contract;
+            order := (fn, contract) :: !order)
+      entries;
+    (List.rev !order, !conflict)
 
 let mono_function_names (MonoModule (_, decls) : mono_module) :
     (string, unit) Hashtbl.t =
@@ -1640,13 +2712,37 @@ let mono_function_names (MonoModule (_, decls) : mono_module) :
           Hashtbl.replace names (ident_string name) ()
       | MFunctionMonomorph (id, _, _, _) | MMethodMonomorph (id, _, _, _) ->
           Hashtbl.replace names (mono_label id) ()
+      | MForeignFunction (_, name, _, _, _, _) ->
+          Hashtbl.replace names (ident_string name) ()
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (_, name, _, _, _)) ->
+              Hashtbl.replace names (ident_string name) ())
+            methods
       | _ -> ())
     decls;
   names
 
+(* A local concrete instance method has a summary label (`concrete_method_N`),
+   but a contract names it by its source name. Map each source name to the
+   labels it denotes, so the contract applies to the method's own summary. *)
+let local_method_contract_aliases (MonoModule (_, decls) : mono_module) :
+    (string * string) list =
+  List.concat_map
+    (function
+      | MConcreteInstance (_, _, _, methods) ->
+          List.map
+            (fun (MConcreteMethod (id, name, _, _, _)) ->
+              (ident_string name, concrete_method_label id))
+            methods
+      | _ -> [])
+    decls
+
+
 let precheck_refusals ~(plan: string) ~(mono: mono_module)
     ~(machine_json: string option) ~(host_json: string option)
-    ~(strict: bool) ~(contracts: (string * capacity_contract) list) :
+    ~(strict: bool) ~(strict_marker: bool)
+    ~(contracts: (string * capacity_contract) list) :
     refusal list =
   let plan_json = try Some (Yojson.Basic.from_string plan) with _ -> None in
   let plan_int key =
@@ -1703,10 +2799,31 @@ let precheck_refusals ~(plan: string) ~(mono: mono_module)
          { r_code = "E6048";
            r_what =
              Printf.sprintf
-               "`Liquid_Hw_Strict` refuses dynamic-size allocation(s) (%s): a \
-                capacity check needs a statically known byte size or a bounded \
-                capacity contract (`Liquid_Hw_Requires(..., Allocation => ...)`)"
+               "dynamic-size allocation(s) (%s) have no statically known byte \
+                size: a capacity check needs a constant size, a bounded \
+                capacity contract (`Liquid_Hw_Requires(..., Allocation => ...)`), \
+                or an explicit `Liquid_Hw_Relaxed` opt-out"
                (String.concat ", " uncovered) }
+         :: !refusals);
+  (if strict_marker then
+     let unknown = uncontracted_calls ~contracts mono in
+     if unknown <> [] then
+       let described =
+         List.map
+           (fun (fn, name) ->
+             if fn = "" then name
+             else Printf.sprintf "'%s': %s" fn name)
+           unknown
+       in
+       refusals :=
+         { r_code = "E6052";
+           r_what =
+             Printf.sprintf
+               "call(s) to function(s) with no declared capacity contract (%s) \
+                are not bounded under `Liquid_Hw_Strict`: declare \
+                `pragma Liquid_Hw_Requires(Function => ..., Bytes => ...)` for \
+                the callee or call a local function"
+               (String.concat ", " described) }
          :: !refusals);
   let loop_allocs = unbounded_loop_allocations mono in
   (if loop_allocs <> [] && (strict || Option.is_some machine_json) then
@@ -2139,13 +3256,59 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
   let profile, conflict = profile_lane (lanes_of declared) in
   let unknown = unknown_name declared in
   let sku_value, sku_conflict = profile_lane (declared_skus pragmas) in
-  let contracts, contract_conflict = declared_capacity_contracts pragmas in
+  let contracts, base_contract_conflict = declared_capacity_contracts pragmas in
+  let contract_conflict =
+    match base_contract_conflict with
+    | Some _ -> base_contract_conflict
+    | None ->
+        let _, imported_aliases = external_call_scan mono in
+        List.find_map
+          (fun (original, local) ->
+            match
+              List.assoc_opt original contracts,
+              List.assoc_opt local contracts
+            with
+            | Some a, Some b when a <> b ->
+                if a.cc_bytes <> b.cc_bytes then
+                  Some
+                    (Printf.sprintf
+                       "'%s' is declared %d bytes and its import nickname \
+                        '%s' is declared %d bytes"
+                       original a.cc_bytes local b.cc_bytes)
+                else
+                  Some
+                    (Printf.sprintf
+                       "'%s' and its import nickname '%s' declare different \
+                        optional bounds"
+                       original local)
+            | _ -> None)
+          imported_aliases
+  in
+  let strict_marker = strict_requested pragmas in
+  let relaxed_marker = relaxed_requested pragmas in
   let contract_unknown =
     match contract_conflict with
     | Some _ -> None
     | None ->
         let names = mono_function_names mono in
-        List.find_opt (fun (fn, _) -> not (Hashtbl.mem names fn)) contracts
+        let imported = external_call_names mono in
+        List.find_opt
+          (fun (fn, _) ->
+            not (Hashtbl.mem names fn) && not (Hashtbl.mem imported fn))
+          contracts
+  in
+  (* A contract naming a local instance method applies to that method's
+     summary label, alongside any function contract that shares the name. *)
+  let contracts =
+    let aliases = local_method_contract_aliases mono in
+    contracts
+    @ List.concat_map
+        (fun (fn, contract) ->
+          List.filter_map
+            (fun (name, label) ->
+              if name = fn then Some (label, contract) else None)
+            aliases)
+        contracts
   in
   let resolved_module_sku =
     match sku_value with
@@ -2156,8 +3319,8 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
         | Error why -> Error why)
   in
   let lane = declared_lane ~profile () in
-  let unadmitted code what =
-    let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
+  let module_name = match mono with MonoModule (name, _) -> mod_name_string name in
+  let unadmitted ?machine_profile ?host_profile code what =
     Some
       { v_module = module_name;
         v_lane = lane;
@@ -2168,8 +3331,38 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
         v_dimacs = None;
         v_lrat = None;
         v_lrat_checked = None;
-        v_machine_profile = None;
-        v_host_profile = None }
+        v_machine_profile = machine_profile;
+        v_host_profile = host_profile }
+  in
+  let module_machine =
+    match resolved_module_sku with Ok value -> value | Error _ -> None
+  in
+  let env_value var =
+    match Sys.getenv_opt var with
+    | Some value when String.trim value <> "" -> Some (String.trim value)
+    | _ -> None
+  in
+  (* An explicit environment value that cannot be read or parsed is still a
+     build input: record what was asked for and why it failed, so the verdict
+     and ledger do not leave provenance blank when the gate refuses it. *)
+  let env_profile_result var label =
+    match env_value var with
+    | None -> (None, None)
+    | Some value -> (
+        match resolve_profile_value ~label value with
+        | Ok evidence -> (Some evidence, None)
+        | Error why ->
+            (Some { pe_name = "unreadable " ^ label;
+                    pe_sha256 = sha256_hex value;
+                    pe_provenance = why;
+                    pe_json = value },
+             Some why))
+  in
+  let machine_env_profile, machine_env_error =
+    env_profile_result "AUSTRAL_HW_MACHINE" "AUSTRAL_HW_MACHINE"
+  in
+  let host_env_profile, host_env_error =
+    env_profile_result "AUSTRAL_HW_HOST" "AUSTRAL_HW_HOST"
   in
   match conflict with
   | Some declared ->
@@ -2208,16 +3401,34 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
   | None when Option.is_some contract_conflict ->
       unadmitted "E6001"
         (Printf.sprintf
-           "this module declares conflicting hardware capacity contracts (%s): \
-            `pragma Liquid_Hw_Requires(Function => ..., Bytes => ...)` names one \
-            bound per function, so it may not say two different things"
+           "this module declares conflicting or invalid hardware capacity \
+            contracts (%s): `pragma Liquid_Hw_Requires(Function => ..., Bytes \
+            => ...)` names one bound per function, so it may not say two \
+            different things"
            (Option.get contract_conflict))
   | None when Option.is_some contract_unknown ->
       let fn = fst (Option.get contract_unknown) in
       unadmitted "E6001"
         (Printf.sprintf
            "this module's `Liquid_Hw_Requires` contract names function `%s`, \
-            which the module does not define" fn)
+            which the module neither defines nor imports a call to" fn)
+  | None when strict_marker && relaxed_marker ->
+      unadmitted "E6001"
+        "this module declares both `Liquid_Hw_Strict` and `Liquid_Hw_Relaxed`: \
+         dynamic-size allocations are refused by default, so `Liquid_Hw_Relaxed` \
+         is an explicit opt-out and cannot be combined with the strict marker"
+  | None when Option.is_none module_machine && Option.is_some machine_env_error ->
+      unadmitted ?machine_profile:machine_env_profile ?host_profile:host_env_profile
+        "E6001"
+        (Printf.sprintf
+           "this build's `AUSTRAL_HW_MACHINE` profile could not be used: %s"
+           (Option.get machine_env_error))
+  | None when Option.is_some host_env_error ->
+      unadmitted ?machine_profile:machine_env_profile ?host_profile:host_env_profile
+        "E6001"
+        (Printf.sprintf
+           "this build's `AUSTRAL_HW_HOST` profile could not be used: %s"
+           (Option.get host_env_error))
   | None ->
     (* UL5's producer hook: `AUSTRAL_REFINEMENT_ROWS` names the file the rows go
        to, `AUSTRAL_COMPILER_ARENA` the host's declared ceiling. Both are build
@@ -2236,22 +3447,6 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
          with _ -> ())
      | _ -> ());
     let outdir = if outdir = "" then certificate_dir () else outdir in
-    let module_machine =
-      match resolved_module_sku with Ok value -> value | Error _ -> None
-    in
-    let env_value var =
-      match Sys.getenv_opt var with
-      | Some value when String.trim value <> "" -> Some (String.trim value)
-      | _ -> None
-    in
-    let env_profile var label =
-      match env_value var with
-      | Some value -> (
-          match resolve_profile_value ~label value with
-          | Ok evidence -> Some evidence
-          | Error _ -> None)
-      | None -> None
-    in
     let default_profile getter label =
       match getter () with
       | Some text -> (
@@ -2263,12 +3458,12 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
     (* An explicit SKU or environment value wins. When neither is given, the
        bridge's compiled-in default profile is what the gate checked against,
        so the verdict and ledger name that profile and its digest instead of
-       leaving provenance blank. The OCaml-side fold still runs only for an
-       explicit machine profile, matching its declared-capacity contract. *)
+       leaving provenance blank, and the OCaml-side fold, E6050 and E6051 run
+       against that same resolved profile rather than only an explicit one. *)
     let machine_explicit =
       match module_machine with
       | Some _ as evidence -> evidence
-      | None -> env_profile "AUSTRAL_HW_MACHINE" "AUSTRAL_HW_MACHINE"
+      | None -> machine_env_profile
     in
     let machine_profile =
       match machine_explicit with
@@ -2279,22 +3474,29 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
             "bridge default machine profile"
       | None -> None
     in
-    let host_explicit = env_profile "AUSTRAL_HW_HOST" "AUSTRAL_HW_HOST" in
     let host_profile =
-      match host_explicit with
-      | Some _ -> host_explicit
+      match host_env_profile with
+      | Some _ -> host_env_profile
       | None when Option.is_none (env_value "AUSTRAL_HW_HOST") ->
           default_profile
             CamlCompiler_rust_bridge.hardware_default_host_profile
             "bridge default host profile"
       | None -> None
     in
-    let plan = plan_json ~lane mono in
-    let machine_json = Option.map (fun p -> p.pe_json) machine_explicit in
+    let allocation_bounds =
+      List.filter_map
+        (fun (name, contract) ->
+          match contract.cc_allocation with
+          | Some bytes -> Some (name, bytes)
+          | None -> None)
+        contracts
+    in
+    let plan = plan_json ~lane ~allocation_bounds mono in
+    let machine_json = Option.map (fun p -> p.pe_json) machine_profile in
     let host_json = Option.map (fun p -> p.pe_json) host_profile in
     let extra_refusals =
       precheck_refusals ~plan ~mono ~machine_json ~host_json
-        ~strict:(strict_requested pragmas) ~contracts
+        ~strict:(not relaxed_marker) ~strict_marker ~contracts
     in
     let answer () =
       CamlCompiler_rust_bridge.hardware_gate plan outdir

@@ -10,6 +10,7 @@ pub mod cargo;
 pub mod cli;
 pub mod doctor;
 pub mod elf;
+pub mod exchange;
 pub mod frontend;
 pub mod handles;
 pub mod interface;
