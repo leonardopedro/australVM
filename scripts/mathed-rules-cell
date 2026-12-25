@@ -210,7 +210,10 @@ def main(argv: list[str]) -> int:
         + ([os.environ["LD_LIBRARY_PATH"]] if os.environ.get("LD_LIBRARY_PATH") else [])
     )
     os.environ["AVM_LFI_BTI"] = "1"
-    os.environ["AVM_LFI_PINNED_REG"] = "1"
+    pinned_default = "1" if os.uname().machine in ("aarch64", "arm64") else "0"
+    os.environ["AVM_LFI_PINNED_REG"] = os.environ.get(
+        "AVM_LFI_PINNED_REG", pinned_default
+    )
     os.environ["AVM_SANDBOX_BASE"] = "0"
     os.environ["AVM_SANDBOX_LIMIT"] = "9223372036854775807"
 

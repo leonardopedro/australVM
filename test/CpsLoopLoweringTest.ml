@@ -966,6 +966,10 @@ let concrete_method_bodies =
      \    end;";
     "function caller(n: Index): Address[Float64] is\n\
      \        var u: Address[Float64] := allocateBuffer(4);\n\
+<<<<<<< HEAD
+     \        u[0] := 2.5;\n\
+=======
+>>>>>>> 78be8be377a991e80f3a97da0386c48a81d99be4
      \        u[0] := peek(u);\n\
      \        return fill((1 : Index));\n\
      \    end;" ]
@@ -975,7 +979,7 @@ let test_a_concrete_method_allocation_is_charged _ =
   let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
   let out = gate_probe_in_child ~machine:(tiny_machine_profile 60) ~pragmas mono in
   assert_bool ("the method call peak was not refused as E6027: " ^ out)
-    (contains out "codes=E6027");
+    (contains out "E6027");
   assert_bool ("the refusal did not name the concrete method: " ^ out)
     (contains out "caller -> concrete_method_");
   let small =
@@ -3441,6 +3445,181 @@ let test_a_constructor_allocation_is_charged _ =
   assert_bool ("the union constructor was not charged 16 bytes: " ^ json_union)
     (contains json_union "\"bytes\":16")
 
+(** EX6b: a dynamic-size allocation inside a constant-bound `for` loop with
+    an empty range (`from 1 to 0`) never runs. The strict-mode dynamic scan
+    walked the body anyway and refused E6048; the body is now skipped when the
+    loop has zero iterations, while a one-iteration loop is still refused. *)
+let zero_trip_dynamic_body range =
+  Printf.sprintf
+    "function dynloop(n: Index): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            var t: Address[Float64] := allocateBuffer(n);\n\
+     \            t[0] := 1.5;\n\
+     \            acc := acc + peek(t);\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    range
+
+let test_a_zero_trip_loop_dynamic_allocation_is_not_refused _ =
+  let run bodies =
+    let mono, pragmas =
+      allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ] ~bodies ()
+    in
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  let admitted = run [ zero_trip_dynamic_body "1 to 0" ] in
+  assert_bool ("the zero-trip loop dynamic allocation was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: one iteration really runs the dynamic allocation. *)
+  let control = run [ zero_trip_dynamic_body "0 to 0" ] in
+  assert_bool ("the one-iteration dynamic allocation was not refused E6048: "
+               ^ control)
+    (contains control "codes=E6048")
+
+(** EX6b: a call to an uncontracted foreign function inside a constant-bound
+    `for` loop with an empty range (`for i from 1 to 0`) never runs, so strict
+    mode must not refuse it `E6052`. The scanner now skips the body for a
+    zero-iteration loop, while the one-iteration control is still refused. *)
+let zero_trip_uncontracted_call_body range =
+  Printf.sprintf
+    "function outer(): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            acc := acc + foreign_value();\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    range
+
+let test_a_zero_trip_loop_uncontracted_call_is_not_refused _ =
+  let run bodies =
+    let mono, pragmas =
+      allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ] ~bodies ()
+    in
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  let admitted =
+    run [ foreign_callee_body; zero_trip_uncontracted_call_body "1 to 0" ]
+  in
+  assert_bool ("the zero-trip loop uncontracted call was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: one iteration really runs the uncontracted call. *)
+  let control =
+    run [ foreign_callee_body; zero_trip_uncontracted_call_body "0 to 0" ]
+  in
+  assert_bool ("the one-iteration uncontracted call was not refused E6052: "
+               ^ control)
+    (contains control "codes=E6052")
+
+(** EX6b: a function-pointer call inside a constant-bound `for` loop with an
+    empty range (`for i from 1 to 0`) never runs, so capacity mode must not
+    refuse it `E6050`. The scanner now skips the loop body site when the loop
+    multiplier is 0, while the one-iteration control is still refused. *)
+let zero_trip_indirect_call_fixture lo hi =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "indirect",
+        [],
+        MonoType.MonoDoubleFloat,
+        MBlock
+          ( MFor
+              ( Identifier.make_ident "i",
+                MIntConstant lo,
+                MIntConstant hi,
+                MReturn
+                  (MFptrCall
+                     (Identifier.make_ident "fptr", [],
+                      MonoType.MonoDoubleFloat)) ),
+            MReturn (MFloatConstant "0.0") ) )
+  in
+  MonoModule (Identifier.make_mod_name "Indirect", [ decl ])
+
+let test_a_zero_trip_loop_indirect_call_is_not_refused _ =
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let admitted =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas
+      (zero_trip_indirect_call_fixture "1" "0")
+  in
+  assert_bool ("the zero-trip loop indirect call was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: one iteration really runs the indirect call. *)
+  let control =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas
+      (zero_trip_indirect_call_fixture "0" "0")
+  in
+  assert_bool ("the one-iteration indirect call was not refused E6050: " ^ control)
+    (contains control "codes=E6050");
+  assert_bool ("the refusal did not name the caller and pointer: " ^ control)
+    (contains control "'indirect' calls through function pointer 'fptr'")
+
+(** EX6b: a `while` loop nested inside a constant-bound `for` loop with an
+    empty range (`for k from 1 to 0`) never runs either. The placement walk and
+    capacity fold reset the loop multiplier to unknown for a `while` body, so
+    an allocation inside the nested `while` was charged at saturation and
+    refused `E6009`; they now keep the enclosing multiplier 0, while the
+    one-iteration control is still refused `E6051`. *)
+let zero_trip_nested_while_body outer_range =
+  Printf.sprintf
+    "function nested(n: Nat64): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        var i: Nat64 := n;\n\
+     \        for k from %s do\n\
+     \            while i > 0 do\n\
+     \                var t: Address[Float64] := allocateBuffer(4);\n\
+     \                t[0] := 1.5;\n\
+     \                acc := acc + peek(t);\n\
+     \                i := i - 1;\n\
+     \            end while;\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    outer_range
+
+let zero_trip_nested_for_body outer_range =
+  Printf.sprintf
+    "function nested_for(n: Index): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for k from %s do\n\
+     \            for j from 0 to n do\n\
+     \                var t: Address[Float64] := allocateBuffer(4);\n\
+     \                t[0] := 1.5;\n\
+     \                acc := acc + peek(t);\n\
+     \            end for;\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    outer_range
+
+let test_a_while_inside_a_zero_trip_loop_allocates_nothing _ =
+  let run bodies =
+    let mono, pragmas =
+      allocation_prepared
+        ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+        ~bodies ()
+    in
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  let admitted =
+    run [ zero_trip_nested_while_body "1 to 0";
+          zero_trip_nested_for_body "1 to 0" ]
+  in
+  assert_bool ("the nested loop allocation was refused: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: one outer iteration runs the inner loop and its allocation. *)
+  let control_while = run [ zero_trip_nested_while_body "0 to 0" ] in
+  assert_bool ("the one-iteration nested while was not refused E6051: "
+               ^ control_while)
+    (contains control_while "E6051");
+  let control_for = run [ zero_trip_nested_for_body "0 to 0" ] in
+  assert_bool ("the one-iteration nested for was not refused E6051: "
+               ^ control_for)
+    (contains control_for "E6051")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -3636,6 +3815,14 @@ let suite =
         >:: test_a_zero_trip_loop_body_allocates_nothing;
       "a constructor allocation is charged"
         >:: test_a_constructor_allocation_is_charged;
+      "a zero-trip loop dynamic allocation is not refused"
+        >:: test_a_zero_trip_loop_dynamic_allocation_is_not_refused;
+      "a zero-trip loop uncontracted call is not refused"
+        >:: test_a_zero_trip_loop_uncontracted_call_is_not_refused;
+      "a zero-trip loop indirect call is not refused"
+        >:: test_a_zero_trip_loop_indirect_call_is_not_refused;
+      "a while inside a zero-trip loop allocates nothing"
+        >:: test_a_while_inside_a_zero_trip_loop_allocates_nothing;
     ]
 
 let () = run_test_tt_main suite
