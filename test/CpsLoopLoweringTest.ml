@@ -624,6 +624,31 @@ let test_an_overflowing_constant_allocation_is_refused _ =
   assert_bool ("the overflowing allocation did not refuse E6009: " ^ codes)
     (contains codes "E6009")
 
+(* EX6b: a negative constant allocation count is charged as an oversized
+   allocation, not dropped as a zero-byte one. *)
+let test_a_negative_constant_allocation_is_refused _ =
+  let open Stages.Mtast in
+  let constant =
+    MConstant
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "BUF",
+        tile_ty,
+        MEmbed
+          ( tile_ty,
+            "au_calloc($1, $2)",
+            [ MSizeOf MonoType.MonoDoubleFloat; MIntConstant "-1" ] ) )
+  in
+  let mono =
+    MonoModule (Identifier.make_mod_name "NegAlloc", [ constant ])
+  in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the negative allocation was not saturated: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the negative allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
 (* EX6b: a constant-bound loop whose byte count times the trip count
    overflows is still an oversized allocation. The total saturates to the
    largest byte figure, so the placement gate refuses it (E6009) instead of
@@ -647,6 +672,31 @@ let test_an_overflowing_loop_allocation_is_refused _ =
   let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
   let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
   assert_bool ("the overflowing loop allocation did not refuse E6009: " ^ codes)
+    (contains codes "E6009")
+
+(* EX6b: a constant-bound loop whose range overflows int64 is not a short
+   loop. `-2^62` to `2^62` has 2^63 + 1 iterations, so `hi - lo` wraps; without
+   the overflow check the wrapped difference plus one was truncated to `Some 1`,
+   charging one iteration and admitting the allocation. *)
+let test_an_overflowing_loop_range_is_refused _ =
+  let body =
+    "function wide_loop(): Float64 is\n\
+     \        var total: Float64 := 0.0;\n\
+     \        for i from -4611686018427387904 to 4611686018427387904 do\n\
+     \            var t: Address[Float64] := allocateBuffer(1);\n\
+     \            t[0] := 1.5;\n\
+     \            total := total + peek(t);\n\
+     \        end for;\n\
+     \        return total;\n\
+      end;"
+  in
+  let mono = allocation_fixture ~bodies:[ body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the overflowing loop allocation was not saturated: " ^ json)
+    (contains json "\"bytes\":4611686018427387903");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 64) ~pragmas mono in
+  assert_bool ("the overflowing loop range did not refuse E6009: " ^ codes)
     (contains codes "E6009")
 
 let test_an_oversized_allocation_is_refused_at_compile_time _ =
@@ -1530,6 +1580,39 @@ let test_a_capacity_contract_must_hold_across_recursion _ =
   assert_bool ("the violated contract still reported E6028: " ^ out)
     (not (contains out "E6028"))
 
+(* EX6b: the contract fold's sums must not wrap on a host-int-sized bound.
+   A recursive function that holds 32 bytes across its call cannot meet a
+   contract of `max_int` bytes with a capacity of `max_int` bytes, because
+   32 + `max_int` is over the contract. Plain OCaml int addition wrapped the
+   sum negative and admitted it. *)
+let test_an_overflowing_contract_reach_is_refused _ =
+  let spin =
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        if n > 0 then\n\
+     \            return peek(t) + spin(n - 1);\n\
+     \        end if;\n\
+     \        return peek(t);\n\
+      end;"
+  in
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires "spin" max_int ]
+      ~bodies:[ spin ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile max_int) ~pragmas mono
+  in
+  assert_bool ("the overflowing contract reach was not refused E6049: " ^ out)
+    (contains out "codes=E6049");
+  assert_bool ("the refusal did not name the held-across bytes: " ^ out)
+    (contains out "holds 32 bytes across its call to 'spin'");
+  assert_bool ("the refusal did not name the wrapped bound: " ^ out)
+    (contains out "contract is 4611686018427387903 bytes");
+  assert_bool ("the violated contract still reported E6028: " ^ out)
+    (not (contains out "E6028"))
+
 let test_conflicting_capacity_contracts_are_refused _ =
   let mono, pragmas =
     allocation_prepared
@@ -1586,6 +1669,24 @@ let test_a_depth_parameterized_contract_checks_the_depth _ =
     (contains out "codes=E6049");
   assert_bool ("the refusal did not name the depth and working set: " ^ out)
     (contains out "for depth 3" && contains out "reaches 96 bytes")
+
+(* EX6b: a huge declared `Depth` is checked without iterating once per depth
+   step: the reach at depth 1000000000 is computed directly (32 bytes per
+   activation, so 32000000000 bytes) and the contract is refused E6049. *)
+let test_a_huge_depth_contract_does_not_stall_the_gate _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ hw_requires_depth "spin" 64 1000000000 ]
+      ~bodies:[ growing_recursive_body ] ()
+  in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the huge-depth contract was not refused E6049: " ^ out)
+    (contains out "codes=E6049");
+  assert_bool ("the refusal did not name the depth and reach: " ^ out)
+    (contains out "for depth 1000000000"
+     && contains out "reaches 32000000000 bytes")
 
 let test_a_duplicate_capacity_contract_field_is_refused _ =
   let aum =
@@ -2922,6 +3023,390 @@ let test_the_enclosure_denominator_is_the_goal_list _ =
   | _ -> assert_failure "a row set shorter than the leg's goal list was stated"
   | exception RefinementRows.Incomplete _ -> ()
 
+let test_loop_call_before_allocation_is_refused _ =
+  let bodies =
+    [ "function calm(): Float64 is\n\
+       \        var c: Address[Float64] := allocateBuffer(8);\n\
+       \        c[0] := 1.5;\n\
+       \        return peek(c);\n\
+        end;";
+      "function loopy(): Float64 is\n\
+       \        var acc: Float64 := 0.0;\n\
+       \        for i from 0 to 3 do\n\
+       \            acc := acc + calm();\n\
+       \            var t: Address[Float64] := allocateBuffer(4);\n\
+       \            t[0] := 2.5;\n\
+       \            acc := acc + peek(t);\n\
+       \        end for;\n\
+       \        return acc;\n\
+        end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let tight =
+    gate_probe_in_child ~machine:(tiny_machine_profile 160) ~pragmas mono
+  in
+  assert_bool ("the loop call was not refused E6027: " ^ tight)
+    (contains tight "codes=E6027");
+  assert_bool ("the refusal did not name the loop caller and callee: " ^ tight)
+    (contains tight "loopy -> calm");
+  (* The loop runs four times, so the callee's 64-byte allocation repeats:
+     128 bytes of loop allocations + 4 * 64 = 384 bytes, not 128 + 64. *)
+  let over = gate_probe_in_child ~machine:(tiny_machine_profile 192) ~pragmas mono in
+  assert_bool ("the loop call was not multiplied by the trip count: " ^ over)
+    (contains over "codes=E6027");
+  assert_bool ("the multiplied refusal did not name the loop caller and callee: "
+               ^ over)
+    (contains over "loopy -> calm");
+  let roomy = gate_in_child ~machine:(tiny_machine_profile 384) ~pragmas mono in
+  assert_equal "admitted" roomy
+
+(* EX6b: a recursion whose activation allocates through a callee outside the
+   cycle is unbounded too (E6028). The arena never frees, so bytes an
+   allocating callee leaves behind grow with the recursion depth even when the
+   recursive function allocates nothing itself. *)
+let test_a_recursion_through_an_allocating_callee_is_refused _ =
+  let bodies =
+    [ "function calm(): Float64 is\n\
+       \        var c: Address[Float64] := allocateBuffer(4);\n\
+       \        c[0] := 1.5;\n\
+       \        return peek(c);\n\
+        end;";
+      "function spin(n: Nat64): Float64 is\n\
+       \        if n > 0 then\n\
+       \            return calm() + spin(n - 1);\n\
+       \        end if;\n\
+       \        return 0.0;\n\
+        end;" ]
+  in
+  let mono = allocation_fixture ~bodies in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool
+    ("the recursion through an allocating callee was not refused E6028: " ^ out)
+    (contains out "codes=E6028");
+  assert_bool ("the refusal did not name the cycle: " ^ out)
+    (contains out "'spin' calls itself")
+
+(* EX6b: `au_realloc` is the other heap allocator `Austral.Memory` uses. Its
+   total byte count is charged like `au_calloc`'s product: a constant one is a
+   placement (E6009 when oversized), a dynamic one is refused E6048, and one
+   inside a non-constant loop is refused E6051. *)
+let realloc_static_body =
+  "function resized(): Address[Float64] is\n\
+   \        var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, 32);\n\
+   \        return p;\n\
+    end;"
+
+let realloc_dynamic_body =
+  "function resized(n: Index): Address[Float64] is\n\
+   \        var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, n);\n\
+   \        return p;\n\
+    end;"
+
+let realloc_loop_body =
+  "function resized(n: Index): Float64 is\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        for i from 0 to n do\n\
+   \            var p: Address[Float64] := @embed(Address[Float64], \"au_realloc($1, $2)\", 0, 32);\n\
+   \            p[0] := 1.5;\n\
+   \            acc := acc + peek(p);\n\
+   \        end for;\n\
+   \        return acc;\n\
+    end;"
+
+let test_a_realloc_allocation_is_charged _ =
+  let mono = allocation_fixture ~bodies:[ realloc_static_body ] in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the realloc allocation was not charged: " ^ json)
+    (contains json "\"bytes\":32");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let codes = gate_in_child ~machine:(tiny_machine_profile 16) ~pragmas mono in
+  assert_bool ("the oversized realloc did not refuse E6009: " ^ codes)
+    (contains codes "E6009");
+  let mono, pragmas =
+    allocation_prepared ~pragma_lines:[ "Liquid_Hw_Strict" ]
+      ~bodies:[ realloc_dynamic_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the dynamic realloc was not refused E6048: " ^ out)
+    (contains out "E6048");
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ realloc_loop_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool ("the realloc in an unknown loop was not refused E6051: " ^ out)
+    (contains out "E6051")
+
+(* EX6b: a call through a function pointer is an unknown callee. Under a
+   capacity profile with no `cpu_dram` space the E6050 capacity refusal does
+   not run, so a `Liquid_Hw_Strict` module must still refuse the indirect call
+   as an uncontracted callee (`E6052`) rather than admitting it. *)
+let npu_only_profile =
+  {|{"name":"npu_fixture","topology":{"levels":[{"kind":"blocks","max":1}],"dtypes":["i8"]},"spaces":[{"space":"npu_sram","capacity":256,"alignment":1,"granule":1,"replicas":1,"scope":"host","visible_from":["host"],"within":null,"provenance":{"kind":"spec","source":"EX6 test fixture"}}],"transfers":[]}|}
+
+let test_a_strict_indirect_call_is_refused _ =
+  let open Stages.Mtast in
+  let decl =
+    MFunction
+      ( Id.fresh_decl_id (),
+        Identifier.make_ident "indirect",
+        [],
+        MonoType.MonoDoubleFloat,
+        MReturn
+          (MFptrCall
+             (Identifier.make_ident "fptr", [], MonoType.MonoDoubleFloat)) )
+  in
+  let mono = MonoModule (Identifier.make_mod_name "Indirect", [ decl ]) in
+  let pragmas =
+    [ Common.LiquidPragma ("Profile", "Emit");
+      Common.LiquidPragma ("Hw_Strict", "") ]
+  in
+  let out =
+    gate_probe_in_child ~machine:npu_only_profile ~pragmas mono
+  in
+  assert_bool ("the strict indirect call was not refused E6052: " ^ out)
+    (contains out "codes=E6052");
+  assert_bool ("the strict refusal did not name the caller and pointer: " ^ out)
+    (contains out "'indirect': function pointer 'fptr'");
+  let control =
+    gate_probe_in_child ~machine:npu_only_profile
+      ~pragmas:[ Common.LiquidPragma ("Profile", "Emit") ] mono
+  in
+  assert_bool ("the non-strict indirect call control was refused: " ^ control)
+    (contains control "verdict=admitted")
+
+(* EX6b: calling an allocating local callee inside an unknown-trip loop is an
+   unbounded allocation too: each iteration runs the callee and the arena never
+   frees its block. The scanner follows local callees, including a callee that
+   allocates only through another local callee, and the E6051 refusal names the
+   call site. A call to the same callee outside a loop is still admitted. *)
+let loop_callee_allocates_body =
+  "function calm(): Float64 is\n\
+   \        var c: Address[Float64] := allocateBuffer(4);\n\
+   \        c[0] := 1.5;\n\
+   \        return peek(c);\n\
+   \    end;"
+
+let loop_callee_via_other_body =
+  "function calm2(): Float64 is\n\
+   \        return calm();\n\
+   \    end;"
+
+let loop_call_allocating_body =
+  "function loopy(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            acc := acc + calm2();\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let test_a_loop_call_to_an_allocating_callee_is_refused _ =
+  let mono, pragmas =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ loop_callee_allocates_body; loop_callee_via_other_body;
+                loop_call_allocating_body ] ()
+  in
+  let out =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  assert_bool
+    ("the call to an allocating callee in a while loop was not refused E6051: "
+     ^ out)
+    (contains out "codes=E6051");
+  assert_bool ("the refusal did not name the call site: " ^ out)
+    (contains out "call to calm2");
+  let mono_control, pragmas_control =
+    allocation_prepared
+      ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+      ~bodies:[ loop_callee_allocates_body; loop_callee_via_other_body ] ()
+  in
+  let admitted =
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas_control)
+      mono_control
+  in
+  assert_bool ("the allocating callee control was refused: " ^ admitted)
+    (contains admitted "verdict=admitted")
+
+(* EX6b: a call inside a constant-bound loop whose range is empty never runs,
+   so it is not a call edge. Before this fix the zero-multiplicity edge still
+   made the caller look recursive and refused E6028. *)
+let zero_trip_loop_call_body tripped =
+  Printf.sprintf
+    "function spin(n: Nat64): Float64 is\n\
+     \        var t: Address[Float64] := allocateBuffer(4);\n\
+     \        t[0] := 1.5;\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            var v: Float64 := spin(n - 1);\n\
+     \            acc := acc + v;\n\
+     \            acc := acc + peek(t);\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    tripped
+
+let test_a_zero_trip_loop_call_is_not_an_edge _ =
+  let mono = allocation_fixture ~bodies:[ zero_trip_loop_call_body "1 to 0" ] in
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the zero-trip loop self-call was refused: " ^ out)
+    (contains out "verdict=admitted");
+  (* Control: the same loop with two real iterations is still a recursion. *)
+  let mono = allocation_fixture ~bodies:[ zero_trip_loop_call_body "0 to 1" ] in
+  let out =
+    gate_probe_in_child ~machine:(tiny_machine_profile 256) ~pragmas mono
+  in
+  assert_bool ("the real loop self-call was not refused E6028: " ^ out)
+    (contains out "codes=E6028")
+
+(* EX6b: a callee whose only allocation sits in a `for` loop with an empty
+   constant range (`from 1 to 0`) never allocates. It must not be marked as
+   an allocating callee by the fixed point, and its own empty loop inside a
+   `while` must not be refused `E6051` either. *)
+let zero_trip_helper_body range =
+  Printf.sprintf
+    "function calm(): Float64 is\n\
+     \        var acc: Float64 := 0.0;\n\
+     \        for i from %s do\n\
+     \            var t: Address[Float64] := allocateBuffer(4);\n\
+     \            t[0] := 1.5;\n\
+     \            acc := acc + peek(t);\n\
+     \        end for;\n\
+     \        return acc;\n\
+      end;"
+    range
+
+let loop_call_zero_trip_callee_body =
+  "function loopy(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            acc := acc + calm();\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let zero_trip_loop_in_while_body =
+  "function loopy2(n: Nat64): Float64 is\n\
+   \        var i: Nat64 := n;\n\
+   \        var acc: Float64 := 0.0;\n\
+   \        while i > 0 do\n\
+   \            for j from 1 to 0 do\n\
+   \                var t: Address[Float64] := allocateBuffer(4);\n\
+   \                t[0] := 1.5;\n\
+   \                acc := acc + peek(t);\n\
+   \            end for;\n\
+   \            i := i - 1;\n\
+   \        end while;\n\
+   \        return acc;\n\
+   \    end;"
+
+let test_a_zero_trip_loop_body_allocates_nothing _ =
+  let run bodies =
+    let mono, pragmas =
+      allocation_prepared
+        ~pragma_lines:[ Printf.sprintf "Liquid_Sku(%S)" (tiny_machine_profile 256) ]
+        ~bodies ()
+    in
+    gate_probe_in_child
+      ~pragmas:(Common.LiquidPragma ("Profile", "Emit") :: pragmas) mono
+  in
+  let admitted =
+    run [ zero_trip_helper_body "1 to 0"; loop_call_zero_trip_callee_body;
+          zero_trip_loop_in_while_body ]
+  in
+  assert_bool ("the zero-trip loop allocation was refused E6051: " ^ admitted)
+    (contains admitted "verdict=admitted");
+  (* Control: a one-iteration loop really allocates, so the call in the
+     unknown loop is still refused E6051. *)
+  let control =
+    run [ zero_trip_helper_body "0 to 0"; loop_call_zero_trip_callee_body ]
+  in
+  assert_bool ("the allocating callee control was not refused E6051: " ^ control)
+    (contains control "codes=E6051");
+  assert_bool ("the refusal did not name the call site: " ^ control)
+    (contains control "call to calm")
+
+(* EX6b: a record or union constructor lowers to `__record_new`/`__union_new`,
+   which allocate the constructed value through `au_alloc` in the module
+   arena. The gate must charge that allocation: a 16-field record is 128 bytes,
+   and an `Option` union's widest case has one field, so it is 16 bytes. *)
+let constructor_fixture ?(extra = "") body =
+  let aum =
+    "pragma Unsafe_Module;\n\n"
+    ^ "module body Constructors is\n"
+    ^ "    record Big: Free is\n"
+    ^ "        a: Int64;\n        b: Int64;\n        c: Int64;\n        d: Int64;\n"
+    ^ "        e: Int64;\n        f: Int64;\n        g: Int64;\n        h: Int64;\n"
+    ^ "        i: Int64;\n        j: Int64;\n        k: Int64;\n        l: Int64;\n"
+    ^ "        m: Int64;\n        n: Int64;\n        o: Int64;\n        p: Int64;\n"
+    ^ "    end;\n\n"
+    ^ "    " ^ extra ^ "\n"
+    ^ "    " ^ body ^ "\n"
+    ^ "end module body.\n"
+  in
+  match prepare_source aum with
+  | _, prepared -> prepared.Compiler.prepared_mono
+  | exception Error.Austral_error e ->
+      assert_failure ("the constructor fixture failed the frontend:\n" ^ error_text e)
+
+let constructor_record_body =
+  "function make(): Int64 is\n\
+   \        let r: Big := Big(a => 1, b => 2, c => 3, d => 4, e => 5, f => 6,\n\
+   \                        g => 7, h => 8, i => 9, j => 10, k => 11, l => 12,\n\
+   \                        m => 13, n => 14, o => 15, p => 16);\n\
+   \        return r.a;\n\
+   \    end;"
+
+let constructor_union_body =
+  "function some(n: Int64): Int64 is\n\
+   \        let opt: Option[Int64] := Some(value => n);\n\
+   \        case opt of\n\
+   \            when Some(value: Int64) do\n\
+   \                return value;\n\
+   \            when None do\n\
+   \                return 0;\n\
+   \        end case;\n\
+   \    end;"
+
+let test_a_constructor_allocation_is_charged _ =
+  let mono = constructor_fixture constructor_record_body in
+  let json = HardwareBoundsGate.plan_json mono in
+  assert_bool ("the record constructor was not charged: " ^ json)
+    (contains json "\"name\":\"alloc r\"");
+  assert_bool ("the record constructor was not charged 128 bytes: " ^ json)
+    (contains json "\"bytes\":128");
+  let pragmas = [ Common.LiquidPragma ("Profile", "Emit") ] in
+  let out = gate_probe_in_child ~machine:(tiny_machine_profile 96) ~pragmas mono in
+  assert_bool ("the oversized record constructor was not refused E6009: " ^ out)
+    (contains out "codes=E6009");
+  let mono_union = constructor_fixture constructor_union_body in
+  let json_union = HardwareBoundsGate.plan_json mono_union in
+  assert_bool ("the union constructor was not charged: " ^ json_union)
+    (contains json_union "\"name\":\"alloc opt\"");
+  assert_bool ("the union constructor was not charged 16 bytes: " ^ json_union)
+    (contains json_union "\"bytes\":16")
+
 let suite =
   "CpsLoopLowering" >::: [
       "a bound of 0 executes once (inclusive)" >:: test_zero_bound_loop_is_inclusive;
@@ -2955,8 +3440,10 @@ let suite =
         >:: test_a_constant_initializer_allocation_is_charged;
       "an overflowed constant allocation is refused at compile time"
         >:: test_an_overflowing_constant_allocation_is_refused;
-      "an overflowed loop allocation is refused at compile time"
-        >:: test_an_overflowing_loop_allocation_is_refused;
+            "an overflowed loop allocation is refused at compile time"
+      >:: test_an_overflowing_loop_allocation_is_refused;
+      "an overflowed loop range is refused at compile time"
+      >:: test_an_overflowing_loop_range_is_refused;
       "an oversized allocation is refused at compile time"
         >:: test_an_oversized_allocation_is_refused_at_compile_time;
       "a peak live allocation set is refused at compile time"
@@ -3021,6 +3508,10 @@ let suite =
         >:: test_a_depth_parameterized_contract_admits_growing_recursion;
       "a depth-parameterized contract checks the declared depth"
         >:: test_a_depth_parameterized_contract_checks_the_depth;
+      "a huge depth contract does not stall the gate"
+        >:: test_a_huge_depth_contract_does_not_stall_the_gate;
+      "an overflowing contract reach is refused"
+        >:: test_an_overflowing_contract_reach_is_refused;
       "conflicting capacity contract depths are refused"
         >:: test_conflicting_capacity_contract_depths_are_refused;
       "an allocation bound covers a dynamic shape"
@@ -3053,6 +3544,8 @@ let suite =
         >:: test_a_constant_expression_sizes_an_allocation;
       "a suffix-named user call is not constant arithmetic"
         >:: test_a_suffix_named_user_call_is_not_constant;
+      "a negative constant allocation is refused"
+        >:: test_a_negative_constant_allocation_is_refused;
       "a constant loop allocation is charged per iteration"
         >:: test_a_constant_loop_allocation_is_charged_per_iteration;
       "an allocation in an unknown loop is refused"
@@ -3089,6 +3582,22 @@ let suite =
       >:: test_the_erasure_denominator_is_the_build;
       "the enclosure denominator is the leg's goal list"
       >:: test_the_enclosure_denominator_is_the_goal_list;
+      "a call before a loop allocation sees earlier iterations"
+        >:: test_loop_call_before_allocation_is_refused;
+      "a recursion through an allocating callee is refused"
+        >:: test_a_recursion_through_an_allocating_callee_is_refused;
+      "a realloc allocation is charged"
+        >:: test_a_realloc_allocation_is_charged;
+      "a strict indirect call is refused"
+        >:: test_a_strict_indirect_call_is_refused;
+      "a loop call to an allocating callee is refused"
+        >:: test_a_loop_call_to_an_allocating_callee_is_refused;
+      "a zero-trip loop call is not an edge"
+        >:: test_a_zero_trip_loop_call_is_not_an_edge;
+      "a zero-trip loop body allocates nothing"
+        >:: test_a_zero_trip_loop_body_allocates_nothing;
+      "a constructor allocation is charged"
+        >:: test_a_constructor_allocation_is_charged;
     ]
 
 let () = run_test_tt_main suite

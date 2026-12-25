@@ -114,10 +114,9 @@ type walk = {
      bounds are constants (`Some 1` outside every loop), or `None` inside a
      `while` or a non-constant `for`. An allocation in a constant-trip loop is
      charged once per iteration because the arena never frees it; an
-     allocation in an unknown-trip loop is recorded in {!loop_allocs} and
-     refused under a declared capacity (`E6051`). *)
+     allocation in an unknown-trip loop is charged at saturation and refused
+     by the separate unbounded-loop scan (`E6051`). *)
   mutable loop_mult: int option;
-  mutable loop_allocs: (string * int) list;
   (* EX6b: the declared `Allocation` bound of the declaration being walked,
      when it has one. A dynamic-size allocation covered by the bound is charged
      in the placement plan at that bound, so E6009/E6010 see the bytes. *)
@@ -126,10 +125,13 @@ type walk = {
   const_temps: (string, int64) Hashtbl.t;
   (* EX6b constant resolution: the module's `constant` initializers by name. *)
   consts: (string, mexpr) Hashtbl.t;
+  (* EX6b union layouts: a union monomorph's widest case field count. *)
+  unions: (Id.mono_id, int) Hashtbl.t;
 }
 
 let new_walk ?(allocators = [])
-    ?(consts: (string, mexpr) Hashtbl.t = Hashtbl.create 4) () =
+    ?(consts: (string, mexpr) Hashtbl.t = Hashtbl.create 4)
+    ?(unions: (Id.mono_id, int) Hashtbl.t = Hashtbl.create 4) () =
   {
     step = 0;
     nodes = 0;
@@ -144,10 +146,10 @@ let new_walk ?(allocators = [])
     dynamic_allocs = [];
     fptr_calls = [];
     loop_mult = Some 1;
-    loop_allocs = [];
     dynamic_bound = None;
     const_temps = Hashtbl.create 16;
     consts;
+    unions;
   }
 
 (* The declaration's tiles, installed before its body is walked. A tile's
@@ -171,7 +173,6 @@ let set_tiles ?(allocators = []) (w: walk) (body: mstmt) : unit =
   w.dynamic_allocs <- [];
   w.fptr_calls <- [];
   w.loop_mult <- Some 1;
-  w.loop_allocs <- [];
   w.dynamic_bound <- None;
   Hashtbl.reset w.const_temps;
   let tiles = body_tiles ~allocators body in
@@ -223,6 +224,38 @@ let module_constants (MonoModule (_, decls) : mono_module) :
       | _ -> ())
     decls;
   consts
+
+(* EX6b: record and union constructors lower to `__record_new`/`__union_new`,
+   which allocate the constructed value in the module arena through `au_alloc`.
+   Their byte sizes are the lowering's own: a record is `max(fields * 8, 8)`,
+   and a union is `(max_fields + 1) * 8` from its monomorph layout (16 when the
+   layout is not registered). *)
+let union_fields_of_decls (MonoModule (_, decls) : mono_module) :
+    (Id.mono_id, int) Hashtbl.t =
+  let unions = Hashtbl.create 8 in
+  List.iter
+    (function
+      | MUnionMonomorph (id, cases) ->
+          let max_fields =
+            List.fold_left
+              (fun acc (MonoCase (_, slots)) -> max acc (List.length slots))
+              0 cases
+          in
+          Hashtbl.replace unions id max_fields
+      | _ -> ())
+    decls;
+  unions
+
+let constructor_bytes ~(unions: (Id.mono_id, int) Hashtbl.t) (e: mexpr) :
+    int option =
+  match e with
+  | MRecordConstructor (_, fields) -> Some (max (List.length fields * 8) 8)
+  | MUnionConstructor (MonoNamedType id, _, _) -> (
+      match Hashtbl.find_opt unions id with
+      | Some max_fields -> Some ((max_fields + 1) * 8)
+      | None -> Some 16)
+  | MUnionConstructor (_, _, _) -> Some 16
+  | _ -> None
 
 (* EX6b local constant resolution: the frontend binds an integer literal to a
    temporary (`MLetTmp _t207, MIntConstant "0"`) before it is used, and a
@@ -334,9 +367,36 @@ let checked_product (a: int64) (b: int64) : int option =
     if bytes > Int64.of_int max_int then Some max_int
     else Some (Int64.to_int bytes)
 
+(* A negative constant size or count is not a zero-byte allocation: the
+   lowering passes it to `au_calloc`, so it must be charged and refused, not
+   dropped. Saturate it to the largest byte figure like an overflow. *)
+let checked_allocation_product (a: int64) (b: int64) : int option =
+  if a < 0L || b < 0L then Some max_int
+  else checked_product a b
+
+(* A one-argument allocation size (`au_realloc`'s total bytes): zero charges
+   nothing, a negative figure saturates like a negative product, and a figure
+   over OCaml's `max_int` saturates so the placement gate refuses it. *)
+let checked_allocation_bytes (b: int64) : int option =
+  if b < 0L then Some max_int
+  else if b = 0L then None
+  else if b > Int64.of_int max_int then Some max_int
+  else Some (Int64.to_int b)
+
 let checked_mul_int (a: int) (b: int) : int option =
   if a < 0 || b < 0 || (a > 0 && b > max_int / a) then None
   else Some (a * b)
+
+(* The multiplier of a loop body against its enclosing loop. An empty
+   constant range (`from 1 to 0`) executes no iteration, so its product is 0
+   even inside an unknown outer loop (whose multiplier is `None`). *)
+let loop_product (outer: int option) (iterations: int option) : int option =
+  match iterations with
+  | Some 0 -> Some 0
+  | _ -> (
+      match outer, iterations with
+      | Some mult, Some iterations -> checked_mul_int mult iterations
+      | _ -> None)
 
 (* EX6b: a `for i from A to B` loop runs `B - A + 1` times (inclusive, as the
    lowering does); two constant bounds give that count, anything else is
@@ -348,8 +408,12 @@ let loop_iterations (consts: (string, mexpr) Hashtbl.t)
         const_bytes_in consts temps to_value with
   | Some lo, Some hi ->
       if hi < lo then Some 0
-      else if Int64.sub hi lo >= Int64.of_int (max_int - 1) then None
-      else Some (Int64.to_int (Int64.add (Int64.sub hi lo) 1L))
+      else
+        (match checked_sub64 hi lo with
+        | None -> None
+        | Some diff ->
+            if diff >= Int64.of_int (max_int - 1) then None
+            else Some (Int64.to_int diff + 1))
   | _ -> None
 
 let allocation_bytes (consts: (string, mexpr) Hashtbl.t)
@@ -358,8 +422,12 @@ let allocation_bytes (consts: (string, mexpr) Hashtbl.t)
   match e with
   | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" -> (
       match const_bytes_in consts temps size, const_bytes_in consts temps count with
-      | Some s, Some c -> checked_product s c
+      | Some s, Some c -> checked_allocation_product s c
       | _ -> None)
+  | MEmbed (_, code, [_ptr; total]) when String.trim code = "au_realloc($1, $2)" -> (
+      match const_bytes_in consts temps total with
+      | Some bytes -> checked_allocation_bytes bytes
+      | None -> None)
   | MGenericFuncall (id, [count], _rt) -> (
       match List.assoc_opt id allocators, const_bytes_in consts temps count with
       | Some pointer_ty, Some c -> (
@@ -367,7 +435,7 @@ let allocation_bytes (consts: (string, mexpr) Hashtbl.t)
           | Some element ->
               let size = mono_ty_bytes element in
               if size <= 0 then None
-              else checked_product (Int64.of_int size) c
+              else checked_allocation_product (Int64.of_int size) c
           | None -> None)
       | _ -> None)
   | _ -> None
@@ -383,6 +451,8 @@ let allocation_is_dynamic (consts: (string, mexpr) Hashtbl.t)
   | MEmbed (_, code, [size; count]) when String.trim code = "au_calloc($1, $2)" ->
       Option.is_none (const_bytes_in consts temps size)
       || Option.is_none (const_bytes_in consts temps count)
+  | MEmbed (_, code, [_ptr; total]) when String.trim code = "au_realloc($1, $2)" ->
+      Option.is_none (const_bytes_in consts temps total)
   | MGenericFuncall (id, [count], _rt) when List.mem_assoc id allocators ->
       Option.is_none (const_bytes_in consts temps count)
   | _ -> false
@@ -390,9 +460,7 @@ let allocation_is_dynamic (consts: (string, mexpr) Hashtbl.t)
 let charge_allocation_bytes (w: walk) ~(name: string) ~(first: int)
     (bytes: int) : unit =
   match w.loop_mult with
-  | None ->
-      w.loop_allocs <- (name, first) :: w.loop_allocs;
-      w.allocs <- (name, max_int, first) :: w.allocs
+  | None -> w.allocs <- (name, max_int, first) :: w.allocs
   | Some mult -> (
       match checked_mul_int bytes mult with
       | Some 0 -> ()
@@ -402,21 +470,20 @@ let charge_allocation_bytes (w: walk) ~(name: string) ~(first: int)
              total is still a known oversized figure, so saturate to the
              largest byte count and let the placement gate refuse it (E6009)
              instead of charging one iteration. *)
-          w.loop_allocs <- (name, first) :: w.loop_allocs;
           w.allocs <- (name, max_int, first) :: w.allocs)
 
 let charge_allocation (w: walk) ~(name: string) ~(first: int) (e: mexpr) : unit =
   match allocation_bytes w.consts w.const_temps w.allocators e with
   | Some bytes -> charge_allocation_bytes w ~name ~first bytes
-  | None ->
-      if allocation_is_dynamic w.consts w.const_temps w.allocators e then begin
-        match w.dynamic_bound with
-        | Some bytes -> charge_allocation_bytes w ~name ~first bytes
-        | None ->
-            w.dynamic_allocs <- (name, first) :: w.dynamic_allocs;
-            if w.loop_mult = None then
-              w.loop_allocs <- (name, first) :: w.loop_allocs
-      end
+  | None -> (
+      match constructor_bytes ~unions:w.unions e with
+      | Some bytes -> charge_allocation_bytes w ~name ~first bytes
+      | None ->
+          if allocation_is_dynamic w.consts w.const_temps w.allocators e then begin
+            match w.dynamic_bound with
+            | Some bytes -> charge_allocation_bytes w ~name ~first bytes
+            | None -> w.dynamic_allocs <- (name, first) :: w.dynamic_allocs
+          end)
 
 let flush_allocations (w: walk) ~(last: int) : unit =
   List.iter
@@ -503,10 +570,8 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       w.loops <- start :: w.loops;
       let saved = w.loop_mult in
       w.loop_mult <-
-        (match w.loop_mult,
-               loop_iterations w.consts w.const_temps from_value to_value with
-        | Some mult, Some iterations -> checked_mul_int mult iterations
-        | _ -> None);
+        loop_product w.loop_mult
+          (loop_iterations w.consts w.const_temps from_value to_value);
       let index_key = ident_string index in
       let hidden = hide_consts w.const_temps [ index_key ] in
       let last = walk_stmt w body in
@@ -674,7 +739,8 @@ let plan_json ?(lane = "emit") ?(allocation_bounds = [])
     (MonoModule (module_name, decls) : mono_module) : string =
   let allocators = RegTile.allocators_of_decls decls in
   let consts = module_constants (MonoModule (module_name, decls)) in
-  let w = new_walk ~allocators ~consts () in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
+  let w = new_walk ~allocators ~consts ~unions () in
   let set_bound name =
     w.dynamic_bound <- List.assoc_opt name allocation_bounds
   in
@@ -947,8 +1013,10 @@ let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
     (string * string) list =
   let allocators = RegTile.allocators_of_decls decls in
   let consts = module_constants (MonoModule (module_name, decls)) in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
   let is_alloc temps e =
     allocation_bytes consts temps allocators e <> None
+    || constructor_bytes ~unions e <> None
     || allocation_is_dynamic consts temps allocators e
   in
   let label_of temps e =
@@ -970,6 +1038,77 @@ let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
           Hashtbl.replace tile_names tile.RegTile.t_tmp ())
       (body_tiles ~allocators body)
   in
+  (* EX6b: a call to a local callee that allocates is an allocation site of
+     the caller too. The callee allocates when its body allocates directly or
+     calls another local callee that does; the arena never frees, so a call
+     inside an unknown-trip loop adds one block per iteration. *)
+  let allocating : (string, unit) Hashtbl.t = Hashtbl.create 8 in
+  let decl_names = Hashtbl.create 16 in
+  let meth_names = Hashtbl.create 8 in
+  let known = Hashtbl.create 32 in
+  let foreign_ids = Hashtbl.create 8 in
+  let call_bodies = ref [] in
+  List.iter
+    (function
+      | MFunction (id, name, _, _, body) ->
+          let label = ident_string name in
+          Hashtbl.replace decl_names id label;
+          Hashtbl.replace known label ();
+          call_bodies := (label, body) :: !call_bodies
+      | MForeignFunction (id, name, _, _, _, _) ->
+          let label = ident_string name in
+          Hashtbl.replace decl_names id label;
+          Hashtbl.replace known label ();
+          Hashtbl.replace foreign_ids id ()
+      | MFunctionMonomorph (id, _, _, body) ->
+          let label = mono_label id in
+          Hashtbl.replace known label ();
+          if not (List.mem_assoc id allocators) then
+            call_bodies := (label, body) :: !call_bodies
+      | MMethodMonomorph (id, _, _, body) ->
+          let label = mono_label id in
+          Hashtbl.replace known label ();
+          call_bodies := (label, body) :: !call_bodies
+      | MConcreteInstance (_, _, _, methods) ->
+          List.iter
+            (fun (MConcreteMethod (id, _, _, _, body)) ->
+              let label = concrete_method_label id in
+              Hashtbl.replace meth_names id label;
+              Hashtbl.replace known label ();
+              call_bodies := (label, body) :: !call_bodies)
+            methods
+      | _ -> ())
+    decls;
+  let call_bodies = List.rev !call_bodies in
+  let resolve_concrete decl_id q =
+    if Hashtbl.mem foreign_ids decl_id then None
+    else
+      match Hashtbl.find_opt decl_names decl_id with
+      | Some name -> Some name
+      | None ->
+          if equal_module_name (source_module_name q) module_name then
+            let name = ident_string (original_name q) in
+            if Hashtbl.mem known name then Some name else None
+          else None
+  in
+  let resolve_method meth_id q =
+    match Hashtbl.find_opt meth_names meth_id with
+    | Some name -> Some name
+    | None ->
+        if equal_module_name (source_module_name q) module_name then
+          let name = ident_string (original_name q) in
+          if Hashtbl.mem known name then Some name else None
+        else None
+  in
+  let callee_label e =
+    match e with
+    | MConcreteFuncall (decl_id, q, _, _) -> resolve_concrete decl_id q
+    | MConcreteMethodCall (meth_id, q, _, _) -> resolve_method meth_id q
+    | MGenericFuncall (id, _, _) | MGenericMethodCall (_, id, _, _) ->
+        let name = mono_label id in
+        if Hashtbl.mem known name then Some name else None
+    | _ -> None
+  in
   let rec scan_expr ~(unknown: bool) ~(skip_root: bool)
       (temps: (string, int64) Hashtbl.t) acc (e: mexpr) : string list =
     let acc =
@@ -984,6 +1123,14 @@ let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
     | MConcreteFuncall (_, _, args, _) | MGenericFuncall (_, args, _)
     | MConcreteMethodCall (_, _, args, _) | MGenericMethodCall (_, _, args, _)
     | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+        let acc =
+          if unknown then
+            match callee_label e with
+            | Some name when Hashtbl.mem allocating name ->
+                ("call to " ^ name) :: acc
+            | _ -> acc
+          else acc
+        in
         List.fold_left
           (fun acc arg -> scan_expr ~unknown ~skip_root:false temps acc arg)
           acc args
@@ -1072,14 +1219,17 @@ let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
     | MFor (index, from_value, to_value, body) ->
         let acc = scan_expr ~unknown ~skip_root:false temps acc from_value in
         let acc = scan_expr ~unknown ~skip_root:false temps acc to_value in
-        let loop_unknown =
-          unknown
-          || Option.is_none (loop_iterations consts temps from_value to_value)
-        in
-        let saved = hide_consts temps [ ident_string index ] in
-        let acc = scan_stmt ~unknown:loop_unknown temps acc body in
-        restore_consts temps saved;
-        acc
+        let iterations = loop_iterations consts temps from_value to_value in
+        (* An empty constant range (`from 1 to 0`) runs no iteration, so its
+           body allocates and calls nothing, even inside an unknown loop or
+           the allocating-callee fixed point. *)
+        if iterations = Some 0 then acc
+        else
+          let loop_unknown = unknown || Option.is_none iterations in
+          let saved = hide_consts temps [ ident_string index ] in
+          let acc = scan_stmt ~unknown:loop_unknown temps acc body in
+          restore_consts temps saved;
+          acc
     | MBorrow { rename; body; _ } ->
         let saved = hide_consts temps [ ident_string rename ] in
         let acc = scan_stmt ~unknown temps acc body in
@@ -1106,6 +1256,27 @@ let unbounded_loop_allocations (MonoModule (module_name, decls) : mono_module) :
         Hashtbl.remove temps (ident_string name);
         scan_expr ~unknown ~skip_root:false temps acc value
   in
+  let scan_sites ~unknown body =
+    set_tiles body;
+    let temps = Hashtbl.create 16 in
+    List.rev (scan_stmt ~unknown temps [] body)
+  in
+  (* Fixed point: a callee that allocates itself or calls one that does is an
+     allocating callee. *)
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun (label, body) ->
+        if
+          (not (Hashtbl.mem allocating label))
+          && scan_sites ~unknown:true body <> []
+        then begin
+          Hashtbl.replace allocating label ();
+          changed := true
+        end)
+      call_bodies
+  done;
   List.concat_map
     (fun decl ->
       match decl with
@@ -1252,7 +1423,10 @@ type capacity_contract = {
 type cap_summary = {
   cs_name: string;
   cs_self_peak: int;
-  cs_calls: (string * int) list;
+  (* EX6b: `(callee, held bytes, call multiplicity)`. A call inside a
+     constant-bound `for` loop runs once per iteration, and the arena never
+     frees, so the callee's footprint repeats with the loop's trip count. *)
+  cs_calls: (string * int * int) list;
 }
 
 type cap_walk = {
@@ -1268,10 +1442,11 @@ type cap_walk = {
   mutable cw_mult: int option;
   cw_const_temps: (string, int64) Hashtbl.t;
   cw_consts: (string, mexpr) Hashtbl.t;
+  cw_unions: (Id.mono_id, int) Hashtbl.t;
   cw_external_contracts: (string, unit) Hashtbl.t;
   mutable cw_live: int;
   mutable cw_peak: int;
-  mutable cw_calls: (string * int) list;
+  mutable cw_calls: (string * int * int) list;
 }
 
 let cap_add (a: int) (b: int) : int =
@@ -1290,14 +1465,21 @@ let cap_charge (cw: cap_walk) (value: mexpr) : unit =
   in
   match allocation_bytes cw.cw_consts cw.cw_const_temps cw.cw_allocators value with
   | Some bytes -> charge bytes
-  | None ->
-      if allocation_is_dynamic cw.cw_consts cw.cw_const_temps cw.cw_allocators value then
-        match cw.cw_dynamic_bound with
-        | Some bytes -> charge bytes
-        | None -> ()
+  | None -> (
+      match constructor_bytes ~unions:cw.cw_unions value with
+      | Some bytes -> charge bytes
+      | None ->
+          if allocation_is_dynamic cw.cw_consts cw.cw_const_temps cw.cw_allocators value then
+            match cw.cw_dynamic_bound with
+            | Some bytes -> charge bytes
+            | None -> ())
 
 let cap_record_call (cw: cap_walk) (name: string) : unit =
-  cw.cw_calls <- (name, cw.cw_live) :: cw.cw_calls
+  let mult = Option.value cw.cw_mult ~default:max_int in
+  (* A call inside a constant-bound loop whose range is empty (`from 1 to 0`)
+     never runs. Recording it as an edge with multiplicity 0 would still make
+     the callee look reachable, so a self-call there refused E6028 wrongly. *)
+  if mult > 0 then cw.cw_calls <- (name, cw.cw_live, mult) :: cw.cw_calls
 
 let external_contract_for (cw: cap_walk) (q: qident) : string option =
   let original = ident_string (original_name q) in
@@ -1396,14 +1578,29 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
       cap_walk_expr cw to_value;
       let saved = cw.cw_mult in
       cw.cw_mult <-
-        (match cw.cw_mult,
-               loop_iterations cw.cw_consts cw.cw_const_temps from_value
-                 to_value with
-        | Some mult, Some iterations -> checked_mul_int mult iterations
-        | _ -> None);
+        loop_product cw.cw_mult
+          (loop_iterations cw.cw_consts cw.cw_const_temps from_value
+             to_value);
+      let before_calls = cw.cw_calls in
       let hidden = hide_consts cw.cw_const_temps [ ident_string index ] in
       cap_walk_stmt cw body;
       restore_consts cw.cw_const_temps hidden;
+      (* A call inside the loop body sees the allocations of every earlier
+         iteration too: the arena never frees them. The live count at the end
+         of the body walk is the loop's full allocation total, an upper bound
+         for every call site in the body. *)
+      let rec split_new acc = function
+        | xs when xs == before_calls -> (acc, xs)
+        | x :: rest -> split_new (x :: acc) rest
+        | [] -> (acc, [])
+      in
+      let new_calls, old_calls = split_new [] cw.cw_calls in
+      let end_live = cw.cw_live in
+      cw.cw_calls <-
+        List.map
+          (fun (name, live, mult) -> (name, max live end_live, mult))
+          (List.rev new_calls)
+        @ old_calls;
       cw.cw_mult <- saved
   | MBorrow { rename; body; _ } ->
       let saved = hide_consts cw.cw_const_temps [ ident_string rename ] in
@@ -1708,8 +1905,12 @@ let uncontracted_calls ~(contracts: (string * capacity_contract) list)
               note caller original
         end
     | MGenericFuncall (_, args, _) | MGenericMethodCall (_, _, args, _)
-    | MFptrCall (_, args, _) | MEmbed (_, _, args) ->
+    | MEmbed (_, _, args) ->
         List.iter (scan_expr caller) args
+    | MFptrCall (id, args, _) ->
+        List.iter (scan_expr caller) args;
+        note caller
+          (Printf.sprintf "function pointer '%s'" (ident_string id))
     | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _)
     | MSlotAccessor (inner, _, _) | MPointerSlotAccessor (inner, _, _) ->
         scan_expr caller inner
@@ -1781,6 +1982,7 @@ let uncontracted_calls ~(contracts: (string * capacity_contract) list)
 let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_module) : cap_summary list =
   let allocators = RegTile.allocators_of_decls decls in
   let consts = module_constants (MonoModule (module_name, decls)) in
+  let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
   let known = Hashtbl.create 16 in
   let decl_names = Hashtbl.create 16 in
   let meth_names = Hashtbl.create 16 in
@@ -1867,6 +2069,7 @@ let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_m
       cw_mult = Some 1;
       cw_const_temps = Hashtbl.create 16;
       cw_consts = consts;
+      cw_unions = unions;
       cw_external_contracts = external_contract_names;
       cw_live = 0;
       cw_peak = 0;
@@ -1911,7 +2114,7 @@ let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_m
   @ foreign_summaries
   @ external_summaries
 
-let tarjan_sccs (count: int) (edges: (int * int) list array) : int list list =
+let tarjan_sccs (count: int) (edges: (int * 'a) list array) : int list list =
   let index = Array.make count (-1) in
   let low = Array.make count 0 in
   let onstack = Array.make count false in
@@ -1973,26 +2176,44 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
       (fun i node ->
         let per_callee = Hashtbl.create 4 in
         List.iter
-          (fun (callee, live) ->
+          (fun (callee, live, mult) ->
             match Hashtbl.find_opt index callee with
-            | Some j -> (
-                match Hashtbl.find_opt per_callee j with
-                | Some old when old >= live -> ()
-                | _ -> Hashtbl.replace per_callee j live)
+            | Some j ->
+                let sites =
+                  Option.value (Hashtbl.find_opt per_callee j) ~default:[]
+                in
+                if not (List.mem (live, mult) sites) then
+                  Hashtbl.replace per_callee j ((live, mult) :: sites)
             | None -> ())
           node.cs_calls;
         edges.(i) <-
-          Hashtbl.fold (fun j live acc -> (j, live) :: acc) per_callee [])
+          Hashtbl.fold (fun j sites acc -> (j, sites) :: acc) per_callee [])
       nodes;
-    let total = Array.make count 0 in
+    let sat_mul a b =
+      if a <= 0L || b <= 0L then 0L
+      else if a > Int64.div Int64.max_int b then Int64.max_int
+      else Int64.mul a b
+    in
+    let sat_add a b =
+      if a > Int64.sub Int64.max_int b then Int64.max_int else Int64.add a b
+    in
+    let site_reach ((live, mult): int * int) (callee_total: int64) : int64 =
+      sat_add (Int64.of_int live) (sat_mul (Int64.of_int mult) callee_total)
+    in
+    (* Sums use int64 so a contract or capacity near OCaml's `max_int` cannot
+       wrap a reach below its bound: two int values add up inside int64. *)
+    let total = Array.make count 0L in
     let peak_edge = Array.make count None in
     let reported = Array.make count false in
     (* A contracted SCC's total is its declared contract, not its own peak;
        a caller that composes against it must name that bound, not the smaller
        self peak it was computed from. *)
     let contracted_terminal = Array.make count false in
+    let capacity64 = Int64.of_int capacity in
     Array.iteri
-      (fun i node -> if node.cs_self_peak > capacity then reported.(i) <- true)
+      (fun i node ->
+        if Int64.of_int node.cs_self_peak > capacity64 then
+          reported.(i) <- true)
       nodes;
     let refusals = ref [] in
     List.iter
@@ -2004,28 +2225,35 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                (fun i -> List.exists (fun (j, _) -> j = i) edges.(i))
                scc
         in
-        let per_activation =
-          List.fold_left
-            (fun peak i -> max peak nodes.(i).cs_self_peak)
-            0 scc
-        in
         List.iter
           (fun i ->
-            let best = ref nodes.(i).cs_self_peak in
+            let best = ref (Int64.of_int nodes.(i).cs_self_peak) in
             let best_edge = ref None in
             List.iter
-              (fun (j, live) ->
-                if not (in_scc j) then begin
-                  let reach = live + total.(j) in
-                  if reach > !best then begin
-                    best := reach;
-                    best_edge := Some (j, live)
-                  end
-                end)
+              (fun (j, sites) ->
+                if not (in_scc j) then
+                  List.iter
+                    (fun ((live, mult) as site) ->
+                      let reach = site_reach site total.(j) in
+                      if reach > !best then begin
+                        best := reach;
+                        best_edge := Some (j, live, mult)
+                      end)
+                    sites)
               edges.(i);
             total.(i) <- !best;
             peak_edge.(i) <- !best_edge)
           scc;
+        (* An activation's footprint is its own peak and the bytes reachable
+           through callees outside the group: the arena never frees, so bytes
+           an allocating callee leaves behind grow with the recursion depth
+           too. A cycle whose members allocate nothing themselves but call an
+           allocating callee is therefore unbounded as well. *)
+        let per_activation =
+          List.fold_left
+            (fun peak i -> max peak total.(i))
+            0L scc
+        in
         let all_contracted =
           List.for_all
             (fun i -> Hashtbl.mem contract_of nodes.(i).cs_name)
@@ -2034,7 +2262,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
         if all_contracted then begin
           let violations = ref [] in
           let bound_of i =
-            (Hashtbl.find contract_of nodes.(i).cs_name).cc_bytes
+            Int64.of_int (Hashtbl.find contract_of nodes.(i).cs_name).cc_bytes
           in
           let depth_of i =
             (Hashtbl.find contract_of nodes.(i).cs_name).cc_depth
@@ -2047,7 +2275,6 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                 if List.for_all (fun d -> d = d0) rest then Some d0
                 else None
           in
-          let bases = List.map (fun i -> (i, total.(i))) scc in
           (match uniform_depth with
           | None ->
               violations :=
@@ -2061,33 +2288,35 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
             (fun i ->
               let name = nodes.(i).cs_name in
               let bound = bound_of i in
-              if bound > capacity then
+              if bound > capacity64 then
                 violations :=
                   Printf.sprintf
-                    "'%s' declares a %d byte capacity contract, over the %d byte \
+                    "'%s' declares a %Ld byte capacity contract, over the %Ld byte \
                      capacity of memory space '%s'"
-                    name bound capacity space
+                    name bound capacity64 space
                   :: !violations;
-              if nodes.(i).cs_self_peak > bound then
+              if Int64.of_int nodes.(i).cs_self_peak > bound then
                 violations :=
                   Printf.sprintf
-                    "'%s' declares a %d byte capacity contract, but its own peak \
+                    "'%s' declares a %Ld byte capacity contract, but its own peak \
                      is %d bytes"
                     name bound nodes.(i).cs_self_peak
                   :: !violations;
               List.iter
-                (fun (j, live) ->
-                  if not (in_scc j) then begin
-                    let callee = nodes.(j).cs_name in
-                    let reach = live + total.(j) in
-                    if reach > bound then
-                      violations :=
-                        Printf.sprintf
-                          "'%s' declares a %d byte capacity contract, but its call \
-                           to '%s' reaches %d bytes"
-                          name bound callee reach
-                        :: !violations
-                  end)
+                (fun (j, sites) ->
+                  if not (in_scc j) then
+                    List.iter
+                      (fun (site) ->
+                        let callee = nodes.(j).cs_name in
+                        let reach = site_reach site total.(j) in
+                        if reach > bound then
+                          violations :=
+                            Printf.sprintf
+                              "'%s' declares a %Ld byte capacity contract, but its call \
+                               to '%s' reaches %Ld bytes"
+                              name bound callee reach
+                            :: !violations)
+                      sites)
                 edges.(i)
             )
             scc;
@@ -2100,19 +2329,25 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                   let name = nodes.(i).cs_name in
                   let bound = bound_of i in
                   List.iter
-                    (fun (j, live) ->
+                    (fun (j, sites) ->
                       if in_scc j then begin
                         let callee = nodes.(j).cs_name in
                         let callee_bound = bound_of j in
-                        if live + callee_bound > bound then
-                          violations :=
-                            Printf.sprintf
-                              "'%s' declares a %d byte capacity contract, but \
-                               holds %d bytes across its call to '%s', whose \
-                               contract is %d bytes (sum %d)"
-                              name bound live callee callee_bound
-                              (live + callee_bound)
-                            :: !violations
+                        List.iter
+                          (fun (live, mult) ->
+                            let sum =
+                              sat_add (Int64.of_int live)
+                                (sat_mul (Int64.of_int mult) callee_bound)
+                            in
+                            if sum > bound then
+                              violations :=
+                                Printf.sprintf
+                                  "'%s' declares a %Ld byte capacity contract, but \
+                                   holds %d bytes across its call to '%s', whose \
+                                   contract is %Ld bytes (sum %Ld)"
+                                  name bound live callee callee_bound sum
+                                :: !violations)
+                          sites
                       end)
                     edges.(i))
                 scc
@@ -2120,37 +2355,111 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
               (* Depth-parameterized bound: compute the peak reachable through
                  at most `depth` nested activations. The contracts bound the
                  result; they are not yet assumed while computing it, so a
-                 group whose declared depth is too small refuses `E6049`. *)
-              let base = Array.make count 0 in
-              List.iter
-                (fun (i, b) -> base.(i) <- b)
-                bases;
-              let cur = Array.copy base in
-              let next = Array.make count 0 in
-              for _step = 2 to depth do
-                List.iter
-                  (fun i ->
-                    let best = ref base.(i) in
-                    List.iter
-                      (fun (j, live) ->
-                        if in_scc j then
-                          best := max !best (live + cur.(j)))
-                      edges.(i);
-                    next.(i) <- !best)
-                  scc;
-                List.iter (fun i -> cur.(i) <- next.(i)) scc
-              done;
-              List.iter
-                (fun i ->
+                 group whose declared depth is too small refuses `E6049`.
+                 The reach is the max-plus expression
+                 (I ⊕ A ⊕ ... ⊕ A^{depth-1}) ⊗ v1 over the group's internal
+                 call edges (A[i][j] = bytes held on i -> j, v1 = each
+                 member's own reachable total). Binary exponentiation of
+                 that max-plus sum takes O(|group|^3 log depth) steps;
+                 iterating once per declared depth let a huge `Depth` stall
+                 the gate. *)
+              let members = scc in
+              let nmem = List.length members in
+              let slot = Hashtbl.create (max 4 nmem) in
+              List.iteri (fun p i -> Hashtbl.replace slot i p) members;
+              let base =
+                Array.of_list (List.map (fun i -> total.(i)) members)
+              in
+              let neg = Int64.min_int in
+              let add a b =
+                if a = neg || b = neg then neg
+                else if a > Int64.sub Int64.max_int b then Int64.max_int
+                else Int64.add a b
+              in
+              let max_mat u v =
+                Array.init nmem (fun p ->
+                  Array.init nmem (fun q -> max u.(p).(q) v.(p).(q)))
+              in
+              let mul u v =
+                let r = Array.make_matrix nmem nmem neg in
+                for p = 0 to nmem - 1 do
+                  for k = 0 to nmem - 1 do
+                    let uk = u.(p).(k) in
+                    if uk <> neg then
+                      for q = 0 to nmem - 1 do
+                        let vkq = v.(k).(q) in
+                        if vkq <> neg then
+                          let cand = add uk vkq in
+                          if cand > r.(p).(q) then r.(p).(q) <- cand
+                      done
+                  done
+                done;
+                r
+              in
+              let a_mat = Array.make_matrix nmem nmem neg in
+              List.iteri
+                (fun p i ->
+                  List.iter
+                    (fun (j, sites) ->
+                      match Hashtbl.find_opt slot j with
+                      | Some q ->
+                          List.iter
+                            (fun (live, mult) ->
+                              (* A call repeated by a constant loop keeps
+                                 one callee footprint per iteration. The
+                                 group's contract bounds that footprint, so
+                                 `(mult - 1) * bound` is a safe addition. *)
+                              let w =
+                                sat_add (Int64.of_int live)
+                                  (sat_mul (Int64.of_int (mult - 1))
+                                     (bound_of j))
+                              in
+                              if w > a_mat.(p).(q) then a_mat.(p).(q) <- w)
+                            sites
+                      | None -> ())
+                    edges.(i))
+                members;
+              let ident = Array.make_matrix nmem nmem neg in
+              for p = 0 to nmem - 1 do ident.(p).(p) <- 0L done;
+              let zero = Array.make_matrix nmem nmem neg in
+              (* `res_sum` = I ⊕ ... ⊕ A^{used-1}; `block_sum`/`block_pow`
+                 cover the current power-of-two block. *)
+              let rec power_sum n res_sum res_pow blk_sum blk_pow =
+                if n = 0 then res_sum
+                else
+                  let res_sum, res_pow =
+                    if n land 1 = 1 then
+                      (max_mat res_sum (mul res_pow blk_sum),
+                       mul res_pow blk_pow)
+                    else (res_sum, res_pow)
+                  in
+                  let blk_sum = max_mat blk_sum (mul blk_pow blk_sum) in
+                  let blk_pow = mul blk_pow blk_pow in
+                  power_sum (n lsr 1) res_sum res_pow blk_sum blk_pow
+              in
+              let total_mat =
+                power_sum depth zero ident ident a_mat
+              in
+              let cur =
+                Array.init nmem (fun p ->
+                  let best = ref 0L in
+                  for q = 0 to nmem - 1 do
+                    let cand = add total_mat.(p).(q) base.(q) in
+                    if cand > !best then best := cand
+                  done;
+                  !best)
+              in
+              List.iteri
+                (fun p i ->
                   let bound = bound_of i in
-                  if cur.(i) > bound then
+                  if cur.(p) > bound then
                     violations :=
                       Printf.sprintf
-                        "'%s' declares a %d byte capacity contract for depth %d, \
-                         but its recursive working set reaches %d bytes"
-                        nodes.(i).cs_name bound depth cur.(i)
+                        "'%s' declares a %Ld byte capacity contract for depth %d, \
+                         but its recursive working set reaches %Ld bytes"
+                        nodes.(i).cs_name bound depth cur.(p)
                       :: !violations)
-                scc
+                members
           | None -> ());
           List.iter
             (fun i ->
@@ -2169,7 +2478,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
             List.iter (fun i -> reported.(i) <- true) scc
           end
         end
-        else if cyclic && per_activation > 0 then begin
+        else if cyclic && per_activation > 0L then begin
           let names =
             List.map (fun i -> nodes.(i).cs_name) scc |> List.sort String.compare
           in
@@ -2182,7 +2491,7 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
           in
           let what =
             Printf.sprintf
-              "%s and places up to %d bytes in memory space '%s' per activation; \
+              "%s and places up to %Ld bytes in memory space '%s' per activation; \
                the recursion depth is not known at compile time, so its working \
                set is unbounded"
               cycle per_activation space
@@ -2193,7 +2502,8 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
         else
           List.iter
             (fun i ->
-              if total.(i) > capacity && nodes.(i).cs_self_peak <= capacity
+              if total.(i) > capacity64
+                 && Int64.of_int nodes.(i).cs_self_peak <= capacity64
                  && not reported.(i)
               then begin
                 let path_rev = ref [i] in
@@ -2203,9 +2513,9 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                 let already = ref false in
                 while !more do
                   match peak_edge.(!cur) with
-                  | Some (next, live) ->
+                  | Some (next, live, mult) ->
                       if reported.(next) then already := true;
-                      hops_rev := (!cur, live) :: !hops_rev;
+                      hops_rev := (!cur, live, mult) :: !hops_rev;
                       path_rev := next :: !path_rev;
                       cur := next
                   | None -> more := false
@@ -2232,18 +2542,23 @@ let fold_cross_call ~capacity ~space ~contracts (summaries: cap_summary list) : 
                    in
                    let held =
                      List.rev_map
-                       (fun (idx, live) ->
-                         Printf.sprintf "'%s' holds %d bytes across its call"
-                           nodes.(idx).cs_name live)
+                       (fun (idx, live, mult) ->
+                         if mult = 1 then
+                           Printf.sprintf "'%s' holds %d bytes across its call"
+                             nodes.(idx).cs_name live
+                         else
+                           Printf.sprintf
+                             "'%s' holds %d bytes across %d calls"
+                             nodes.(idx).cs_name live mult)
                        !hops_rev
                      @ [ terminal_figure ]
                    in
                    let what =
                      Printf.sprintf
                        "the working set along call path '%s' in memory space '%s' \
-                        peaks at %d bytes, over its %d byte capacity: %s"
+                        peaks at %Ld bytes, over its %Ld byte capacity: %s"
                        (String.concat " -> " path)
-                       space total.(i) capacity (String.concat ", " held)
+                       space total.(i) capacity64 (String.concat ", " held)
                    in
                    refusals := { r_code = "E6027"; r_what = what } :: !refusals
                  end);
