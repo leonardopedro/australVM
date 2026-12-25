@@ -789,7 +789,7 @@ let plan_json ?(lane = "emit") ?(allocation_bounds = [])
       | MConcreteInstance (_, _, _, methods) ->
           List.iter
             (fun (MConcreteMethod (id, _name, params, _rt, body)) ->
-              let first = bump w in
+              let first = w.step + 1 in
               set_tiles ~allocators w body;
               let name = concrete_method_label id in
               set_bound name;
@@ -798,7 +798,7 @@ let plan_json ?(lane = "emit") ?(allocation_bounds = [])
               List.iter
                 (fun (MValueParameter (param, _)) ->
                   place w ("param " ^ ident_string param ^ "@" ^ name)
-                    ~first:first ~last:(last + 1))
+                    ~first ~last:(last + 1))
                 params)
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _

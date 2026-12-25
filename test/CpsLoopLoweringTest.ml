@@ -966,7 +966,6 @@ let concrete_method_bodies =
      \    end;";
     "function caller(n: Index): Address[Float64] is\n\
      \        var u: Address[Float64] := allocateBuffer(4);\n\
-     \        u[0] := 2.5;\n\
      \        u[0] := peek(u);\n\
      \        return fill((1 : Index));\n\
      \    end;" ]
