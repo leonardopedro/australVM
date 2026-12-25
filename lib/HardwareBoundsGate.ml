@@ -391,12 +391,11 @@ let checked_mul_int (a: int) (b: int) : int option =
    constant range (`from 1 to 0`) executes no iteration, so its product is 0
    even inside an unknown outer loop (whose multiplier is `None`). *)
 let loop_product (outer: int option) (iterations: int option) : int option =
-  match iterations with
-  | Some 0 -> Some 0
-  | _ -> (
-      match outer, iterations with
-      | Some mult, Some iterations -> checked_mul_int mult iterations
-      | _ -> None)
+  match outer, iterations with
+  | Some 0, _ -> Some 0
+  | _, Some 0 -> Some 0
+  | Some mult, Some iterations -> checked_mul_int mult iterations
+  | _ -> None
 
 (* EX6b: a `for i from A to B` loop runs `B - A + 1` times (inclusive, as the
    lowering does); two constant bounds give that count, anything else is
@@ -556,7 +555,9 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       (* The condition is re-evaluated on every iteration, so an allocation
          there is in the unknown-trip loop too, not outside it. *)
       let saved = w.loop_mult in
-      w.loop_mult <- None;
+      (* A `while` inside a zero-trip constant loop never runs either, so the
+         enclosing multiplier 0 is kept; otherwise its trip count is unknown. *)
+      w.loop_mult <- (match saved with Some 0 -> Some 0 | _ -> None);
       let _ = walk_expr w condition in
       (* A loop is the shape a lane stages a step through: its iteration is a
          step across the lane's seam, so the walk reports where it begins. *)
@@ -627,7 +628,10 @@ and walk_expr ?(skip_alloc = false) (w: walk) (e: mexpr) : int =
   | MEmbed (_, _, args) ->
       List.fold_left (fun acc arg -> max acc (walk_expr w arg)) start args
   | MFptrCall (id, args, _) ->
-      w.fptr_calls <- (ident_string id, start) :: w.fptr_calls;
+      (* An empty constant loop range (`from 1 to 0`) never runs, so its
+         indirect call is not a call site that reaches the capacity check. *)
+      if w.loop_mult <> Some 0 then
+        w.fptr_calls <- (ident_string id, start) :: w.fptr_calls;
       List.fold_left (fun acc arg -> max acc (walk_expr w arg)) start args
   | MCast (inner, _) | MNegation inner | MDeref inner | MTypecast (inner, _) ->
       walk_expr w inner
@@ -946,10 +950,14 @@ let dynamic_allocations (MonoModule (module_name, decls) : mono_module) :
         scan_stmt temps (scan_expr temps acc condition) body
     | MFor (index, from_value, to_value, body) ->
         let acc = scan_expr temps (scan_expr temps acc from_value) to_value in
-        let saved = hide_consts temps [ ident_string index ] in
-        let acc = scan_stmt temps acc body in
-        restore_consts temps saved;
-        acc
+        (* An empty constant range (`from 1 to 0`) runs no iteration, so its
+           body allocates nothing and must not raise E6048. *)
+        if loop_iterations consts temps from_value to_value = Some 0 then acc
+        else
+          let saved = hide_consts temps [ ident_string index ] in
+          let acc = scan_stmt temps acc body in
+          restore_consts temps saved;
+          acc
     | MBorrow { rename; body; _ } ->
         let saved = hide_consts temps [ ident_string rename ] in
         let acc = scan_stmt temps acc body in
@@ -1569,7 +1577,9 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
       cw.cw_peak <- !best_peak
   | MWhile (condition, body) ->
       let saved = cw.cw_mult in
-      cw.cw_mult <- None;
+      (* A `while` inside a zero-trip constant loop never runs either, so the
+         enclosing multiplier 0 is kept; otherwise its trip count is unknown. *)
+      cw.cw_mult <- (match saved with Some 0 -> Some 0 | _ -> None);
       cap_walk_expr cw condition;
       cap_walk_stmt cw body;
       cw.cw_mult <- saved
@@ -1826,7 +1836,9 @@ let external_call_names (mono : mono_module) : (string, unit) Hashtbl.t =
    explicit `Liquid_Hw_Strict` module refuses these calls instead of silently
    dropping them; `Austral.Pervasive` built-ins are not user callees. *)
 let uncontracted_calls ~(contracts: (string * capacity_contract) list)
-    (MonoModule (_, decls) : mono_module) : (string * string) list =
+    (mono : mono_module) : (string * string) list =
+  let consts = module_constants mono in
+  let (MonoModule (_, decls)) = mono in
   let local_ids = Hashtbl.create 16 in
   let local_meth_ids = Hashtbl.create 8 in
   let local_names = Hashtbl.create 16 in
@@ -1925,54 +1937,93 @@ let uncontracted_calls ~(contracts: (string * capacity_contract) list)
         scan_expr caller else_value
     | MRecordConstructor (_, fields) | MUnionConstructor (_, _, fields) ->
         List.iter (fun (_, field) -> scan_expr caller field) fields
-  and scan_stmt caller (s: mstmt) : unit =
+  and scan_stmt caller (temps: (string, int64) Hashtbl.t) (s: mstmt) : unit =
     match s with
     | MSkip -> ()
-    | MLet (_, _, body) -> scan_stmt caller body
-    | MDestructure (_, value, body) ->
+    | MLet (name, _, body) ->
+        let saved = hide_consts temps [ ident_string name ] in
+        scan_stmt caller temps body;
+        restore_consts temps saved
+    | MDestructure (bindings, value, body) ->
         scan_expr caller value;
-        scan_stmt caller body
+        let names =
+          List.map (fun (MonoBinding { name; _ }) -> ident_string name) bindings
+        in
+        let saved = hide_consts temps names in
+        scan_stmt caller temps body;
+        restore_consts temps saved
     | MAssign (left, right) ->
         scan_expr caller left;
         scan_expr caller right
-    | MAssignVar (_, value) | MInitialAssign (_, value) ->
+    | MAssignVar (name, value) ->
+        Hashtbl.remove temps (ident_string (original_name name));
         scan_expr caller value
+    | MInitialAssign (name, value) ->
+        scan_expr caller value;
+        let key = ident_string (original_name name) in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key)
     | MIf (condition, then_branch, else_branch) ->
         scan_expr caller condition;
-        scan_stmt caller then_branch;
-        scan_stmt caller else_branch
+        scan_stmt caller temps then_branch;
+        scan_stmt caller temps else_branch
     | MCase (scrutinee, whens, _) ->
         scan_expr caller scrutinee;
         List.iter
-          (fun (MTypedWhen (_, _, branch)) -> scan_stmt caller branch)
+          (fun (MTypedWhen (_, bindings, branch)) ->
+            let names =
+              List.map (fun (MonoBinding { name; _ }) -> ident_string name)
+                bindings
+            in
+            let saved = hide_consts temps names in
+            scan_stmt caller temps branch;
+            restore_consts temps saved)
           whens
     | MWhile (condition, body) ->
         scan_expr caller condition;
-        scan_stmt caller body
-    | MFor (_, from_value, to_value, body) ->
+        scan_stmt caller temps body
+    | MFor (index, from_value, to_value, body) ->
         scan_expr caller from_value;
         scan_expr caller to_value;
-        scan_stmt caller body
-    | MBorrow { body; _ } -> scan_stmt caller body
+        (* An empty constant range (`from 1 to 0`) runs no iteration, so a call
+           in its body is not an uncontracted call. *)
+        if loop_iterations consts temps from_value to_value = Some 0 then ()
+        else begin
+          let saved = hide_consts temps [ ident_string index ] in
+          scan_stmt caller temps body;
+          restore_consts temps saved
+        end
+    | MBorrow { rename; body; _ } ->
+        let saved = hide_consts temps [ ident_string rename ] in
+        scan_stmt caller temps body;
+        restore_consts temps saved
     | MBlock (first, second) ->
-        scan_stmt caller first;
-        scan_stmt caller second
+        scan_stmt caller temps first;
+        scan_stmt caller temps second
     | MDiscarding value | MReturn value -> scan_expr caller value
-    | MLetTmp (_, _, value) | MAssignTmp (_, value) ->
+    | MLetTmp (name, _ty, value) ->
+        scan_expr caller value;
+        let key = ident_string name in
+        (match const_bytes_in consts temps value with
+        | Some n -> Hashtbl.replace temps key n
+        | None -> Hashtbl.remove temps key)
+    | MAssignTmp (name, value) ->
+        Hashtbl.remove temps (ident_string name);
         scan_expr caller value
   in
   List.iter
     (function
       | MFunction (_, name, _, _, body) ->
-          scan_stmt (ident_string name) body
+          scan_stmt (ident_string name) (Hashtbl.create 16) body
       | MFunctionMonomorph (id, _, _, body)
       | MMethodMonomorph (id, _, _, body) ->
-          scan_stmt (mono_label id) body
+          scan_stmt (mono_label id) (Hashtbl.create 16) body
       | MConstant (_, _, _, value) -> scan_expr "" value
       | MConcreteInstance (_, _, _, methods) ->
           List.iter
             (fun (MConcreteMethod (id, _, _, _, body)) ->
-              scan_stmt (concrete_method_label id) body)
+              scan_stmt (concrete_method_label id) (Hashtbl.create 16) body)
             methods
       | MRecord _ | MRecordMonomorph _ | MUnion _ | MUnionMonomorph _
       | MForeignFunction _ -> ())
