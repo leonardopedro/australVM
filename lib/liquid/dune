@@ -32,7 +32,8 @@
  (modules LiquidTypes LiquidParse LiquidConstraints LiquidCanon LiquidInfer LiquidWhy3
           TotalityCheck UltrafinitistGate LiquidIndexClosure LiquidIndex
           LiquidSplitPilot LiquidCheck LiquidMeasure LiquidSubset LiquidDescent
-          LiquidFamily GramDecide Tent2mGolden CrtGolden TrlUGoalGolden))
+          LiquidFamily GramDecide Tent2mGolden CrtGolden TrlUGoalGolden
+          EnvInventory))
 
 ; UL2/UL3/UL3b: the parity goldens, generated rather than read.
 ;

@@ -2165,6 +2165,81 @@ let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_m
   @ foreign_summaries
   @ external_summaries
 
+(* EX7c: the static byte bound EX6 computes for one entry function, exposed
+   for the differential oracle (`test/hw_bounds_diff/`). It uses the same
+   summaries, contracts and call-composition recurrence as `fold_cross_call`,
+   but returns the bound instead of a refusal list. A cycle of uncontracted
+   functions is unbounded (max_int); a contracted function composes at its
+   declared bound. The compiler's admission still uses `fold_cross_call`, not
+   this helper, so the oracle can never replace the gate. *)
+let static_peak_bytes ?(granule = 1)
+    ?(contracts : (string * capacity_contract) list = []) ~entry
+    (mono: mono_module) : int =
+  let summaries = call_summaries ~granule ~contracts mono in
+  let index = Hashtbl.create 16 in
+  let nodes = ref [] in
+  List.iter
+    (fun s ->
+      if not (Hashtbl.mem index s.cs_name) then begin
+        Hashtbl.add index s.cs_name (List.length !nodes);
+        nodes := s :: !nodes
+      end)
+    summaries;
+  let nodes = Array.of_list (List.rev !nodes) in
+  let count = Array.length nodes in
+  if count = 0 then 0
+  else begin
+    let contract_of = Hashtbl.create 8 in
+    List.iter (fun (name, c) -> Hashtbl.replace contract_of name c) contracts;
+    let state = Array.make count 0 in
+    let memo = Array.make count 0 in
+    let sat_mul a b =
+      if a <= 0 || b <= 0 then 0
+      else if a > max_int / b then max_int
+      else a * b
+    in
+    let sat_add a b =
+      if a > max_int - b then max_int else a + b
+    in
+    let rec visit stack i =
+      if state.(i) = 2 then memo.(i)
+      else
+        match List.assoc_opt nodes.(i).cs_name contracts with
+        | Some c ->
+            memo.(i) <- c.cc_bytes;
+            state.(i) <- 2;
+            c.cc_bytes
+        | None ->
+            if state.(i) = 1 || List.mem i stack then begin
+              memo.(i) <- max_int;
+              state.(i) <- 2;
+              max_int
+            end else begin
+              state.(i) <- 1;
+              let best = ref (min max_int nodes.(i).cs_self_peak) in
+              List.iter
+                (fun (callee, live, mult) ->
+                  match Hashtbl.find_opt index callee with
+                  | None -> ()
+                  | Some j ->
+                      let callee_total = visit (i :: stack) j in
+                      let reach = sat_add live (sat_mul mult callee_total) in
+                      if reach > !best then best := min max_int reach)
+                nodes.(i).cs_calls;
+              memo.(i) <- !best;
+              state.(i) <- 2;
+              !best
+            end
+    in
+    let result = ref 0 in
+    Array.iteri
+      (fun i s ->
+        ignore (visit [] i);
+        if s.cs_name = entry then result := max !result memo.(i))
+      nodes;
+    !result
+  end
+
 let tarjan_sccs (count: int) (edges: (int * 'a) list array) : int list list =
   let index = Array.make count (-1) in
   let low = Array.make count 0 in
@@ -2789,6 +2864,18 @@ let local_method_contract_aliases (MonoModule (_, decls) : mono_module) :
       | _ -> [])
     decls
 
+(* EX7c: the verdict-class taxonomy a ledger records for an admitted module.
+   `relaxed` when the module opts out of strict dynamic allocation, `bounded`
+   when any `Liquid_Hw_Requires` contract carries a `Depth`, and `proved`
+   otherwise (an unbounded static admission). *)
+let verdict_class (pragmas: pragma list) : string =
+  if relaxed_requested pragmas then "relaxed"
+  else
+    match declared_capacity_contracts pragmas with
+    | contracts, _
+      when List.exists (fun (_, cc) -> cc.cc_depth <> None) contracts ->
+        "bounded"
+    | _ -> "proved"
 
 let precheck_refusals ~(plan: string) ~(mono: mono_module)
     ~(machine_json: string option) ~(host_json: string option)

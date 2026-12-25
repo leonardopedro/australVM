@@ -36,10 +36,42 @@ pub struct ManifestAuthEngine {
     // `primary_principal` and `merge` order stable instead of arbitrary.
     grants: BTreeMap<String, BTreeSet<String>>,
     effects: BTreeMap<String, BTreeSet<String>>,
+    /// EX7d: the principals that own a parsed manifest (the `[module] name` of
+    /// each manifest merged into this engine). Only a root may invoke a host
+    /// `cap-std` verb directly, and only a root's own `allow_callbacks` list
+    /// authorizes a callback export.
+    roots: BTreeSet<String>,
+    /// EX7d: explicit `[grants] delegation` chains. A transitive dependency may
+    /// invoke a `au_cap_*`/`rs_cap_*` verb only when a root that itself holds
+    /// that grant declared a chain ending at the caller that lists the verb.
+    delegations: Vec<Delegation>,
+    /// EX7d: per-root `[grants] allow_callbacks` allowlist.
+    callbacks: BTreeMap<String, BTreeSet<String>>,
     /// PLAN_liquid_types.md L8: the `[verify]` posture, carried alongside the
     /// grants rather than in a second parse of the same file.
     liquid: LiquidMode,
     qualifiers: Vec<String>,
+}
+
+/// One root-declared transitive delegation chain (EX7d). `via` is the ordered
+/// principal path after the root; `caps` names the host capability verbs the
+/// path may use. Only a chain whose last hop is the caller grants anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Delegation {
+    root: String,
+    via: Vec<String>,
+    caps: BTreeSet<String>,
+}
+
+/// EX7d: a symbol counts as a callback export when it uses the explicit
+/// `cb_`/`callback_` prefix or the `__callback` suffix. Internal lowering
+/// symbols (`au_*`, `__*`) and ordinary entrypoints are not callbacks.
+pub fn is_callback_symbol(name: &str) -> bool {
+    name.starts_with("cb_") || name.starts_with("callback_") || name.ends_with("__callback")
+}
+
+fn is_cap_verb(resource: &str) -> bool {
+    resource.starts_with("au_cap_") || resource.starts_with("rs_cap_")
 }
 
 impl ManifestAuthEngine {
@@ -47,6 +79,9 @@ impl ManifestAuthEngine {
         Self {
             grants: BTreeMap::new(),
             effects: BTreeMap::new(),
+            roots: BTreeSet::new(),
+            delegations: Vec::new(),
+            callbacks: BTreeMap::new(),
             liquid: LiquidMode::Off,
             qualifiers: Vec::new(),
         }
@@ -65,7 +100,27 @@ impl ManifestAuthEngine {
         callables.extend(manifest.grants.zenodo);
         engine.grants.insert(module_name.clone(), callables);
         let effects: BTreeSet<String> = manifest.grants.effects.into_iter().collect();
-        engine.effects.insert(module_name, effects);
+        engine.effects.insert(module_name.clone(), effects);
+        // EX7d: record the manifest as a root, its callback allowlist, and its
+        // explicit delegation chains. Malformed chains are refused rather than
+        // read as empty authority.
+        engine.roots.insert(module_name.clone());
+        let callbacks: BTreeSet<String> = manifest.grants.allow_callbacks.into_iter().collect();
+        engine.callbacks.insert(module_name.clone(), callbacks);
+        for delegation in manifest.grants.delegation {
+            if delegation.via.is_empty() || delegation.via.iter().any(|p| p.trim().is_empty()) {
+                return Err("manifest delegation `via` must be a non-empty principal chain".into());
+            }
+            let caps: BTreeSet<String> = delegation.caps.into_iter().collect();
+            if caps.is_empty() || caps.iter().any(|c| c.trim().is_empty()) {
+                return Err("manifest delegation `caps` must be a non-empty verb list".into());
+            }
+            engine.delegations.push(Delegation {
+                root: module_name.clone(),
+                via: delegation.via,
+                caps,
+            });
+        }
         // `[verify]` is additive and defaults to `off`; a malformed value is a
         // hard error rather than a silent downgrade, because silently
         // downgrading `required` to `off` would disable exactly the check the
@@ -97,7 +152,9 @@ impl ManifestAuthEngine {
         // An empty effect set, not an absent entry: `from_toml_str` inserts the
         // principal's effects table even when the manifest lists none, and the
         // two constructors must describe the same engine.
-        engine.effects.insert(principal, BTreeSet::new());
+        engine.effects.insert(principal.clone(), BTreeSet::new());
+        engine.roots.insert(principal.clone());
+        engine.callbacks.insert(principal, BTreeSet::new());
         engine
     }
 
@@ -131,6 +188,18 @@ impl ManifestAuthEngine {
         }
         for (module, effects) in other.effects {
             self.effects.entry(module).or_default().extend(effects);
+        }
+        self.roots.extend(other.roots);
+        for delegation in other.delegations {
+            if !self.delegations.contains(&delegation) {
+                self.delegations.push(delegation);
+            }
+        }
+        for (module, symbols) in other.callbacks {
+            self.callbacks
+                .entry(module)
+                .or_default()
+                .extend(symbols);
         }
         // Merging takes the *stricter* liquid posture. Merging is used when
         // several manifests compose into one deployment, and the safe
@@ -176,6 +245,66 @@ impl ManifestAuthEngine {
             .is_some_and(|set| set.contains(effect))
     }
 
+    /// EX7d: is `principal` a root (a parsed manifest's own module name)?
+    pub fn is_root(&self, principal: &str) -> bool {
+        self.roots.contains(principal)
+    }
+
+    /// EX7d: root-only host capability check. A root needs its own grant. A
+    /// transitive dependency needs a root-declared chain whose final hop is
+    /// the caller and whose `caps` lists the verb, and the root itself must
+    /// hold the verb: a chain cannot lend a grant the root does not have.
+    fn cap_call_allowed(&self, principal: &str, resource: &str) -> bool {
+        if self.roots.contains(principal) {
+            return self.is_granted(principal, resource);
+        }
+        self.delegations.iter().any(|d| {
+            self.roots.contains(&d.root)
+                && self.is_granted(&d.root, resource)
+                && d.caps.contains(resource)
+                && d.via.last().map(String::as_str) == Some(principal)
+        })
+    }
+
+    /// EX7d: is `symbol` allowlisted as a callback export for `principal`?
+    /// A root uses its own `allow_callbacks`; a transitive dependency must be
+    /// the end of a root-declared chain, and the root's allowlist must name the
+    /// callback. An absent list allows nothing.
+    pub fn callback_allowed(&self, principal: &str, symbol: &str) -> bool {
+        if self.roots.contains(principal) {
+            return self
+                .callbacks
+                .get(principal)
+                .is_some_and(|set| set.contains(symbol));
+        }
+        self.delegations.iter().any(|d| {
+            d.via.last().map(String::as_str) == Some(principal)
+                && self.roots.contains(&d.root)
+                && self
+                    .callbacks
+                    .get(&d.root)
+                    .is_some_and(|set| set.contains(symbol))
+        })
+    }
+
+    /// EX7d: pre-load callback admission. Every callback-shaped export in
+    /// `names` must be on the principal's explicit allowlist, or admission is
+    /// refused with `EPERM`.
+    pub fn check_exported_callbacks<'a, I>(&self, principal: &str, names: I) -> Result<(), String>
+    where
+        I: IntoIterator<Item = &'a str>,
+    {
+        for name in names {
+            if is_callback_symbol(name) && !self.callback_allowed(principal, name) {
+                return Err(format!(
+                    "EPERM: UK-4001: module '{principal}' exports callback '{name}', which the \
+                     manifest's [grants] allow_callbacks does not list"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// PLAN_lfi.md L6: keep only the kernel grants `allowed` names and return
     /// the ones this removed. An allowlist file is host policy, so it narrows
     /// what the manifest asked for and can never add a symbol; the effects
@@ -195,8 +324,23 @@ impl ManifestAuthEngine {
 impl AuthorizationEngine for ManifestAuthEngine {
     fn authorize(&self, principal: &str, action: &str, resource: &str) -> Result<Decision, String> {
         match action {
-            // Kernel symbol call: `[grants] kernel = [...]`.
-            "Call" => Ok(if self.is_granted(principal, resource) {
+            // Kernel symbol call: `[grants] kernel = [...]`. EX7d: host
+            // `cap-std` verbs (`au_cap_*`/`rs_cap_*`) additionally require the
+            // caller to be a root or the end of an explicit root-declared
+            // delegation chain.
+            "Call" => Ok(if is_cap_verb(resource) {
+                if self.cap_call_allowed(principal, resource) {
+                    Decision::Allow
+                } else {
+                    Decision::Deny
+                }
+            } else if self.is_granted(principal, resource) {
+                Decision::Allow
+            } else {
+                Decision::Deny
+            }),
+            // EX7d: explicit callback allowlist.
+            "Callback" => Ok(if self.callback_allowed(principal, resource) {
                 Decision::Allow
             } else {
                 Decision::Deny
@@ -276,6 +420,19 @@ struct GrantsToml {
     effects: Vec<String>,
     #[serde(default)]
     zenodo: Vec<String>,
+    // EX7d: root-only transitive delegation chains and callback allowlist.
+    #[serde(default)]
+    delegation: Vec<DelegationToml>,
+    #[serde(default)]
+    allow_callbacks: Vec<String>,
+}
+
+#[derive(serde::Deserialize, Default, Debug, Clone)]
+struct DelegationToml {
+    #[serde(default)]
+    via: Vec<String>,
+    #[serde(default)]
+    caps: Vec<String>,
 }
 
 static AUTH_ENGINE: OnceLock<RwLock<Option<Box<dyn AuthorizationEngine>>>> = OnceLock::new();

@@ -6055,6 +6055,41 @@ check_py_gap_ok "EX5: the x86-model differential seam refuses forbidden linkage 
     bash "$repo_root/scripts/check-lfi-x86-diff" selftest
 check_py_gap_ok "EX5: the optional x86-model differential probe runs or reports a gap" \
     bash "$repo_root/scripts/check-lfi-x86-diff"
+# EX7a (`extended.md`): length-framed, variant-tagged cache keys and one audited
+# environment inventory. The drift test itself lives in `test/env_drift/`; the
+# wiring pins keep it from being built without running.
+check "EX7a: EnvInventory is listed and the decl cache uses schema 3" \
+    bash -c "grep -q EnvInventory '$repo_root/lib/liquid/dune' && grep -q 'liquid.decl-cache/3' '$repo_root/lib/liquid/LiquidWhy3.ml'"
+if [ -x "$repo_root/_build/default/test/env_drift/EnvDriftTest.exe" ]; then
+    check "EX7a: every lib/ env read is inventoried and field framing is injective" \
+        env LD_LIBRARY_PATH="$repo_root:$repo_root/safestos/cranelift/target/release" \
+        "$repo_root/_build/default/test/env_drift/EnvDriftTest.exe"
+else
+    gap "EX7a: EnvDriftTest.exe is not built; run make all first"
+fi
+# EX7b (`extended.md`): the abstract admission token is required at CPS
+# emission, minted only by Admission.ml, and a tokenless caller fails the real
+# OCaml typechecker. Missing cmi/ocamlfind is exit 2 (explained gap).
+check_py_gap_ok "EX7b: CPS lowering requires a minted admission token (typechecker control)" \
+    bash "$repo_root/scripts/check-admitted-cps"
+# EX7c (`extended.md`): every refusal code must have a live check and a test;
+# the guard's selftest deletes each side and requires the refusal.
+check_py "EX7c: every refusal code has a live check and a test" \
+    python3 "$repo_root/scripts/check-refusal-reachability"
+check_py "EX7c: the refusal reachability guard refuses a deleted check or test" \
+    python3 "$repo_root/scripts/check-refusal-reachability" selftest
+if [ -x "$repo_root/_build/default/test/hw_bounds_diff/HwBoundsDiffTest.exe" ]; then
+    check "EX7c: EX6 static bounds cover real arena high-water and the under-charge mutant fails" \
+        env LD_LIBRARY_PATH="$repo_root:$repo_root/safestos/cranelift/target/release" \
+        "$repo_root/_build/default/test/hw_bounds_diff/HwBoundsDiffTest.exe"
+else
+    gap "EX7c: HwBoundsDiffTest.exe is not built; run make all first"
+fi
+# EX7d (`extended.md`): root-only transitive cap-std delegation chains and
+# explicit callback allowlists; the real modhost path is an explained gap when
+# the built binary is absent.
+check_py_gap_ok "EX7d: root-only cap delegation and callback allowlists hold" \
+    bash "$repo_root/scripts/check-ex7d"
 # The toolchain half is a [gap] when `mm0-rs`/`mm0-c` are absent, never a pass:
 # its exit code 2 is that case and `check_py` reports it as an explained gap.
 for ul5_rows in Tiles LoopRows Release Erasure Enclosure Symbolic Undeclared; do

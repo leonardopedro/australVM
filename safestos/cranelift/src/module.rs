@@ -960,6 +960,9 @@ impl ModuleHost {
             manifest.node.clone(),
             engine.clone(),
         );
+        // EX7d: callback-export admission is checked against this manifest's
+        // explicit allowlist before the compiled handle is kept.
+        let callback_policy = engine.clone();
         let previous_grants = auth::install_module_grants(engine);
 
         let instance = context.instance;
@@ -1023,9 +1026,14 @@ impl ModuleHost {
                         )
                         .map(|(functions, arena_base)| (cps_data, functions, arena_base))
                     })
-                    .map(|(cps_data, functions, arena_base)| {
+                    .and_then(|(cps_data, functions, arena_base)| {
+                        callback_policy
+                            .check_exported_callbacks(
+                                &manifest.name,
+                                functions.keys().map(|s| s.as_str()),
+                            )?;
                         let name = manifest.name.clone();
-                        (
+                        Ok((
                             name,
                             ModuleHandle {
                                 manifest,
@@ -1037,7 +1045,7 @@ impl ModuleHost {
                                 call_count: 0,
                                 context,
                             },
-                        )
+                        ))
                     }),
             }
         };
@@ -1544,6 +1552,9 @@ impl ModuleHost {
         // does not hand the old code the new authority.
         let compile_context = auth::replace_policy(&current_context, engine.clone());
         let policy = engine.clone();
+        // EX7d: the swapped module's exports go through the same callback
+        // allowlist admission as a cold load.
+        let callback_policy = engine.clone();
         let previous_grants = auth::install_module_grants(engine);
         let built = {
             let _scope = auth::enter_caller(&compile_context);
@@ -1583,15 +1594,21 @@ impl ModuleHost {
                     new_manifest.isolate_process,
                     None,
                 )
-                .map(|(functions, arena_base)| ModuleHandle {
-                    manifest: new_manifest,
-                    runtime: IrRuntime::Jit {
-                        functions,
-                        cps_data: new_cps_data,
-                        arena_base,
-                    },
-                    call_count: 0,
-                    context: current_context.clone(),
+                .and_then(|(functions, arena_base)| {
+                    callback_policy.check_exported_callbacks(
+                        &new_manifest.name,
+                        functions.keys().map(|s| s.as_str()),
+                    )?;
+                    Ok(ModuleHandle {
+                        manifest: new_manifest,
+                        runtime: IrRuntime::Jit {
+                            functions,
+                            cps_data: new_cps_data,
+                            arena_base,
+                        },
+                        call_count: 0,
+                        context: current_context.clone(),
+                    })
                 })
             }
         };

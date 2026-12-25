@@ -60,7 +60,7 @@ let rec find_while (s: CpsGen.cps_stmt): CpsGen.cps_expr option =
 let lowered_condition ~entry functions =
   let (env, mono) = source_module ~name:"Loops" functions in
   ignore env;
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   let fn =
     match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = entry) funcs with
     | Some f -> f
@@ -258,7 +258,7 @@ let test_a_source_tile_is_a_register_array _ =
            "\"registers\":[{\"name\":\"reg t\",\"dtype\":\"f64\",\"len\":4,\"indices\":[0,3]}]");
       assert_bool ("the tile's pointer was also charged to memory: " ^ json)
         (not (contains json "\"local t\""));
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       let lowered =
         match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
         | Some f -> CpsGen.string_of_stmt f.CpsGen.body
@@ -283,7 +283,7 @@ let test_a_source_tile_is_a_register_array _ =
 let test_a_source_tile_executes _ =
   match prepare_source (tile_source source_tile) with
   | (_, prepared) ->
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       let fn =
         match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
         | Some f -> f
@@ -360,7 +360,7 @@ let test_a_source_allocator_buffer_is_a_register_tile _ =
       assert_bool ("the allocateBuffer tile was not claimed: " ^ json)
         (contains json
            "\"registers\":[{\"name\":\"reg t\",\"dtype\":\"f64\",\"len\":4,\"indices\":[0,3]}]");
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       let lowered =
         match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
         | Some f -> CpsGen.string_of_stmt f.CpsGen.body
@@ -391,7 +391,7 @@ let test_a_source_allocator_tile_executes _ =
   in
   match prepare_source aum with
   | _, prepared ->
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       let fn =
         match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "tileSum") funcs with
         | Some f -> f
@@ -434,7 +434,7 @@ let test_an_escaping_allocator_buffer_is_not_a_tile _ =
       let json = HardwareBoundsGate.plan_json prepared.Compiler.prepared_mono in
       assert_bool ("the escaping buffer was claimed as a tile: " ^ json)
         (contains json "\"registers\":[]");
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       let lowered =
         match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = "escaped") funcs with
         | Some f -> CpsGen.string_of_stmt f.CpsGen.body
@@ -2547,7 +2547,7 @@ let test_a_host_that_declares_no_bounds_states_none _ =
    so an absent one leaves `null` and the producer refuses the claim. *)
 let test_the_refinement_rows_report_a_loop _ =
   let _env, mono = source_module ~name:"LoopRows" loop_fixture in
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   (if Sys.getenv_opt "AUSTRAL_DEBUG_CPS" <> None then
      List.iter (fun (f: CpsGen.function_def) ->
        Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
@@ -2575,7 +2575,7 @@ let test_the_refinement_rows_report_a_loop _ =
    into shows up as a mismatch instead of as one fewer row. *)
 let test_the_loop_rows_account_for_every_loop _ =
   let _env, mono = source_module ~name:"LoopRows" loop_fixture in
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   let loops = RefinementRows.loop_rows ~step_max:1024 ~module_name:"LoopRows" funcs in
   let seen = RefinementRows.count_loops_of funcs in
   if seen <> 2 then
@@ -2596,7 +2596,7 @@ let test_the_loop_rows_account_for_every_loop _ =
    producer is handed one of the two functions, as a short walk would. *)
 let test_the_mono_tree_anchors_the_loop_denominator _ =
   let _env, mono = source_module ~name:"LoopRows" loop_fixture in
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   let shorter =
     List.filter (fun (f: CpsGen.function_def) -> f.CpsGen.name <> "countTen") funcs
   in
@@ -2793,7 +2793,7 @@ let test_the_refinement_rows_report_a_release _ =
   LinearityLedger.set_enabled false;
   match prepared_result with
   | (_, prepared) ->
-      let (funcs, _) = Compiler_cps.compile_module_cps prepared.Compiler.prepared_mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) prepared.Compiler.prepared_mono in
       (if Sys.getenv_opt "AUSTRAL_DEBUG_CPS" <> None then
          List.iter (fun (f: CpsGen.function_def) ->
            Printf.eprintf "=== %s\n%s\n%!" f.CpsGen.name (CpsGen.string_of_stmt f.CpsGen.body)) funcs);
@@ -2875,7 +2875,7 @@ let erasure_functions =
 let erasure_cps ~annotations =
   let functions = if annotations then erasure_pragmas @ erasure_functions else erasure_functions in
   let (_, mono) = source_module ~name:"Erasure" functions in
-  let funcs, _ = Compiler_cps.compile_module_cps mono in
+  let funcs, _ = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   (mono, funcs)
 
 let test_the_refinement_rows_report_an_erasure _ =
@@ -3030,7 +3030,7 @@ let test_the_erasure_denominator_is_the_build _ =
          ("an empty erasure pass stated a denominator: "
           ^ Yojson.Basic.to_string other));
   let (_, mono) = source_module ~name:"Erasure" erasure_functions in
-  let funcs, _ = Compiler_cps.compile_module_cps mono in
+  let funcs, _ = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   (* A function the stripped build dropped is a short population, not a smaller
      `ghost_bytes`: the rows only add up if every function annotated has one. *)
   let second = { (List.hd funcs) with CpsGen.name = "nudge_stripped_away" } in

@@ -89,7 +89,7 @@ let rec stmt (s : CpsGen.cps_stmt) : lowered =
 let lower ~entry functions =
   let (env, mono) = source_module functions in
   ignore env;
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   match List.find_opt (fun (f : CpsGen.function_def) -> f.CpsGen.name = entry) funcs with
   | Some f -> stmt f.CpsGen.body
   | None ->
@@ -104,7 +104,7 @@ let lower ~entry functions =
 let lower_module functions =
   let (env, mono) = source_module functions in
   ignore env;
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   List.fold_left
     (fun acc (f : CpsGen.function_def) -> merge acc (stmt f.CpsGen.body))
     empty funcs

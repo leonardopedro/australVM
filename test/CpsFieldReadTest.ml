@@ -121,7 +121,7 @@ let rec offsets_stmt (s: CpsGen.cps_stmt) : int64 list =
 let instance ~prefix functions =
   let (env, mono) = source_module functions in
   ignore env;
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   let matches =
     List.filter
       (fun (f: CpsGen.function_def) ->
@@ -178,7 +178,7 @@ let assert_offsets_in_order ~prefix ~offsets functions =
 let lowered_counts ~entry functions =
   let (env, mono) = source_module functions in
   ignore env;
-  let (funcs, _) = Compiler_cps.compile_module_cps mono in
+  let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
   let fn =
     match List.find_opt (fun (f: CpsGen.function_def) -> f.CpsGen.name = entry) funcs with
     | Some f -> f
@@ -299,7 +299,7 @@ let test_sandbox_lowers_a_pointer_slot_address _ =
              \     end;" ]
       in
       ignore env;
-      let (funcs, _) = Compiler_cps.compile_module_cps mono in
+      let (funcs, _) = Compiler_cps.compile_module_cps ~admitted:(AdmittedModule.mint ~name:"Test" ~pragmas:[]) mono in
       let body =
         match
           List.find_opt

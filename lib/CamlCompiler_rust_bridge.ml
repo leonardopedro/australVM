@@ -46,6 +46,14 @@ external c_set_cell_jit_ptr : int64 -> int64 -> unit = "ocaml_set_cell_jit_ptr"
 external c_cell_swap : int64 -> int64 -> int = "ocaml_cell_swap"
 external c_scheduler_dispatch : unit -> unit = "ocaml_scheduler_dispatch"
 external c_au_alloc : int64 -> int64 = "ocaml_au_alloc"
+external c_install_arena : int64 -> int64 = "ocaml_install_arena"
+external c_arena_used : unit -> int64 = "ocaml_arena_used"
+
+(* EX7c: install a fresh active arena for a module run and read the bytes
+   handed out so far. Used only by the differential oracle; admission is
+   always the static gate. *)
+let install_arena (size: int) : int64 = c_install_arena (Int64.of_int size)
+let arena_used () : int = Int64.to_int (c_arena_used ())
 external c_load : int64 -> int64 = "ocaml_load"
 external c_store : int64 -> int64 -> unit = "ocaml_store"
 

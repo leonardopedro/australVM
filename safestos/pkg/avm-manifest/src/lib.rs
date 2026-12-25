@@ -40,6 +40,7 @@ use ml_dsa::{
 pub mod cell_builder;
 pub mod claim;
 pub mod evidence;
+pub mod grants;
 
 /// A 32-byte BLAKE3 digest.
 pub type Digest = [u8; 32];

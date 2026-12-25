@@ -288,70 +288,15 @@ let prepare_module ?(after_typing = fun (_: typed_module) -> ())
 
    The lane is the module's own: `pragma Liquid_Profile(<lane>)` says where its
    lowering runs (`AUSTRAL_HW_LANE` is the fallback for an unannotated tree). *)
-let gate_hardware_bounds (prepared: prepared_module) : unit =
-  match
-    HardwareBoundsGate.gate ~pragmas:prepared.prepared_pragmas
-      prepared.prepared_mono
-  with
-  | None ->
-    let reason =
-      match CamlCompiler_rust_bridge.last_jit_error () with
-      | Some message -> message
-      | None -> "the Rust bridge is unavailable"
-    in
-    austral_raise GenericError [
-      ErrorText.Text "The hardware build gate did not answer, so this module has no \
-                      UL4b certificate: ";
-      ErrorText.Text reason;
-      ErrorText.Break;
-      ErrorText.Text "No module was emitted. A build is admitted only with a \
-                      certificate; a tree without the bridge cannot produce one." ]
-  | Some verdict when verdict.HardwareBoundsGate.v_admitted ->
-    (* EX2b: a contract-free module still gets a hardware-gate ledger; a
-       contracted module already wrote its Liquid ledger and this is a no-op. *)
-    let profile_fields = function
-      | None -> None
-      | Some (p: HardwareBoundsGate.profile_evidence) ->
-          Some (p.pe_name, p.pe_sha256, p.pe_provenance)
-    in
-    LiquidWhy3.write_hardware_ledger
-      ?machine_profile:(profile_fields verdict.HardwareBoundsGate.v_machine_profile)
-      ?host_profile:(profile_fields verdict.HardwareBoundsGate.v_host_profile)
-      ~module_name:verdict.HardwareBoundsGate.v_module
-      ~goals:verdict.HardwareBoundsGate.v_goals
-      ~lane:verdict.HardwareBoundsGate.v_lane
-      ~sha256:verdict.HardwareBoundsGate.v_sha256 ();
-    if verdict.HardwareBoundsGate.v_goals > 0 then begin
-      let certificate =
-        match verdict.HardwareBoundsGate.v_sha256 with
-        | Some sha -> Printf.sprintf "sha256 %s" sha
-        | None -> "no certificate (the module places nothing)"
-      in
-      let artifacts =
-        match verdict.HardwareBoundsGate.v_lrat with
-        | Some path -> Printf.sprintf ", LRAT %s" path
-        | None -> ""
-      in
-      (* The pair is checked here, not by the writer: this process re-derives
-         the refutation from the two files it just wrote. *)
-      let rechecked =
-        match verdict.HardwareBoundsGate.v_lrat_checked with
-        | Some checked -> ", " ^ LratBvCheck.describe checked
-        | None -> ""
-      in
-      Printf.eprintf "HW GATE: %s admitted in the %s lane (%d goal(s), %s%s%s)\n%!"
-        verdict.HardwareBoundsGate.v_module
-        verdict.HardwareBoundsGate.v_lane
-        verdict.HardwareBoundsGate.v_goals certificate artifacts rechecked
-    end
-  | Some verdict ->
-    austral_raise GenericError [
-      ErrorText.Text "The hardware build gate refused this module, so no source and \
-                      no certificate exist for it: ";
-      ErrorText.Text (HardwareBoundsGate.describe verdict);
-      ErrorText.Break;
-      ErrorText.Text "The declared SKU does not meet the bound this lowering \
-                      claims; nothing is emitted and nothing is certified." ]
+(* EX7b: the gate wrapper now returns the admission seal. `Admission.admit`
+   runs `CertifiedRewrite.check` and `HardwareBoundsGate.gate` (and the
+   in-process LRAT re-check) and mints the abstract `AdmittedModule.t` that
+   `Compiler_cps.compile_module_cps` requires. *)
+let gate_hardware_bounds (prepared: prepared_module) : AdmittedModule.t =
+  Admission.admit
+    ~name:(mod_name_string prepared.prepared_name)
+    ~pragmas:prepared.prepared_pragmas
+    ~mono:prepared.prepared_mono
 
 let rec compile_mod (c: compiler) (source: module_source): compiler =
   with_frame "Compile module"
@@ -373,13 +318,10 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
       let (env, prepared) = prepare_module ~after_typing env source in
       let mono: mono_module = prepared.prepared_mono in
       (fun () ->
-          (* E7.1 / EX4: a declared rewrite is admitted only when the registry
-             holds the rule and a proof edge. This runs before the hardware
-             gate: a goal the build may not simplify is refused before this
-             process spends time certifying a lowering it will not use. *)
-          CertifiedRewrite.check prepared.prepared_pragmas;
-          (* UL4b: no certificate, no emission. *)
-          gate_hardware_bounds prepared;
+          (* E7.1 / EX4 and UL4b: a declared rewrite and the hardware
+             certificate are both checked by `Admission.admit`, which mints
+             the `AdmittedModule.t` the lowering below requires (EX7b). *)
+          let admitted = gate_hardware_bounds prepared in
           (* Phase 7: CPS JIT Integration Path *)
           if !use_cps_jit then begin
             if !emit_cps_only then begin
@@ -388,7 +330,8 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
                  artifact, because a caller of this mode has no other output to
                  run. *)
               (try
-                 let (funcs, module_name) = Compiler_cps.compile_module_cps mono in
+                 let (funcs, module_name) =
+                   Compiler_cps.compile_module_cps ~admitted mono in
                  (match !emit_adapters_path with
                   | Some path ->
                      (match Compiler_cps.write_adapter_descriptors path with
@@ -453,7 +396,8 @@ let rec compile_mod (c: compiler) (source: module_source): compiler =
                                     was not used as a fallback." ])
             end else begin
             try
-              let (funcs, module_name) = Compiler_cps.compile_module_cps mono in
+              let (funcs, module_name) =
+                Compiler_cps.compile_module_cps ~admitted mono in
               (match !emit_adapters_path with
                | Some path ->
                   (match Compiler_cps.write_adapter_descriptors path with
@@ -611,7 +555,7 @@ let rec cps_jit_swap_modules (mods: module_source list): bool =
     let all_funcs = ref [] in
     let swap_module_name = ref "" in
     List.iter (fun source ->
-      let (new_env, _name, combined, int_file_id, body_file_id, _pragmas) =
+      let (new_env, name, combined, int_file_id, body_file_id, pragmas) =
         parse_and_combine !env source in
       env := new_env;
       let _ = check_ends_in_return combined in
@@ -633,7 +577,13 @@ let rec cps_jit_swap_modules (mods: module_source list): bool =
       env := new_env;
       let (new_env, mono) = monomorphize !env typed in
       env := new_env;
-      let (funcs, module_name) = Compiler_cps.compile_module_cps mono in
+      (* EX7b: the hot-swap path must run the same admission gates as a cold
+         compile and mint its own token; skipping it would let a swapped
+         module reach CPS without a certificate. *)
+      let admitted =
+        Admission.admit ~name:(mod_name_string name) ~pragmas ~mono in
+      let (funcs, module_name) =
+        Compiler_cps.compile_module_cps ~admitted mono in
       swap_module_name := module_name;
       all_funcs := !all_funcs @ funcs
     ) mods;

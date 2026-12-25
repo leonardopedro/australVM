@@ -32,6 +32,8 @@ extern char* austral_defeq_translate(const char* src_a, const char* src_b);
 extern char* hardware_bounds_gate(const char* plan_json, const char* outdir);
 extern char* hardware_default_machine_profile(void);
 extern char* hardware_default_host_profile(void);
+extern uint64_t austral_install_arena(int64_t size);
+extern uint64_t austral_arena_used(void);
 extern void set_allow_all(void);
 extern void set_link_time_imports(int on);
 extern int64_t safestos_load_auth_manifest(const unsigned char* ptr, size_t len);
@@ -63,6 +65,19 @@ CAMLprim value ocaml_bridge_ready(value unit) {
     CAMLparam1(unit);
     int64_t res = cranelift_is_ready();
     CAMLreturn(caml_copy_int64(res));
+}
+
+/* EX7c: module arena for the differential oracle. */
+CAMLprim value ocaml_install_arena(value size) {
+    CAMLparam1(size);
+    uint64_t base = austral_install_arena(Int64_val(size));
+    CAMLreturn(caml_copy_int64((int64_t)base));
+}
+
+CAMLprim value ocaml_arena_used(value unit) {
+    CAMLparam1(unit);
+    uint64_t used = austral_arena_used();
+    CAMLreturn(caml_copy_int64((int64_t)used));
 }
 
 /* Execute function */

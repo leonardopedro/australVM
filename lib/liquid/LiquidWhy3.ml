@@ -189,30 +189,28 @@ let trusted_edges_entries () : (string * string) list =
         | _ -> []
       with Yojson.Json_error _ -> [])
 
-let trusted_edges_digest () : string =
-  match read_bytes (trusted_edges_path ()) with
-  | Some b -> hex_digest b
-  | None -> "absent"
+let trusted_edges_digest () : string option =
+  Option.map hex_digest (read_bytes (trusted_edges_path ()))
+
+(** EX7a: an absent input is a tagged `None`, never the text `"absent"` — a
+    real file whose digest happened to spell that cannot exist, but the
+    sentinel discipline is what keeps the encoding uniform. *)
+let digest_text = function Some d -> d | None -> "absent"
 
 (** EX1b: the resolved Why3 config and the certified-rewrite rule file are
     inputs to a verdict, so they are hashed into the cache key too. *)
-let why3_config_digest () : string =
+let why3_config_digest () : string option =
   match why3_config_path () with
-  | Some p -> (
-      match read_bytes p with
-      | Some b -> hex_digest b
-      | None -> "absent")
-  | None -> "absent"
+  | Some p -> Option.map hex_digest (read_bytes p)
+  | None -> None
 
 let certified_rewrites_path () : string =
   match Sys.getenv_opt "AUSTRALVM_CERTIFIED_REWRITES" with
   | Some p when String.trim p <> "" -> String.trim p
   | _ -> "stdlib/egison/rules/certified_rewrites.egison"
 
-let certified_rewrites_digest () : string =
-  match read_bytes (certified_rewrites_path ()) with
-  | Some b -> hex_digest b
-  | None -> "absent"
+let certified_rewrites_digest () : string option =
+  Option.map hex_digest (read_bytes (certified_rewrites_path ()))
 
 let has_certified_rewrite () : bool =
   List.exists
@@ -240,29 +238,63 @@ let cache_dir () : string option =
 
 (** The common part of every cache key: active module pragmas (including
     `Liquid_Profile`), trusted edges, resolved Why3 config, certified-rewrite
-    file, and the prover/Why3 versions (EX1b). *)
-let cache_common_fields () : string list =
+    file, the environment inputs that select them, and the prover/Why3
+    versions (EX1b/EX7a).
+
+    EX7a: every field is length-framed and variant-tagged (`EnvInventory`),
+    and the schema is `liquid.decl-cache/3`. Raw `key=value` concatenation and
+    an untagged `absent` sentinel could let two different inputs collide. *)
+let env_input (name : string) : string option =
+  match Sys.getenv_opt name with
+  | Some v when String.trim v <> "" -> Some v
+  | _ -> None
+
+let cache_common_fields () : (string * string) list =
   let pragmas =
     List.map pragma_line (Compiler_plugin.get_module_pragmas ())
     |> List.sort compare
   in
-  [ "schema=liquid.decl-cache/2";
-    "pragmas=" ^ hex_digest (String.concat "\n" pragmas);
-    "trusted_edges=" ^ trusted_edges_digest ();
-    "why3_config=" ^ why3_config_digest ();
-    "certified_rewrites=" ^ certified_rewrites_digest ();
-    "why3=" ^ tool_version (why3_cli ());
-    "prover=" ^ tool_version "alt-ergo" ]
+  let pragma_blob =
+    String.concat ""
+      (List.map (fun p -> EnvInventory.frame "pragma" p) pragmas)
+  in
+  let opt name = EnvInventory.frame_option name in
+  [ ("schema", "liquid.decl-cache/3");
+    ("pragmas", hex_digest pragma_blob);
+    ("trusted_edges_path", opt "trusted_edges_path"
+       (Some (trusted_edges_path ())));
+    ("trusted_edges", opt "trusted_edges" (trusted_edges_digest ()));
+    ("why3_config_path", opt "why3_config_path" (why3_config_path ()));
+    ("why3_config", opt "why3_config" (why3_config_digest ()));
+    ("certified_rewrites_path", opt "certified_rewrites_path"
+       (Some (certified_rewrites_path ())));
+    ("certified_rewrites", opt "certified_rewrites"
+       (certified_rewrites_digest ()));
+    ("env_WHY3_CLI", opt "WHY3_CLI" (env_input "WHY3_CLI"));
+    ("env_WHY3_CONFIG", opt "WHY3_CONFIG" (env_input "WHY3_CONFIG"));
+    ("env_AUSTRAL_LIQUID_TRUSTED_EDGES",
+     opt "AUSTRAL_LIQUID_TRUSTED_EDGES"
+       (env_input "AUSTRAL_LIQUID_TRUSTED_EDGES"));
+    ("env_AUSTRALVM_CERTIFIED_REWRITES",
+     opt "AUSTRALVM_CERTIFIED_REWRITES"
+       (env_input "AUSTRALVM_CERTIFIED_REWRITES"));
+    ("why3_cli", why3_cli ());
+    ("why3", tool_version (why3_cli ()));
+    ("prover", tool_version "alt-ergo");
+  ]
 
 (** EX1b: one key per obligation, not per module. The key text is the `.mlw`
     Why3 would see for that obligation alone — its own body, assumptions and
     symbols, plus the theory (callee contracts) and templates it stands on —
-    so editing one contract does not re-prove an unrelated declaration. *)
+    so editing one contract does not re-prove an unrelated declaration.
+
+    EX7a: framed/tagged SHA-256 over the ordered fields (`EnvInventory`). *)
 let declaration_cache_key ~(c : LiquidConstraints.t)
     ~(g : LiquidConstraints.goal) : string =
   let view = { c with LiquidConstraints.goals = [ g ]; contracts = [] } in
   let mlw = LiquidConstraints.to_mlw view in
-  hex_digest (String.concat "\n" (cache_common_fields () @ [ "mlw=" ^ hex_digest mlw ]))
+  EnvInventory.digest_fields
+    (cache_common_fields () @ [ ("mlw", hex_digest mlw) ])
 
 let escape_goal (g : string) : string =
   let b = Buffer.create (String.length g) in
@@ -381,12 +413,16 @@ let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
   line "schema = 1\n";
   line "module = %s\n" c.LiquidConstraints.module_name;
   line "outcome = %s\n" outcome_text;
+  (* EX7c: an explicit verdict class. A refused/inconclusive run admits
+     nothing; only `Proved _` is `proved`. *)
+  line "verdict_class = %s\n"
+    (match o with Proved _ -> "proved" | Refused _ | Unknown _ | NoEngine _ -> "unknown");
   line "solver = why3\n";
   line "prover = alt-ergo\n";
   line "why3_cli = %s\n" (oneline (why3_cli ()));
   line "why3_version = %s\n" (oneline (tool_version (why3_cli ())));
   line "prover_version = %s\n" (oneline (tool_version "alt-ergo"));
-  line "trusted_edges_digest = %s\n" (trusted_edges_digest ());
+  line "trusted_edges_digest = %s\n" (digest_text (trusted_edges_digest ()));
   line "trusted_edges_count = %d\n" (List.length edges);
   line "profile = %s\n" (String.concat "; " pragmas);
   List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
@@ -413,6 +449,7 @@ let write_verdict_axioms ~(mlw_path : string) (c : LiquidConstraints.t)
     same place LiquidWhy3 puts the Liquid ledger). *)
 let write_hardware_ledger ?(machine_profile : (string * string * string) option)
     ?(host_profile : (string * string * string) option)
+    ?(verdict_class : string = "proved")
     ~(module_name : string) ~(goals : int)
     ~(lane : string) ~(sha256 : string option) () : unit =
   let dir =
@@ -436,6 +473,9 @@ let write_hardware_ledger ?(machine_profile : (string * string * string) option)
     line "schema = 1\n";
     line "module = %s\n" module_name;
     line "outcome = admitted\n";
+    (* EX7c: `bounded` for a Depth-bounded contract, `relaxed` for
+       `Liquid_Hw_Relaxed`, `proved` for an unbounded admission. *)
+    line "verdict_class = %s\n" verdict_class;
     line "solver = hardware-gate\n";
     line "hardware_gate = bounds\n";
     line "lane = %s\n" (oneline lane);
@@ -454,7 +494,8 @@ let write_hardware_ledger ?(machine_profile : (string * string * string) option)
         line "host_profile_sha256 = %s\n" (oneline digest);
         line "host_profile_provenance = %s\n" (oneline provenance)
      | None -> ());
-    line "trusted_edges_digest = %s\n" (trusted_edges_digest ());
+    line "trusted_edges_digest = %s\n"
+      (digest_text (trusted_edges_digest ()));
     line "trusted_edges_count = %d\n" (List.length edges);
     List.iter (fun (id, kind) -> line "edge = %s | %s\n" id kind) edges;
     (try

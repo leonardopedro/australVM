@@ -182,7 +182,11 @@ LEDGER_KEYS = {
     # EX6b selected profile name, digest of the profile JSON, and provenance.
     "machine_profile", "machine_profile_sha256", "machine_profile_provenance",
     "host_profile", "host_profile_sha256", "host_profile_provenance",
+    # EX7c: proved | bounded | relaxed | unknown.
+    "verdict_class",
 }
+
+VERDICT_CLASSES = {"proved", "bounded", "relaxed", "unknown"}
 
 
 def check_ledger(edges: dict, text: str, label: str = "ledger") -> None:
@@ -225,6 +229,10 @@ def check_ledger(edges: dict, text: str, label: str = "ledger") -> None:
         raise EdgeError(f"{label}: schema is {fields.get('schema')!r}, not 1")
     if not fields.get("module"):
         raise EdgeError(f"{label}: ledger names no module")
+    if "verdict_class" in fields and fields["verdict_class"] not in VERDICT_CLASSES:
+        raise EdgeError(
+            f"{label}: verdict_class is {fields['verdict_class']!r}, not one of "
+            f"{sorted(VERDICT_CLASSES)}")
     for ident, kind, lineno in edge_rows:
         edge = edges.get(ident)
         if edge is None:
@@ -383,6 +391,8 @@ def selftest(base: dict) -> int:
             "schema = 1\nmodule = Demo\nnot a field\n",
         "a ledger with an unknown field":
             "schema = 1\nmodule = Demo\nsurprise = 1\n",
+        "a ledger with an unknown verdict class":
+            "schema = 1\nmodule = Demo\nverdict_class = maybe\n",
     }
     for what, text in ledger_cases.items():
         try:

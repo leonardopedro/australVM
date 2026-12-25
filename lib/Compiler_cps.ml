@@ -2453,7 +2453,9 @@ let build_cps_decl (decl: Mt.mdecl): CpsGen.function_def list =
 (* MAIN ENTRY POINT: COMPILE MODULE *)
 (******************************************************************************)
 
-let compile_module_cps (mono_module: Mt.mono_module): (CpsGen.function_def list * string) =
+let compile_module_cps ~(admitted: AdmittedModule.t)
+    (mono_module: Mt.mono_module): (CpsGen.function_def list * string) =
+  let _admitted_name = AdmittedModule.name admitted in
   match mono_module with
   | Mt.MonoModule (name, decls) ->
       (* U15: union layouts must be known before the foreign pass classifies an
@@ -2686,8 +2688,9 @@ let write_cps_binary (funcs: CpsGen.function_def list) (module_name: string) (ou
   output_string oc binary;
   close_out oc
 
-let compile_and_save (mono_module: Mt.mono_module) (output_path: string): unit =
-  let (funcs, name) = compile_module_cps mono_module in
+let compile_and_save ~(admitted: AdmittedModule.t)
+    (mono_module: Mt.mono_module) (output_path: string): unit =
+  let (funcs, name) = compile_module_cps ~admitted mono_module in
   if List.length funcs > 0 then
     write_cps_binary funcs name output_path
 

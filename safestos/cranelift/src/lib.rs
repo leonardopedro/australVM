@@ -418,6 +418,30 @@ pub extern "C" fn austral_set_sandbox_region(base: u64, limit: u64) {
     crate::cps::set_sandbox_region(base, limit);
 }
 
+/// EX7c: reserve a fresh module arena and make it active, returning its base
+/// (0 on refusal) so the differential oracle can measure the real allocation
+/// high-water mark (`austral_arena_used`) after executing a module.
+#[no_mangle]
+pub extern "C" fn austral_install_arena(size: i64) -> u64 {
+    if size <= 0 {
+        return 0;
+    }
+    match crate::cps::install_arena(size as usize) {
+        Ok(base) => {
+            crate::cps::set_active_arena(base);
+            base
+        }
+        Err(_) => 0,
+    }
+}
+
+/// EX7c: bytes handed out from the active arena so far (the bump arena never
+/// frees, so this is the high-water mark of executed allocations).
+#[no_mangle]
+pub extern "C" fn austral_arena_used() -> u64 {
+    crate::cps::arena_used().unwrap_or(0) as u64
+}
+
 /// PLAN_lfi.md L6: the module heap.
 ///
 /// Every record, union and span a CPS module allocates comes through here, so

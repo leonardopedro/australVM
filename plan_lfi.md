@@ -5049,7 +5049,7 @@ refuses — and neither plan claims the other's evidence.
 
 ---
 
-## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md` & `../suzuri/PLAN_termux_avm_pkg.md`)
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md`, `../suzuri/PLAN_termux_avm_pkg.md` & `../suzuri/composer.md`)
 
 1. **WASM-analogous Rust+`cap-std` linking through AustralVM (reconciled with `scripts/capstd-probe`):**
    - **Host / `trusted-native` lane:** `cap-std` (`safestos/cranelift/src/capstd_mod.rs`,
@@ -5161,7 +5161,7 @@ refuses — and neither plan claims the other's evidence.
    `safestos/pkg` — and is wired into `scripts/verify-invariants` in Umbrella
    `U25`); `safestos/pkg` stays independent of Cranelift by calling `cps2cell`
    out-of-process.
-8. **Android Suzuri packaging & cell-confinement boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md)):**
+8. **Android Suzuri packaging & cell-confinement boundary ([`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md), [`../suzuri/composer.md`](../suzuri/composer.md)):**
    On Android (`app.suzuri`), `avm-pkg`'s per-package isolated store
    (`files/s/<26-b32>-<name>/` + `profile/`, `targetSdkVersion=28`, mode `0700`,
    `elf_audit` `ElfRole::Executable`/`SharedLibrary` + `min(p_align) >= 0x4000`,
@@ -5178,10 +5178,21 @@ refuses — and neither plan claims the other's evidence.
    UI contracts, or L12 validated GPU command batches. Both userland packages and
    guest cells share `avm-manifest` ML-DSA-65 + `GAVMPK02` + `PackRepo` without
    relaxing either set of admission checks.
-9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX5`), & L3/L5/L6 invariants:**
+   [`../suzuri/composer.md`](../suzuri/composer.md) enforces this invariant
+   Lane B boundary across Tiers 0–3: host-only `ASurfaceControl` /
+   `ANativeWindow` / Vulkan / Wayland handles (zero raw handles to `.avm` v3
+   cells), L10 Stage C host renderer (`l10_host.rs` + L9 TLV/Mode A ring
+   golden-pinned to `ipc.rs`, 16 tests), L12 host renderer (`l12_host.rs` 64 KiB
+   RGBA→`RenderImage` frame protocol, 5 tests), `EX6`
+   `profiles/sku/android_tier*.json` compile-time bounds, and planned `EX7d`
+   transitive `Grant { via }` + `allow_callbacks`. **Open CG3 blocker:** during
+   `scripts/egison-cell MultisetHead`, `lfi-verify` on the 33-function aarch64
+   `.avm` cell ran for more than 37 minutes in release mode without completing
+   and was stopped; it must be profiled and resolved before L4/CG3 sign-off.
+9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX6` shipped, `EX7`–`EX8` planned), & L3/L5/L6 invariants:**
    - **L3/L5 Non-Elision Invariant:** Neither `TRL-U` / Liquid bounds proofs (`extended.md` Phase 2 adaptation) nor `--egison-specialize` (`PLAN_egison.md` E6) may **ever** strip `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (**L3**) or bypass `audit_sandbox_addresses` (`LFI-5001`, **L5**) on untrusted or hosted cells, because speculative execution bypasses software-only proof obligations.
    - **L6 bump-arena survival for Egison cells (`PLAN_egison.md` E5/E7):** Because L6 treats `au_free` as a no-op (`LFI-6001` on exhaustion), iterative Egison matchers and certified rewriters packaged as `.avm` v3 cells MUST reuse cursors via borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` rather than allocating per scan. All 8 generated rule modules already pass `HardwareBoundsGate` (`UL4b`) in both default and `--egison-specialize` modes.
-   - **Witness-producing reflection (`EX3`) & read-only `` `../rattle/x86-model/` ``:** Cranelift JIT fast paths only synthesize concrete certificates verified independently by a small trusted kernel (`LratBvCheck.ml`, `GramDecide.ml`, `mm0-c`), never injecting unverified JIT booleans as SMT axioms; Why3 and any optional `ANTT_CORE_BIN` stay strictly out-of-process; `` `../rattle/x86-model/` `` serves strictly as a read-only reference for executable ISA differential testing alongside `scripts/lfi-aarch64-crosscheck`.
+   - **Witness-producing reflection (`EX3`) & read-only references (`` `../rattle/` ``, `` `../blood/` ``, `` `../Vx/` ``):** Cranelift JIT fast paths only synthesize concrete certificates verified independently by a small trusted kernel (`LratBvCheck.ml`, `GramDecide.ml`, `mm0-c`), never injecting unverified JIT booleans as SMT axioms; Why3 and any optional `ANTT_CORE_BIN` stay strictly out-of-process; `` `../rattle/x86-model/` `` serves strictly as a read-only reference for executable ISA differential testing alongside `scripts/lfi-aarch64-crosscheck`, and `` `../blood/` `` / `` `../Vx/` `` are read-only architectural references only.
 
 ---
 
