@@ -5236,6 +5236,9 @@ check "LFI: the loader admits a .avm cell through lfi-verify before relocating i
         && grep -q 'Effect::FrameAffine { dst, base }' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn sve_scalar_increment_keeps_the_frame_base_affine' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'let sve_scalar_increment =' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'fn an_arithmetic_adjustment_keeps_the_named_origin' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'let copy = provenance_from(&state, base, at);' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
+        && grep -q 'state.regs[dst] = base_source.or(index_source);' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'fn unmodelled_vector_load_base(word: u32)' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'word & 0xFFDF_FC1F == 0xE11F_8000' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
         && grep -q 'let subtract = word & 0x4000_0000 != 0;' '$repo_root/safestos/pkg/avm-exec/src/verify.rs' \
