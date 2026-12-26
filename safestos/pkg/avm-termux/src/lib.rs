@@ -348,7 +348,7 @@ pub fn translate_all(roots: &[PathBuf]) -> Result<Translation, Error> {
             Some(raw) => expand(&raw, &text, dir, "TERMUX_PKG_FULLVERSION")?,
             None => version.clone(),
         };
-        let sources = source_specs(&text, dir);
+        let sources = source_specs(&text, &dir.join("build.sh"));
         if sources.is_empty() && field(&text, "TERMUX_PKG_SRCURL").is_some() {
             unsourced.insert(dir.display().to_string());
         }

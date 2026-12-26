@@ -5,6 +5,7 @@
 -- `bs_pairs_200`; the bench manifest pins both.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Liquid_Hw_Relaxed;
 import Egison.Core (
     Target,
     Pair,

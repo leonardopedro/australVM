@@ -5,6 +5,7 @@
 -- dedup cost the plan asks to measure separately.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Liquid_Hw_Relaxed;
 pragma Unsafe_Module;
 
 import Austral.Memory (

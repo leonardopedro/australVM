@@ -3059,7 +3059,7 @@ def render_set(rule, module, header, params):
         start_fields=",\n            reps => reps,\n            repCount => repCount",
         finish_fields=", reps: Target, repCount: Index",
         finish_release="\n        release(reps);",
-        pragma="pragma Unsafe_Module;\n\n",
+        pragma="pragma Unsafe_Module;\npragma Liquid_Hw_Relaxed;\n\n",
         memory_import="import Austral.Memory (Address, Pointer);\n",
         address_import=",\n    addressOf",
     )

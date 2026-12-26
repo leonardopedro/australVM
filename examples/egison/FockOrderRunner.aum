@@ -13,6 +13,7 @@
 -- rule rather than trusted.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Liquid_Hw_Relaxed;
 pragma Unsafe_Module;
 -- PLAN_egison.md E7.1 / extended.md EX4: this consumer is the rule's only
 -- site, so it declares the certified rewrite it may be read through. The

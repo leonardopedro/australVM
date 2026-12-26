@@ -1,3 +1,4 @@
+pragma Liquid_Hw_Relaxed;
 import Egison.Core (
     Target,
     FoldMode,
