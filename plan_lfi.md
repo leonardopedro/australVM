@@ -282,6 +282,45 @@ device), and reconciled with
     `LFI: the loader admits a .avm cell through lfi-verify before relocating it
     (L4)`, so a rename of the pass or of the verdict fails the gate rather than
     silently orphaning the control.
+  - **L4 (the crosscheck reads the graph, union join; 2026-12-26):** the join
+    above is a **union**: `merge` keeps a register's provenance when *either*
+    arm carries it and unions the `sp`-relative slots, so `mov x5, x21; cbz x0,
+    +8; mov x5, x0; br x5` is now **refused** (the arm that still holds `x21`
+    reaches the branch) where the 2026-12-09 record admitted it, and
+    `branch-through-a-copy-after-an-sme2-multi-vector-store-keeps-the-spill`
+    refuses because the transfer treats that store as writing no general
+    register and keeping the slot. `scripts/lfi-aarch64-crosscheck` still read
+    the listing once, so it disagreed on exactly those two fixtures
+    (`mismatched=2`). Its awk model now runs the same shape: it parses the
+    words, builds edges (`b` only its target, a conditional branch both
+    arms, `br`/`blr`/`ret` none), seeds the entry empty, and reprocesses a word
+    from the union of its predecessors' outputs until they stop changing; the
+    SME2/SVE multi-vector stores (`st1d {z0.d-z3.d}, pn8, [x0]`, `stnt1*`) no
+    longer drop the tracked slots, because the scan keeps a slot fact for every
+    store whose base offset it does not know. Measured with
+    `nix shell nixpkgs#pkgsCross.aarch64-multiplatform.buildPackages.binutils`:
+    `LFI_OBJDUMP=…-aarch64-unknown-linux-gnu-objdump bash
+    scripts/lfi-aarch64-crosscheck` → **compared=208 clean=56 forbidden=146
+    leaves=6 skipped=3 mismatched=0**, exit 0, the blinded checker caught on
+    152 fixtures. No real AArch64 cell was measured in this run: with no
+    `*.avm` in the tree the script builds one from `examples/lfi-ring`, and
+    this host's `austral`/`cps2cell` emit x86_64 unless a target triple is
+    given, so that cell is reported `skipped`, not compared. The whole gate
+    re-run the same day in `nix develop "git+file://$PWD#ocaml"` (with
+    `LFI_OBJDUMP` set to that objdump) reports **315 passed, 25 explained
+    gap(s), 4 failed**: the L2 fuel row, the L4 loader row and the L4
+    crosscheck row all `[pass]`. The four reds are outside LFI: EX7b (the
+    checked-in `_build` `.cmi` was compiled by another OCaml version), the CI
+    selftest mutation control (`census/plain` is already red), U25
+    (`fuzz/Cargo.lock` is stale and cannot resolve offline), and the Egison
+    conformance oracle (the hardware build gate refuses the runner modules
+    with `E6009`/`E6051`). `make bridge` after that run
+    (`BRIDGE_MIN_AVAIL_GIB=4 BRIDGE_MEM_MAX_GIB=10 CARGO_JOBS=2`, ~40 min,
+    exit 0) rebuilt `_build` with the shell's OCaml; `scripts/check-admitted-cps`
+    then passes all six EX7b checks. EX7a and EX7c stay `[gap]` until the test
+    executables are built (`make all`). The build prunes `unfer_protocol` from
+    `safestos/cranelift/Cargo.lock`; that one line is restored and the bridge
+    copy touched so `check-bridge-fresh` stays satisfied.
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in

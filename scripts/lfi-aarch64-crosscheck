@@ -143,25 +143,80 @@ disassemble() {
         function zero(tok) {
             return tok == "xzr" || tok == "xzr," || tok == "wzr" || tok == "wzr,"
         }
-        BEGIN { bad = 0; leaves = 0; n = 0 }
-        {
-            m = ""; k = 0
-            for (i = 1; i < NF; i++) {
-                if ($i ~ /^[0-9a-fA-F]+:$/ && $(i + 1) ~ /^[0-9a-fA-F]+$/) {
-                    m = $(i + 2); k = i + 2; n++; break
+        # ---- the scan shape: a forward dataflow, not one pass of the -------
+        # ---- listing -----------------------------------------------------
+        # `lfi-verify` propagates a state over a graph: the input of a word is
+        # the join of the outputs of its predecessors, and two paths that meet keep
+        # every fact either one proves (merge() in verify.rs keeps the
+        # provenance of a register when only one arm has it, and unions the
+        # `sp`-relative slots). Reading the listing once, as this model did,
+        # misses exactly that: a copy the taken arm still holds at a branch
+        # target was dropped by the overwrite on the fall-through arm. So the model
+        # below runs the same worklist: a state is a canonical
+        # `xN=origin;…;#off=origin;…` string, and the input of a word is the
+        # union of the outputs of its predecessors.
+        function t(j) { return tok[cur, j] }
+        function slotnum(s,   n) { n = s; sub(/^#/, "", n); return n + 0 }
+        function canon(   r, s, n, keys, i, j, tmp, out) {
+            out = ""
+            for (r = 0; r <= 31; r++) if (("x" r) in copy) out = out "x" r "=" copy["x" r] ";"
+            for (s in spill) keys[++n] = s
+            for (i = 2; i <= n; i++) {
+                tmp = keys[i]; j = i - 1
+                while (j >= 1 && slotnum(keys[j]) > slotnum(tmp)) {
+                    keys[j + 1] = keys[j]; j--
                 }
+                keys[j + 1] = tmp
             }
-            if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") bad = 1
-            if (m == "syscall" || m == "sysenter") bad = 1
+            for (i = 1; i <= n; i++) out = out keys[i] "=" spill[keys[i]] ";"
+            return out
+        }
+        function clear_state(   r, s) {
+            for (r in copy) delete copy[r]
+            for (s in spill) delete spill[s]
+        }
+        function load_state(str,   parts, np, i, eq, key, val) {
+            clear_state()
+            if (str == "") return
+            np = split(str, parts, ";")
+            for (i = 1; i <= np; i++) {
+                if (parts[i] == "") continue
+                eq = index(parts[i], "=")
+                key = substr(parts[i], 1, eq - 1); val = substr(parts[i], eq + 1)
+                if (substr(key, 1, 1) == "x") copy[key] = val
+                else spill[key] = val
+            }
+        }
+        function merge_state(str,   parts, np, i, eq, key, val, r) {
+            if (str == "") return
+            np = split(str, parts, ";")
+            for (i = 1; i <= np; i++) {
+                if (parts[i] == "") continue
+                eq = index(parts[i], "=")
+                key = substr(parts[i], 1, eq - 1); val = substr(parts[i], eq + 1)
+                if (substr(key, 1, 1) == "x") {
+                    if (!(key in copy)) copy[key] = val
+                } else if (!(key in spill)) spill[key] = val
+            }
+        }
+        function add_edge(p, q) {
+            pred[q, ++pcount[q]] = p
+            succ[p, ++scount[p]] = q
+        }
+        # The transfer of one word: reads the state in `copy`/`spill`, refuses
+        # the word by setting `tbad`, and leaves the state it passes on there.
+        function transfer() {
+            if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") tbad = 1
+            if (m == "syscall" || m == "sysenter") tbad = 1
             # The branch-register group is an allowlist in the scan too (`br`,
             # `blr`, `ret`); the exception returns are the supervisor forms in
             # it, UNDEFINED at EL0.
-            if (m == "eret" || m == "drps") bad = 1
+            if (m == "eret" || m == "drps") tbad = 1
             # A branch through x21 (the sandbox base L5 installs at entry) or
             # x18 (the platform register) names an address the scan refuses, so
             # the register form is forbidden here too.
             if ((m == "br" || m == "blr" || m == "ret") &&
-                ($(k + 1) == "x21" || $(k + 1) == "x18")) bad = 1
+                (t(k + 1) == "x21" || t(k + 1) == "x18")) tbad = 1
             # A branch through a register the block copied one of those into
             # names the same address, so the copy is followed here the way the
             # scan follows it: `mov xD, xM` propagates the origin, and any
@@ -170,7 +225,7 @@ disassemble() {
             # a copy across a branch target; a listed overwrite still clears
             # the entry, which is how the one-path-only fixture reaches the
             # same admission on both sides.
-            if ((m == "br" || m == "blr" || m == "ret") && (($(k + 1)) in copy)) bad = 1
+            if ((m == "br" || m == "blr" || m == "ret") && ((t(k + 1)) in copy)) tbad = 1
             # The system group is an allowlist in the scan (`hints`, `barriers`,
             # `msr`-immediate, `dc`/`ic` maintenance), so every other system
             # mnemonic is forbidden here too. `at`, `sys`, `sysl` and `tlbi` are
@@ -179,18 +234,18 @@ disassemble() {
                 # `ic ivau` is the maintenance form the executor uses; `ic
                 # iallu` is EL1-only and the scan refuses it. Classify by the
                 # operand: `ivau` is admitted, anything else under `ic` is not.
-                if (m == "ic" && $(k + 1) == "ivau,") next
+                if (m == "ic" && t(k + 1) == "ivau,") return
                 # `sys #3, C7, ...` is the prefix the scan allows (its 0xD50B7
                 # word prefix). Its GCS aliases are decoded below, and the
                 # rest of that prefix writes no general register.
-                if (!(m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7,")) bad = 1
+                if (!(m == "sys" && t(k + 1) == "#3," && t(k + 2) == "C7,")) tbad = 1
             }
             # `msr daifset, #2` and `msr spsel, #1` are the immediate form the
             # executor uses; the register form writes a named system register
             # from a register, so no operand is a `#` literal.
             if (m == "msr") {
-                immediate = ($(k + 1) ~ /^#/ || $(k + 2) ~ /^#/)
-                if (!immediate) bad = 1
+                immediate = (t(k + 1) ~ /^#/ || t(k + 2) ~ /^#/)
+                if (!immediate) tbad = 1
             }
             tracked = 0
             # The copy aliases the scan follows: `mov` (64- and 32-bit), `orr`
@@ -206,71 +261,71 @@ disassemble() {
             # An optional shift after a three-operand form prints as two more
             # tokens (`lsl`, `#3`); only an explicit nonzero amount is a shift.
             shift_zero = 1
-            if ($(k + 4) ~ /^(lsl|lsr|asr|ror)$/ &&
-                !($(k + 5) == "#0" || $(k + 5) == "#0x0")) shift_zero = 0
-            if (m == "mov" && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,?$/) {
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            if (t(k + 4) ~ /^(lsl|lsr|asr|ror)$/ &&
+                !(t(k + 5) == "#0" || t(k + 5) == "#0x0")) shift_zero = 0
+            if (m == "mov" && t(k + 1) ~ /^[xw][0-9]+,$/ && t(k + 2) ~ /^[xw][0-9]+,?$/) {
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
             } else if (m ~ /^(and|ands|orr|eor|bic|bics)$/ &&
-                       $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)))) {
+                       t(k + 1) ~ /^[xw][0-9]+,$/ && t(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       (t(k + 3) ~ /^[xw][0-9]+,?$/ || zero(t(k + 3)))) {
                 if ((m == "and" || m == "ands") &&
-                    regof($(k + 2)) == regof($(k + 3)) && shift_zero &&
-                    !zero($(k + 2))) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-                } else if ((m == "bic" || m == "bics") && zero($(k + 3)) &&
-                           !zero($(k + 2))) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-                } else if ((m == "orr" || m == "eor") && zero($(k + 3)) &&
-                           !zero($(k + 2))) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-                } else if ((m == "orr" || m == "eor") && zero($(k + 2)) &&
-                           !zero($(k + 3)) && shift_zero) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
-                } else if (m == "orr" && regof($(k + 2)) == regof($(k + 3)) &&
-                           shift_zero && !zero($(k + 2))) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                    regof(t(k + 2)) == regof(t(k + 3)) && shift_zero &&
+                    !zero(t(k + 2))) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
+                } else if ((m == "bic" || m == "bics") && zero(t(k + 3)) &&
+                           !zero(t(k + 2))) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
+                } else if ((m == "orr" || m == "eor") && zero(t(k + 3)) &&
+                           !zero(t(k + 2))) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
+                } else if ((m == "orr" || m == "eor") && zero(t(k + 2)) &&
+                           !zero(t(k + 3)) && shift_zero) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 3))
+                } else if (m == "orr" && regof(t(k + 2)) == regof(t(k + 3)) &&
+                           shift_zero && !zero(t(k + 2))) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
                 }
-            } else if (m == "csel" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
-                       $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+,$/ &&
-                       regof($(k + 2)) == regof($(k + 3))) {
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+            } else if (m == "csel" && t(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       t(k + 2) ~ /^[xw][0-9]+,$/ && t(k + 3) ~ /^[xw][0-9]+,$/ &&
+                       regof(t(k + 2)) == regof(t(k + 3))) {
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
             } else if (m ~ /^(csel|csinc|csinv|csneg)$/ &&
-                       $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
-                       $(k + 3) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 4) == "al" || $(k + 4) == "nv")) {
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                       t(k + 1) ~ /^[xw][0-9]+,$/ && t(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       t(k + 3) ~ /^[xw][0-9]+,$/ &&
+                       (t(k + 4) == "al" || t(k + 4) == "nv")) {
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
             } else if (m ~ /^(madd|msub|smaddl|smsubl|umaddl|umsubl)$/ &&
-                       $(k + 1) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 2) ~ /^[xw][0-9]+,$/ || zero($(k + 2))) &&
-                       ($(k + 3) ~ /^[xw][0-9]+,$/ || zero($(k + 3))) &&
-                       $(k + 4) ~ /^[xw][0-9]+,?$/ &&
-                       (zero($(k + 2)) || zero($(k + 3))) && !zero($(k + 4))) {
+                       t(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       (t(k + 2) ~ /^[xw][0-9]+,$/ || zero(t(k + 2))) &&
+                       (t(k + 3) ~ /^[xw][0-9]+,$/ || zero(t(k + 3))) &&
+                       t(k + 4) ~ /^[xw][0-9]+,?$/ &&
+                       (zero(t(k + 2)) || zero(t(k + 3))) && !zero(t(k + 4))) {
                 # A zero multiplicand makes the product zero, so the addend
                 # (the fourth operand) is copied to the destination.
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 4))
-            } else if (m ~ /^(add|adds|sub|subs)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 3) ~ /^[xw][0-9]+,?$/ || zero($(k + 3)) || $(k + 3) ~ /^#0x?0?,?$/)) {
-                if ($(k + 3) ~ /^#0x?0?,?$/) {
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-                } else if ((m == "add" || m == "adds") && zero($(k + 2))) {
-                    if (shift_zero) { copy_dst = regof($(k + 1)); copy_src = regof($(k + 3)) }
-                } else if (zero($(k + 3))) {
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 4))
+            } else if (m ~ /^(add|adds|sub|subs)$/ && t(k + 1) ~ /^[xw][0-9]+,$/ && t(k + 2) ~ /^[xw][0-9]+,$/ &&
+                       (t(k + 3) ~ /^[xw][0-9]+,?$/ || zero(t(k + 3)) || t(k + 3) ~ /^#0x?0?,?$/)) {
+                if (t(k + 3) ~ /^#0x?0?,?$/) {
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
+                } else if ((m == "add" || m == "adds") && zero(t(k + 2))) {
+                    if (shift_zero) { copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 3)) }
+                } else if (zero(t(k + 3))) {
                     # Rm zero: the shifted operand is zero whatever the shift.
-                    copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                    copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
                 }
-            } else if (m ~ /^(lsl|lsr|asr|ror)$/ && $(k + 1) ~ /^[xw][0-9]+,$/ && $(k + 2) ~ /^[xw][0-9]+,$/ && ($(k + 3) == "#0" || $(k + 3) == "#0x0" || zero($(k + 3)))) {
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
-            } else if (m == "extr" && $(k + 1) ~ /^[xw][0-9]+,$/ &&
-                       $(k + 2) ~ /^[xw][0-9]+,$/ && $(k + 3) ~ /^[xw][0-9]+,$/ &&
-                       ($(k + 4) == "#0" || $(k + 4) == "#0x0")) {
+            } else if (m ~ /^(lsl|lsr|asr|ror)$/ && t(k + 1) ~ /^[xw][0-9]+,$/ && t(k + 2) ~ /^[xw][0-9]+,$/ && (t(k + 3) == "#0" || t(k + 3) == "#0x0" || zero(t(k + 3)))) {
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
+            } else if (m == "extr" && t(k + 1) ~ /^[xw][0-9]+,$/ &&
+                       t(k + 2) ~ /^[xw][0-9]+,$/ && t(k + 3) ~ /^[xw][0-9]+,$/ &&
+                       (t(k + 4) == "#0" || t(k + 4) == "#0x0")) {
                 # `extr xd, xn, xm, #0` extracts the low register, which is the
                 # second source (the third operand), whatever the first is.
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 3))
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 3))
             } else if (m ~ /^(addvl|addpl|addsvl|addspl)$/ &&
-                       $(k + 3) == "#0") {
+                       t(k + 3) == "#0") {
                 # SVE address arithmetic with a zero immediate copies its
                 # source register, as the scan decodes it.
-                copy_dst = regof($(k + 1)); copy_src = regof($(k + 2))
+                copy_dst = regof(t(k + 1)); copy_src = regof(t(k + 2))
             }
             if (copy_dst != "") {
                 if (copy_src == "x21" || copy_src == "x18") copy[copy_dst] = copy_src
@@ -287,11 +342,11 @@ disassemble() {
             # GPR-to-vector forms the scan decodes; the operand check keeps an
             # `fmov` of an FP register or an immediate from matching.
             if ((m == "fmov" || m == "dup" || m == "insr" ||
-                 (m == "mov" && $(k + 1) ~ /^[vz][0-9]+(\.|,)/)) &&
-                $(k + 1) ~ /^[dshbqvz][0-9]+(\.|\[|,)/ &&
-                $(k + 2) ~ /^[xw][0-9]+,?$/) {
-                src = regof($(k + 2))
-                if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                 (m == "mov" && t(k + 1) ~ /^[vz][0-9]+(\.|,)/)) &&
+                t(k + 1) ~ /^[dshbqvz][0-9]+(\.|\[|,)/ &&
+                t(k + 2) ~ /^[xw][0-9]+,?$/) {
+                src = regof(t(k + 2))
+                if (src == "x21" || src == "x18" || (src in copy)) tbad = 1
             }
             # SME2 ZT0 transfer into ZT0: `movt zt0[...], Xt` puts a general
             # register into state this checker does not follow, and a later
@@ -299,9 +354,9 @@ disassemble() {
             # refuses a source that is x21/x18 or a copy of one, like the
             # vector move below; the `zt0` <- vector direction has no GPR
             # source and does not match.
-            if (m == "movt" && $(k + 1) ~ /^zt0\[/ && $(k + 2) ~ /^[xw][0-9]+,?$/) {
-                src = regof($(k + 2))
-                if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+            if (m == "movt" && t(k + 1) ~ /^zt0\[/ && t(k + 2) ~ /^[xw][0-9]+,?$/) {
+                src = regof(t(k + 2))
+                if (src == "x21" || src == "x18" || (src in copy)) tbad = 1
             }
             # A spill is the other way a copied value outlives its register, and
             # the scan follows it: `str` writes the `sp`-relative slot at that
@@ -312,15 +367,15 @@ disassemble() {
             # The scan only follows the offset addressing forms (`[sp, #imm]`,
             # `[sp]`); a write-back form (`[sp, #imm]!`) is not a slot there, so
             # it is not one here either.
-            slot_reg = $(k + 1); sub(/,/, "", slot_reg)
+            slot_reg = t(k + 1); sub(/,/, "", slot_reg)
             slot_base = slot_reg ~ /^x[0-9]+$/ &&
-                ($(k + 2) == "[sp," || $(k + 2) == "[sp]") &&
-                !($(k + 2) == "[sp," && $(k + 3) ~ /\]!$/)
+                (t(k + 2) == "[sp," || t(k + 2) == "[sp]") &&
+                !(t(k + 2) == "[sp," && t(k + 3) ~ /\]!$/)
             slot_handled = 0
             if ((m == "str" || m == "stur" || m == "ldr" || m == "ldur") && slot_base) {
                 slot_handled = 1
-                reg = $(k + 1); sub(/,/, "", reg)
-                off = ($(k + 2) == "[sp]") ? "0" : $(k + 3)
+                reg = t(k + 1); sub(/,/, "", reg)
+                off = (t(k + 2) == "[sp]") ? "0" : t(k + 3)
                 sub(/\]/, "", off)
                 if (m == "str" || m == "stur") {
                     if (reg in copy) spill[off] = copy[reg]
@@ -347,13 +402,13 @@ disassemble() {
                 # value second; every other store names its sources first.
                 first = (m == "stxr" || m == "stlxr") ? k + 2 : k + 1
                 for (j = first; j <= k + 2; j++) {
-                    if ($j ~ /^[xw][0-9]+,?$/) {
-                        src = $j; sub(/,/, "", src)
+                    if (t(j) ~ /^[xw][0-9]+,?$/) {
+                        src = t(j); sub(/,/, "", src)
                         # A narrowed store names the 32-bit view of the same
                         # register (`w5` for `x5`), so the number is what is
                         # compared, the way the scan compares it.
                         if (src ~ /^w[0-9]+$/) src = "x" substr(src, 2)
-                        if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                        if (src == "x21" || src == "x18" || (src in copy)) tbad = 1
                     }
                 }
             }
@@ -376,9 +431,9 @@ disassemble() {
                 else if (m ~ /^cas[bh]?$/ || m ~ /^cas(a|l|al)[bh]?$/) { lo = 2; hi = 2 }
                 else if (m ~ /^casp/) { lo = 3; hi = 4 }
                 for (j = k + lo; j <= k + hi; j++) {
-                    src = $j; sub(/,/, "", src)
+                    src = t(j); sub(/,/, "", src)
                     if (src ~ /^w[0-9]+$/) src = "x" substr(src, 2)
-                    if (src == "x21" || src == "x18" || (src in copy)) bad = 1
+                    if (src == "x21" || src == "x18" || (src in copy)) tbad = 1
                 }
             }
             # The 64-byte stores write the eight registers starting at the
@@ -388,12 +443,12 @@ disassemble() {
             # this list.
             if (m == "st64b" || m == "st64bv" || m == "st64bv0") {
                 base_op = (m == "st64b") ? k + 1 : k + 2
-                src = $base_op; sub(/,/, "", src)
+                src = t(base_op); sub(/,/, "", src)
                 if (src ~ /^x[0-9]+$/) {
                     start = substr(src, 2) + 0
                     for (j = 0; j < 8; j++) {
                         r = "x" ((start + j) % 32)
-                        if (r == "x21" || r == "x18" || (r in copy)) bad = 1
+                        if (r == "x21" || r == "x18" || (r in copy)) tbad = 1
                     }
                 }
             }
@@ -418,12 +473,24 @@ disassemble() {
             mem_store = (m ~ /^(str|strb|strh|stur|sturb|sturh|sttr|sttrb|sttrh|stg|stzg|st2g|stz2g|stgm|stzgm|stlur|stlurb|stlurh|st(1|2|3|4)(b|h|w|d|q)|st[1-4]|stl1|stnt1[bwhd])$/)
             mem_pair_load = (m ~ /^(ldp|ldpsw|ldnp)$/)
             mem_pair_store = (m ~ /^(stp|stnp|stgp)$/)
+            # SME2/SVE multi-vector stores (`st1d {z0.d-z3.d}, pn8, [x0]`,
+            # `stnt1*`) are a class the scan decodes as writing no general
+            # register; its store is through an address the scan does not
+            # know, so the tracked slots survive it (verify.rs keeps the slot
+            # fact for every store whose base offset is unknown). The Advanced
+            # SIMD `st1 {v0.16b}, [x0]` spelling is a different class and keeps
+            # the rules below.
+            if (m ~ /^st(nt)?1[bhwd]$/ &&
+                (t(k + 1) ~ /^\{?z[0-9]/ || t(k + 2) ~ /^pn[0-9]/)) {
+                mem_store = 0; store_word = 0
+                tracked = 1
+            }
             if (!slot_handled && (mem_load || mem_store || mem_pair_load || mem_pair_store)) {
                 writeback = 0
                 base = ""
-                for (j = k + 1; j <= NF; j++) {
-                    if ($j ~ /^\[/) {
-                        b = $j
+                for (j = k + 1; j <= nft; j++) {
+                    if (t(j) ~ /^\[/) {
+                        b = t(j)
                         sub(/^\[/, "", b)
                         sub(/,/, "", b)
                         sub(/\]!$/, "", b)
@@ -431,7 +498,7 @@ disassemble() {
                         if (b ~ /^[xw][0-9]+$/) base = regof(b)
                         else if (b == "sp") base = "sp"
                     }
-                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                    if (t(j) ~ /\]!/ || t(j) ~ /\],$/) writeback = 1
                 }
                 if (mem_store || mem_pair_store) {
                     for (s in spill) delete spill[s]
@@ -444,10 +511,10 @@ disassemble() {
                         else if (m != "stg" && m != "st2g") delete copy[base]
                     }
                 } else {
-                    dest = $(k + 1); sub(/,/, "", dest)
+                    dest = t(k + 1); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                     if (mem_pair_load) {
-                        dest2 = $(k + 2); sub(/,/, "", dest2)
+                        dest2 = t(k + 2); sub(/,/, "", dest2)
                         if (dest2 ~ /^[xw][0-9]+$/) delete copy[regof(dest2)]
                     }
                     if (base != "" && (mem_pair_load || writeback)) {
@@ -465,19 +532,19 @@ disassemble() {
             # `, #imm` after the closing bracket or a `!` on the bracket.
             if (m == "ldiapp" || m == "ldap" || m == "ldapp") {
                 for (j = k + 1; j <= k + 2; j++) {
-                    dest = $j; sub(/,/, "", dest)
+                    dest = t(j); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 }
                 writeback = 0; base = ""
-                for (j = k + 3; j <= NF; j++) {
-                    if ($j ~ /^\[/) {
-                        b = $j
+                for (j = k + 3; j <= nft; j++) {
+                    if (t(j) ~ /^\[/) {
+                        b = t(j)
                         sub(/^\[/, "", b); sub(/,/, "", b)
                         sub(/\]!$/, "", b); sub(/\]$/, "", b)
                         if (b ~ /^[xw][0-9]+$/) base = regof(b)
                         else if (b == "sp") base = "sp"
                     }
-                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                    if (t(j) ~ /\]!/ || t(j) ~ /\],$/) writeback = 1
                 }
                 if (writeback) {
                     if (base == "sp") { for (s in spill) delete spill[s] }
@@ -488,15 +555,15 @@ disassemble() {
             if (m == "stilp" || m == "stlp") {
                 for (s in spill) delete spill[s]
                 writeback = 0; base = ""
-                for (j = k + 3; j <= NF; j++) {
-                    if ($j ~ /^\[/) {
-                        b = $j
+                for (j = k + 3; j <= nft; j++) {
+                    if (t(j) ~ /^\[/) {
+                        b = t(j)
                         sub(/^\[/, "", b); sub(/,/, "", b)
                         sub(/\]!$/, "", b); sub(/\]$/, "", b)
                         if (b ~ /^[xw][0-9]+$/) base = regof(b)
                         else if (b == "sp") base = "sp"
                     }
-                    if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
+                    if (t(j) ~ /\]!/ || t(j) ~ /\],$/) writeback = 1
                 }
                 if (writeback) {
                     if (base == "sp") { for (s in spill) delete spill[s] }
@@ -516,14 +583,14 @@ disassemble() {
                 if (excl_store || excl_pair_store) {
                     for (s in spill) delete spill[s]
                     if (excl_store && m != "stlr" && m != "stllr" || excl_pair_store) {
-                        status = $(k + 1); sub(/,/, "", status)
+                        status = t(k + 1); sub(/,/, "", status)
                         if (status ~ /^[xw][0-9]+$/) delete copy[regof(status)]
                     }
                 } else {
-                    dest = $(k + 1); sub(/,/, "", dest)
+                    dest = t(k + 1); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                     if (excl_pair_load) {
-                        dest2 = $(k + 2); sub(/,/, "", dest2)
+                        dest2 = t(k + 2); sub(/,/, "", dest2)
                         if (dest2 ~ /^[xw][0-9]+$/) delete copy[regof(dest2)]
                     }
                 }
@@ -537,7 +604,7 @@ disassemble() {
             if (m ~ /^(swp|ldadd|stadd|ldclr|stclr|ldeor|steor|ldset|stset|ldsmax|stsmax|ldsmin|stsmin|ldumax|stumax|ldumin|stumin)(a|l|al)?[bh]?$/) {
                 for (s in spill) delete spill[s]
                 if (m ~ /^(swp|ld)/) {
-                    dest = $(k + 2); sub(/,/, "", dest)
+                    dest = t(k + 2); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 }
                 tracked = 1
@@ -550,7 +617,7 @@ disassemble() {
             if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)(a|l|al)?$/ || m ~ /^stt(add|clr|set)l?$/) {
                 for (s in spill) delete spill[s]
                 if (m ~ /^(ldtadd|ldtclr|ldtset|swpt)/) {
-                    dest = $(k + 2); sub(/,/, "", dest)
+                    dest = t(k + 2); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 }
                 tracked = 1
@@ -563,7 +630,7 @@ disassemble() {
             if (m ~ /^cpyf?[pme](wt|rt|t)?(wn|rn|n)?$/) {
                 for (s in spill) delete spill[s]
                 for (j = k + 1; j <= k + 3; j++) {
-                    dest = $j
+                    dest = t(j)
                     gsub(/[\[\],!]/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                     else if (dest == "sp") { for (s in spill) delete spill[s] }
@@ -573,7 +640,7 @@ disassemble() {
             if (m ~ /^set(g)?[pme]t?n?$/) {
                 for (s in spill) delete spill[s]
                 for (j = k + 1; j <= k + 2; j++) {
-                    dest = $j
+                    dest = t(j)
                     gsub(/[\[\],!]/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                     else if (dest == "sp") { for (s in spill) delete spill[s] }
@@ -587,14 +654,14 @@ disassemble() {
             # memory, so the tracked spills are dropped.
             if (m ~ /^cas(a|l|al)?[bh]?$/) {
                 for (s in spill) delete spill[s]
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
             if (m ~ /^casp(a|l|al)?$/) {
                 for (s in spill) delete spill[s]
                 for (j = k + 1; j <= k + 2; j++) {
-                    dest = $j; sub(/,/, "", dest)
+                    dest = t(j); sub(/,/, "", dest)
                     if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 }
                 tracked = 1
@@ -604,7 +671,7 @@ disassemble() {
             # `st64b`/`st64bv`/`st64bv0` drop the tracked spills (the
             # `st64bv`/`st64bv0` status operand is written, not stored).
             if (m == "ld64b") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) {
                     start = substr(dest, 2) + 0
                     for (j = 0; j < 8; j++) delete copy["x" ((start + j) % 32)]
@@ -614,7 +681,7 @@ disassemble() {
             if (m == "st64b" || m == "st64bv" || m == "st64bv0") {
                 for (s in spill) delete spill[s]
                 if (m != "st64b") {
-                    status = $(k + 1); sub(/,/, "", status)
+                    status = t(k + 1); sub(/,/, "", status)
                     if (status ~ /^[xw][0-9]+$/) delete copy[regof(status)]
                 }
                 tracked = 1
@@ -627,8 +694,8 @@ disassemble() {
             # and clear only the destination; an FP-destination form such as
             # `lasta d1` stays undecoded and clears the map.
             if (m ~ /^(cntb|cnth|cntw|cntd|incb|inch|incw|incd|decb|dech|decw|decd|sqinc[bhwd]|sqdec[bhwd]|uqinc[bhwd]|uqdec[bhwd]|incp|decp|sqincp|sqdecp|uqincp|uqdecp|cntp|firstp|lastp|lasta|lastb|clasta|clastb|rdvl|rdsvl)$/ ||
-                (m ~ /^(addvl|addpl|addsvl|addspl)$/ && $(k + 3) != "#0")) {
-                dest = $(k + 1); sub(/,/, "", dest)
+                (m ~ /^(addvl|addpl|addsvl|addspl)$/ && t(k + 3) != "#0")) {
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 else if (dest == "sp") { for (s in spill) delete spill[s] }
                 if (dest ~ /^([xw][0-9]+|xzr|wzr|sp)$/) tracked = 1
@@ -640,17 +707,17 @@ disassemble() {
             # purpose register; some read one as an operand (`whilelt`,
             # `index`, `psel`). Their destination is a vector or predicate
             # register (or the FFR for `setffr`), so the copy map stays live.
-            if ($(k + 1) ~ /^[zp][0-9]+/ || m == "setffr") tracked = 1
+            if (t(k + 1) ~ /^[zp][0-9]+/ || m == "setffr") tracked = 1
             # SME2 ZT0 transfer (`movt`): `movt Xt, zt0[...]` writes the GPR
             # and ends that copy; a `movt` whose destination is `zt0[...]`
             # writes ZT0 and keeps the copy map. A ZA destination (`fmopa`,
             # `add za...`, `mov za...) writes no general-purpose register.
             if (m == "movt") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
-            if (index($(k + 1), "za") == 1 || index($(k + 1), "{za") == 1) tracked = 1
+            if (index(t(k + 1), "za") == 1 || index(t(k + 1), "{za") == 1) tracked = 1
             # SIMD/FP non-memory forms: the moves and conversions that write a
             # general-purpose register (`umov`, `smov`, `fmov` to GPR, the
             # `fcvt*` to integer forms including the fixed-point ones, and
@@ -660,19 +727,19 @@ disassemble() {
             # read is handled by the vector-move check above). The `mov`
             # spelling of `umov` is only a GPR write when its second operand is
             # a vector register, so an integer `mov` stays with the copy rules.
-            if ($(k + 1) ~ /^([xw][0-9]+|xzr|wzr),?$/ &&
+            if (t(k + 1) ~ /^([xw][0-9]+|xzr|wzr),?$/ &&
                 (m ~ /^(umov|smov|fcvt(ns|nu|as|au|ps|pu|ms|mu|zs|zu)|fjcvtzs)$/ ||
                  m == "fmov" ||
-                 (m == "mov" && $(k + 2) ~ /^v[0-9]+/))) {
-                dest = $(k + 1); sub(/,/, "", dest)
+                 (m == "mov" && t(k + 2) ~ /^v[0-9]+/))) {
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
-            if ($(k + 1) ~ /^[vqdshb][0-9]+/) tracked = 1
+            if (t(k + 1) ~ /^[vqdshb][0-9]+/) tracked = 1
             # ADD/SUB with carry (`adc`/`adcs`/`sbc`/`sbcs`, and the `ngc`/
             # `ngcs` aliases) write only their destination register.
             if (m ~ /^(adc|adcs|sbc|sbcs|ngc|ngcs)$/) {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
@@ -680,7 +747,7 @@ disassemble() {
             # destination register; register 31 there is `sp`, which drops every
             # tracked spill like another `sp` write.
             if (m == "addg" || m == "subg") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 else if (dest == "sp") { for (s in spill) delete spill[s] }
                 tracked = 1
@@ -690,7 +757,7 @@ disassemble() {
             # every tracked spill) and `xzr` in the others, and `subps Rd=xzr`
             # disassembles as `cmpp`, which writes flags only.
             if (m == "subp" || m == "subps" || m == "irg" || m == "gmi") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 else if (dest == "sp") { for (s in spill) delete spill[s] }
                 tracked = 1
@@ -709,7 +776,7 @@ disassemble() {
             # write only their destination register, so the scan clears that one
             # register and keeps the rest of the copy map.
             if (m ~ /^(rbit|rev|rev16|rev32|clz|cls|pacia|pacib|pacda|pacdb|autia|autib|autda|autdb|paciza|pacizb|pacdza|pacdzb|autiza|autizb|autdza|autdzb|xpaci|xpacd)$/) {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
@@ -718,7 +785,7 @@ disassemble() {
             # Rd) write only their destination register, so the scan clears
             # that one register and keeps the rest of the copy map.
             if (m ~ /^(smax|smin|umax|umin)$/) {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^[xw][0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
@@ -726,7 +793,7 @@ disassemble() {
             # only their destination register; register 31 there is `sp`,
             # which drops every tracked spill like another `sp` write.
             if (m == "addpt" || m == "subpt") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 else if (dest == "sp") { for (s in spill) delete spill[s] }
                 tracked = 1
@@ -738,24 +805,24 @@ disassemble() {
             # `sys #3, C7, C7, #1/#3, xN`; the other `sys #3, C7, ...` words
             # write no general register and keep the copy map.
             if (m == "chkfeat") {
-                dest = $(k + 1); sub(/,/, "", dest)
+                dest = t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
             if (m == "gcspopm" || m == "gcsss2" ||
-                (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7," && $(k + 3) == "C7," &&
-                 ($(k + 4) == "#1," || $(k + 4) == "#3,"))) {
-                dest = (m == "sys") ? $(k + 5) : $(k + 1); sub(/,/, "", dest)
+                (m == "sys" && t(k + 1) == "#3," && t(k + 2) == "C7," && t(k + 3) == "C7," &&
+                 (t(k + 4) == "#1," || t(k + 4) == "#3,"))) {
+                dest = (m == "sys") ? t(k + 5) : t(k + 1); sub(/,/, "", dest)
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
             if (m == "gcspushm" || m == "gcsss1" ||
-                (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7," && $(k + 3) == "C7," &&
-                 ($(k + 4) == "#0," || $(k + 4) == "#2,"))) {
+                (m == "sys" && t(k + 1) == "#3," && t(k + 2) == "C7," && t(k + 3) == "C7," &&
+                 (t(k + 4) == "#0," || t(k + 4) == "#2,"))) {
                 for (s in spill) delete spill[s]
                 tracked = 1
             }
-            if (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7,") tracked = 1
+            if (m == "sys" && t(k + 1) == "#3," && t(k + 2) == "C7,") tracked = 1
             # A prefetch (`prfm`/`prfum` and the SVE `prfb`/`prfd`/`prfh`/
             # `prfw`) reads an address and writes no general register, so the
             # scan decodes it as inert and keeps the copy map across it.
@@ -766,9 +833,8 @@ disassemble() {
             # target; a target at or past the end of the blob is in another
             # mapping.
             is_branch = (m == "b" || m == "bl" || m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" || m ~ /^b\.[a-z]+$/ || m ~ /^cb(b|h)?(gt|ge|hi|hs|eq|ne|lt|lo)$/)
-            # The scan carries a copy across a branch target, so this side
-            # keeps the map across the branch word too (the join itself is
-            # read in listing order; see the one-path-only fixture).
+            # A branch word itself changes no register, so it keeps the map;
+            # the arms meet again at a target through the union join in END.
             if (is_branch) tracked = 1
             if (!tracked) {
                 for (r in copy) delete copy[r]
@@ -776,16 +842,94 @@ disassemble() {
             }
             if (is_branch) {
                 target = ""
-                for (j = k + 1; j <= NF; j++) {
-                    if ($j == "//") break
-                    if ($j ~ /^0x[0-9a-fA-F]+$/) { target = $j; break }
+                for (j = k + 1; j <= nft; j++) {
+                    if (t(j) == "//") break
+                    if (t(j) ~ /^0x[0-9a-fA-F]+$/) { target = t(j); break }
                 }
-                if (target == "") { print "unreadable"; exit 1 }
+                if (target == "") { unreadable = 1; return }
                 if (hexval(target) >= size) leaves = 1
             }
+
         }
+        BEGIN { bad = 0; leaves = 0; n = 0; nlines = 0; unreadable = 0 }
+        { line[++nlines] = $0 }
         END {
+            # --- parse: a dump line carrying `addr: word` is one instruction
+            for (l = 1; l <= nlines; l++) {
+                nt = split(line[l], f)
+                for (j = 1; j < nt; j++) {
+                    if (f[j] ~ /^[0-9a-fA-F]+:$/ && f[j + 1] ~ /^[0-9a-fA-F]+$/) {
+                        n++
+                        for (q = 1; q <= nt; q++) tok[n, q] = f[q]
+                        ntok[n] = nt; ko[n] = j + 2; mn[n] = f[j + 2]
+                        a = f[j]; sub(/:$/, "", a); at[n] = hexval("0x" a)
+                        break
+                    }
+                }
+            }
             if (n == 0) { print "unreadable"; exit 1 }
+            # --- control-flow edges: a `b` has only its taken edge, a
+            # conditional branch has both, `br`/`blr`/`ret` end the path, and
+            # every other word falls through.
+            for (i = 1; i <= n; i++) { pcount[i] = 0; scount[i] = 0 }
+            for (i = 1; i <= n; i++) {
+                mnv = mn[i]
+                indirect = (mnv == "br" || mnv == "blr" || mnv == "ret")
+                direct = (mnv == "b" || mnv == "bl" || mnv == "cbz" || mnv == "cbnz" ||
+                          mnv == "tbz" || mnv == "tbnz" || mnv ~ /^b\.[a-z]+$/ ||
+                          mnv ~ /^cb(b|h)?(gt|ge|hi|hs|eq|ne|lt|lo)$/)
+                if (indirect) continue
+                if (mnv != "b" && i < n) add_edge(i, i + 1)
+                if (!direct) continue
+                tgt = ""
+                for (j = ko[i] + 1; j <= ntok[i]; j++) {
+                    if (tok[i, j] == "//") break
+                    if (tok[i, j] ~ /^0x[0-9a-fA-F]+$/) { tgt = tok[i, j]; break }
+                }
+                if (tgt == "") { unreadable = 1; continue }
+                if (hexval(tgt) >= size) leaves = 1
+                ti = 0
+                for (q = 1; q <= n; q++) if (at[q] == hexval(tgt)) { ti = q; break }
+                if (ti > 0) add_edge(i, ti)
+            }
+            # --- the worklist: a words input is the union of its
+            # predecessors outputs, the entry starts empty, and a word is
+            # reprocessed until its output stops changing.
+            qh = 1; qt = 1; que[1] = 1; inq[1] = 1
+            steps = 0; limit = 8 * n + 64
+            while (qh <= qt && steps < limit) {
+                i = que[qh++]; steps++
+                delete inq[i]
+                clear_state()
+                for (j = 1; j <= pcount[i]; j++) {
+                    p = pred[i, j]
+                    if (!(p in seen)) continue
+                    merge_state(ostr[p])
+                }
+                istr[i] = canon()
+                seen[i] = 1
+                cur = i; m = mn[i]; k = ko[i]; nft = ntok[i]; tbad = 0
+                transfer()
+                newstr = canon()
+                if (!(i in outseen) || ostr[i] != newstr) {
+                    outseen[i] = 1; ostr[i] = newstr
+                    for (j = 1; j <= scount[i]; j++) {
+                        q = succ[i, j]
+                        if (q in inq) continue
+                        inq[q] = 1; que[++qt] = q
+                    }
+                }
+            }
+            # --- the verdict: run every reached words transfer once more on
+            # its final input, the way the scan checks a word it reaches.
+            for (i = 1; i <= n; i++) {
+                if (!(i in seen)) continue
+                load_state(istr[i])
+                cur = i; m = mn[i]; k = ko[i]; nft = ntok[i]; tbad = 0
+                transfer()
+                if (tbad) bad = 1
+            }
+            if (unreadable) { print "unreadable"; exit 1 }
             print (bad ? "forbidden" : (leaves ? "leaves" : "clean"))
         }
     '
