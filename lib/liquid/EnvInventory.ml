@@ -29,6 +29,14 @@ let all : entry list =
   [
     { env_name = "AUSTRAL_BUILD_ID"; env_area = Tool;
       env_effect = "build identifier recorded by the CLI" };
+    { env_name = "AUSTRAL_CACHE_DIR"; env_area = Tool;
+      env_effect = "external incremental cache root (absolute, outside the checkout)" };
+    { env_name = "AUSTRAL_CACHE_MAX_AGE_DAYS"; env_area = Tool;
+      env_effect = "maximum age of incremental cache entries before pruning" };
+    { env_name = "AUSTRAL_CACHE_ROOT"; env_area = Tool;
+      env_effect = "root directory for the incremental compilation cache" };
+    { env_name = "AUSTRAL_CACHE_VERIFY"; env_area = Tool;
+      env_effect = "cache verification posture (`full` or `dirty`)" };
     { env_name = "AUSTRAL_COMPILER_ARENA"; env_area = Hardware;
       env_effect = "host compiler arena ceiling for the hardware gate" };
     { env_name = "AUSTRAL_GPU_CHECKER"; env_area = Tool;
@@ -67,10 +75,14 @@ let all : entry list =
       env_effect = "enable liquid verification for the run" };
     { env_name = "AUSTRAL_MLIR_OPT"; env_area = Tool;
       env_effect = "explicit `mlir-opt` path for the MLIR bundle target" };
+    { env_name = "AUSTRAL_NO_TEST_CACHE"; env_area = Tool;
+      env_effect = "disable the pure test-verdict cache" };
     { env_name = "AUSTRAL_REFINEMENT_ROWS"; env_area = Liquid;
       env_effect = "refinement rows output path" };
     { env_name = "AUSTRAL_STACK_MAX"; env_area = Hardware;
       env_effect = "host stack ceiling checked by the hardware gate" };
+    { env_name = "AUSTRAL_STD_STORE"; env_area = Tool;
+      env_effect = "prelude snapshot cache directory (`0` disables)" };
     { env_name = "AUSTRAL_STEP_MAX"; env_area = Hardware;
       env_effect = "host step ceiling checked by the hardware gate" };
     { env_name = "AUSTRAL_UK_GRANTS"; env_area = Tool;
@@ -83,6 +95,12 @@ let all : entry list =
       env_effect = "LFI symbol allowlist" };
     { env_name = "AVM_LFI_DENY"; env_area = Lfi;
       env_effect = "LFI symbol denylist" };
+    { env_name = "AVM_LFI_BTI"; env_area = Lfi;
+      env_effect = "enable AArch64 branch-target identification guards" };
+    { env_name = "AVM_LFI_PINNED_REG"; env_area = Lfi;
+      env_effect = "reserve the AArch64 sandbox base register" };
+    { env_name = "AVM_TARGET_TRIPLE"; env_area = Hardware;
+      env_effect = "explicit target triple for per-module object keys" };
     { env_name = "AVM_LFI_SANDBOX"; env_area = Lfi;
       env_effect = "use checked sandbox memory lowerings" };
     { env_name = "CPS_DEBUG"; env_area = Compile;

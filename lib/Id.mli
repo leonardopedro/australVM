@@ -34,3 +34,7 @@ val fresh_mod_id : unit -> mod_id
 val fresh_decl_id : unit -> decl_id
 val fresh_ins_meth_id : unit -> ins_meth_id
 val fresh_mono_id : unit -> mono_id
+
+type snapshot = int * int * int * int * int
+val snapshot : unit -> snapshot
+val restore : snapshot -> unit

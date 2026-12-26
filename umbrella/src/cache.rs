@@ -43,6 +43,12 @@ use crate::frontend::{self, Artifact, Export, Hardening, Liquid};
 /// totality-checked artifact can never be answered by an unhardened one.
 pub const SCHEMA: &str = "umbrella.frontend-cache/2";
 
+/// EX8d: CodeObj cache schema. An AVCE object is what `cps2cell` emitted, so
+/// its key is the CPS digest plus the helper bytes and the lowering posture.
+/// It is never an admission decision: the cell is rebuilt and signed from the
+/// cached AVCE and still goes through every host verification step.
+pub const CODE_OBJ_SCHEMA: &str = "umbrella.codeobj-cache/1";
+
 /// The literal arguments `frontend::compile` passes besides the paths. They are
 /// part of the key because a changed lowering flag changes the artifact even
 /// when the sources do not.
@@ -106,6 +112,10 @@ struct Record {
     exports: Vec<(String, Vec<String>, String)>,
     functions: usize,
     cps_sha256: String,
+    /// EX8d per-module CPS chunks as `(module name, hex bytes)`. Empty for an
+    /// older entry or a compiler that wrote no bundle manifest.
+    #[serde(default)]
+    module_cps: Vec<(String, String)>,
     adapters: String,
     liquid_required: bool,
     liquid_notes: Vec<String>,
@@ -127,6 +137,11 @@ impl Record {
                 .collect(),
             functions: artifact.functions,
             cps_sha256: artifact.cps_sha256.clone(),
+            module_cps: artifact
+                .module_cps
+                .iter()
+                .map(|(name, bytes)| (name.clone(), hex_encode(bytes)))
+                .collect(),
             adapters: artifact.adapters.clone(),
             liquid_required: artifact.liquid == Liquid::Required,
             liquid_notes: artifact.liquid_notes.clone(),
@@ -171,12 +186,35 @@ fn hash_field(hasher: &mut Sha256, label: &str, bytes: &[u8]) {
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    let mut s = String::with_capacity(64);
-    for b in digest {
+    hex_encode(&digest)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         use std::fmt::Write;
         let _ = write!(s, "{b:02x}");
     }
     s
+}
+
+fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
+    if s.len() % 2 != 0 {
+        return Err("odd-length hex string".into());
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in s.as_bytes().chunks(2) {
+        let digit = |b: u8| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        };
+        let hi = digit(pair[0]).ok_or_else(|| "bad hex digit".to_string())?;
+        let lo = digit(pair[1]).ok_or_else(|| "bad hex digit".to_string())?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
 }
 
 /// The key over everything that shapes the run's derived artifacts: the
@@ -789,6 +827,16 @@ pub fn load(root: &Path, key: &str, modules: &[PathBuf]) -> Result<Option<Artifa
             dir.display()
         ));
     }
+    let mut module_cps = Vec::with_capacity(record.module_cps.len());
+    for (name, hex) in &record.module_cps {
+        let bytes = hex_decode(hex).map_err(|e| {
+            format!(
+                "front-end cache entry {} has a bad module_cps digest ({e}); rebuilding",
+                dir.display()
+            )
+        })?;
+        module_cps.push((name.clone(), bytes));
+    }
     let mut exports: Vec<Export> = record
         .exports
         .into_iter()
@@ -805,6 +853,7 @@ pub fn load(root: &Path, key: &str, modules: &[PathBuf]) -> Result<Option<Artifa
         exports,
         cps,
         cps_sha256: actual,
+        module_cps,
         functions: record.functions,
         adapters: record.adapters,
         liquid: if record.liquid_required {
@@ -992,6 +1041,124 @@ pub fn store_provider(root: &Path, key: &str, source: &Path) -> Result<PathBuf, 
     std::fs::rename(&tmp_record, dir.join("provider.json"))
         .map_err(|e| format!("provider cache: move record into place: {e}"))?;
     Ok(final_path)
+}
+
+/// EX8d: key for the CodeObj/AVCE cache. `helper` is the `cps2cell` binary
+/// that emits the bytes; its digest is the Cranelift stage identity, so a
+/// changed bridge cannot reuse an object compiled by an older one.
+pub fn codeobj_key(cps: &[u8], helper: &Path) -> Result<String, String> {
+    let mut h = Sha256::new();
+    hash_field(&mut h, "schema", CODE_OBJ_SCHEMA.as_bytes());
+    hash_field(&mut h, "cps", cps);
+    let helper_bytes = std::fs::read(helper)
+        .map_err(|e| format!("codeobj cache: read helper {}: {e}", helper.display()))?;
+    if helper_bytes.is_empty() {
+        return Err("codeobj cache: helper is empty".into());
+    }
+    hash_field(&mut h, "helper", &helper_bytes);
+    hash_field(
+        &mut h,
+        "target-triple",
+        std::env::var("AVM_TARGET_TRIPLE")
+            .unwrap_or_else(|_| format!("{}-word{}", std::env::consts::OS, std::mem::size_of::<usize>() * 8))
+            .as_bytes(),
+    );
+    for name in [
+        "AVM_LFI_BTI",
+        "AVM_LFI_PINNED_REG",
+        "AVM_LFI_SANDBOX",
+        "AVM_LFI_ALLOW",
+        "AVM_LFI_DENY",
+    ] {
+        match std::env::var(name) {
+            Ok(value) => {
+                hash_field(&mut h, name, b"set");
+                hash_field(&mut h, name, value.as_bytes());
+            }
+            Err(_) => hash_field(&mut h, name, b"unset"),
+        }
+    }
+    Ok(sha256_hex(h.finalize().as_slice()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CodeObjRecord {
+    sha256: String,
+    bytes: u64,
+}
+
+/// Load a cached AVCE object. A missing record is a miss; a record whose bytes
+/// do not match its digest is an error, and the caller must rebuild instead of
+/// trusting it.
+pub fn load_codeobj(root: &Path, key: &str) -> Result<Option<Vec<u8>>, String> {
+    let dir = root.join("codeobj").join(key);
+    let record_path = dir.join("object.json");
+    if !record_path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&record_path).map_err(|e| {
+        format!(
+            "codeobj cache entry {} has no readable record ({e}); rebuilding",
+            dir.display()
+        )
+    })?;
+    let record: CodeObjRecord = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "codeobj cache record {} does not parse ({e}); rebuilding",
+            record_path.display()
+        )
+    })?;
+    let object_path = dir.join("object.avce");
+    let bytes = std::fs::read(&object_path).map_err(|e| {
+        format!(
+            "codeobj cache entry has no {} ({e}); rebuilding",
+            object_path.display()
+        )
+    })?;
+    if bytes.is_empty() || bytes.len() as u64 != record.bytes {
+        return Err(format!(
+            "codeobj cache entry {} records {} bytes but holds {}; rebuilding",
+            dir.display(),
+            record.bytes,
+            bytes.len()
+        ));
+    }
+    let actual = sha256_hex(&bytes);
+    if actual != record.sha256 {
+        return Err(format!(
+            "codeobj cache entry {} records sha256 {} but holds {}; rebuilding",
+            dir.display(),
+            record.sha256,
+            actual
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Store AVCE bytes under the CodeObj key, atomically replacing any previous
+/// object so a corrupt entry cannot survive its rebuild.
+pub fn store_codeobj(root: &Path, key: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("codeobj cache: refusing to store an empty object".into());
+    }
+    let base = root.join("codeobj");
+    let _lock = EntryLock::acquire(&base, key)?;
+    let dir = base.join(key);
+    let tmp = dir.join(format!(".tmp-object-{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("codeobj cache: write object: {e}"))?;
+    std::fs::rename(&tmp, dir.join("object.avce"))
+        .map_err(|e| format!("codeobj cache: move object into place: {e}"))?;
+    let record = CodeObjRecord {
+        sha256: sha256_hex(bytes),
+        bytes: bytes.len() as u64,
+    };
+    let text = serde_json::to_string(&record)
+        .map_err(|e| format!("codeobj cache: render record: {e}"))?;
+    let tmp_record = dir.join(format!(".tmp-record-{}", std::process::id()));
+    std::fs::write(&tmp_record, text).map_err(|e| format!("codeobj cache: write record: {e}"))?;
+    std::fs::rename(&tmp_record, dir.join("object.json"))
+        .map_err(|e| format!("codeobj cache: move record into place: {e}"))?;
+    Ok(())
 }
 
 /// Remove a provider copy that failed validation, leaving the front-end half of
@@ -1210,6 +1377,7 @@ mod tests {
             }],
             cps: cps.to_vec(),
             cps_sha256: sha256_hex(cps),
+            module_cps: Vec::new(),
             functions: 1,
             adapters: String::new(),
             liquid: Liquid::Optional,

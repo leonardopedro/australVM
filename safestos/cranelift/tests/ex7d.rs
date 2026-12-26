@@ -1,7 +1,96 @@
 //! extended.md EX7d controls: root-only transitive delegation chains and
 //! explicit callback allowlists in the manifest authorizer.
 
-use austral_cranelift_bridge::auth::{is_callback_symbol, Decision, ManifestAuthEngine};
+use austral_cranelift_bridge::auth::{
+    is_callback_symbol, AuthorizationEngine, Decision, ManifestAuthEngine,
+};
+
+fn write_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+fn write_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+fn write_str(buf: &mut Vec<u8>, s: &str) {
+    write_u32(buf, s.len() as u32);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn body_return_const(val: i64) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(0x07);
+    body.push(0x01);
+    write_i64(&mut body, val);
+    body
+}
+
+fn cps_v2_two(module: &str, a: &str, body_a: &[u8], b: &str, body_b: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_u32(&mut buf, 0x43505332);
+    write_str(&mut buf, module);
+    write_u32(&mut buf, 2);
+    for (name, body) in [(a, body_a), (b, body_b)] {
+        write_str(&mut buf, name);
+        write_u32(&mut buf, 0); // param_count
+        buf.push(0); // ret_type
+        write_u32(&mut buf, body.len() as u32);
+        buf.extend_from_slice(body);
+    }
+    buf
+}
+
+fn write_callback_module(dir: &std::path::Path, manifest: &str, cps: &[u8]) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("module.toml"), manifest).unwrap();
+    std::fs::write(dir.join("module.cps"), cps).unwrap();
+}
+
+#[test]
+fn an_unlisted_callback_fails_module_load_with_eperm() {
+    use austral_cranelift_bridge::module::ModuleHost;
+    let base = std::env::temp_dir().join("avm_ex7d_callback_load");
+    let _ = std::fs::remove_dir_all(&base);
+    let cps = cps_v2_two(
+        "cb_mod",
+        "run",
+        &body_return_const(0),
+        "cb_leak",
+        &body_return_const(1),
+    );
+    let manifest_no_allow = r#"
+[module]
+name = "cb_mod"
+version = "0.1.0"
+archetypes = ["austral_cps"]
+archetype = "austral_cps"
+entry = "run"
+
+[grants]
+kernel = []
+"#;
+    let listed = base.join("listed");
+    write_callback_module(&listed, manifest_no_allow, &cps);
+    let mut host = ModuleHost::new();
+    let err = match host.load(&listed) {
+        Ok(_) => panic!("an unlisted callback export must be refused at load"),
+        Err(err) => err,
+    };
+    assert!(err.contains("EPERM"), "expected EPERM, got: {err}");
+    assert!(err.contains("cb_leak"), "refusal must name the callback: {err}");
+
+    let manifest_allowed = manifest_no_allow.replace(
+        "kernel = []",
+        "kernel = []\nallow_callbacks = [\"cb_leak\"]",
+    );
+    let allowed = base.join("allowed");
+    write_callback_module(&allowed, &manifest_allowed, &cps);
+    let mut host = ModuleHost::new();
+    let handle = host
+        .load(&allowed)
+        .expect("an allowlisted callback export must load");
+    assert_eq!(handle.manifest.name, "cb_mod");
+    let _ = std::fs::remove_dir_all(&base);
+}
 
 #[test]
 fn a_root_needs_its_own_grant_for_a_host_cap_verb() {

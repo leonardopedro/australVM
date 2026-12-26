@@ -101,6 +101,43 @@ fn avce(entry: &str) -> Vec<u8> {
     b
 }
 
+/// A minimal AVCE v1 container with one function, optionally carrying one
+/// relocation to [reloc] and declaring [reloc] as an import.
+fn avce_with_reloc(entry: &str, reloc: Option<&str>) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&0x4156_4345u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    let arch = b"aarch64";
+    b.extend_from_slice(&(arch.len() as u32).to_le_bytes());
+    b.extend_from_slice(arch);
+    b.extend_from_slice(&1u32.to_le_bytes());
+    b.extend_from_slice(&(entry.len() as u32).to_le_bytes());
+    b.extend_from_slice(entry.as_bytes());
+    let body = [0x00u8, 0x00, 0x00, 0x94, 0xc0, 0x03, 0x5f, 0xd6];
+    b.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    b.extend_from_slice(&body);
+    match reloc {
+        Some(symbol) => {
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&0i64.to_le_bytes());
+            let kind = b"Arm64Call";
+            b.extend_from_slice(&(kind.len() as u32).to_le_bytes());
+            b.extend_from_slice(kind);
+            b.extend_from_slice(&(symbol.len() as u32).to_le_bytes());
+            b.extend_from_slice(symbol.as_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&(symbol.len() as u32).to_le_bytes());
+            b.extend_from_slice(symbol.as_bytes());
+        }
+        None => {
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    b
+}
+
 /// A `cps2cell` stand-in that checks its input exists and writes fixed AVCE.
 fn fake_cps2cell(dir: &Path, avce: &[u8]) -> PathBuf {
     let path = dir.join("fake-cps2cell");
@@ -468,6 +505,444 @@ fn umbrella_builds_and_signs_a_cell_from_the_admitted_bundle() {
         stderr(&wrong).contains("does not match the CPS bundle digest"),
         "{}",
         stderr(&wrong)
+    );
+}
+
+/// EX8d: the compiler's bundle manifest splits modules into separate CPS
+/// objects. A repeated cell build reuses both cached AVCE objects instead of
+/// running `cps2cell` again, and the merged cell still carries both symbols.
+#[test]
+fn emit_cell_reuses_per_module_avce_objects() {
+    let dir = scratch("emit-cell-codeobj");
+    let so = build_stageprobe(&dir);
+    let project = project_with_provider(&dir, &so);
+    let body = {
+        let mut b = vec![0x07, 0x01];
+        b.extend_from_slice(&7i64.to_le_bytes());
+        b
+    };
+    let mut funcs = Vec::new();
+    for name in ["compute", "extra"] {
+        funcs.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(name.as_bytes());
+        funcs.extend_from_slice(&0u32.to_le_bytes());
+        funcs.push(0x01);
+        funcs.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(&body);
+    }
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(&0x4350_5332u32.to_le_bytes());
+    bundle.extend_from_slice(&1u32.to_le_bytes());
+    bundle.extend_from_slice(b"B");
+    bundle.extend_from_slice(&2u32.to_le_bytes());
+    bundle.extend_from_slice(&funcs);
+    let austral = dir.join("fake-austral-manifest");
+    executable(
+        &austral,
+        &format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in\n\
+                 --emit-cps=*) out=\"${{a#--emit-cps=}}\" ;;\n\
+                 --emit-adapters=*) adapters=\"${{a#--emit-adapters=}}\" ;;\n\
+               esac\n\
+             done\n\
+             [ -n \"$out\" ] && [ -n \"$adapters\" ] || exit 9\n\
+             printf '%b' '{}' > \"$out\"\n\
+             : > \"$adapters\"\n\
+             printf 'austral.cps-bundle-manifest/1\\n2\\nA\\t1\\nB\\t1\\n' > \"$AUSTRAL_CPS_BUNDLE_MANIFEST\"\n\
+             printf 'CPS JIT: module A\\nCPS JIT: module B\\nCPS JIT: Generated 2 functions ({} bytes)\\nCPS JIT: export\\tcompute\\t\\tInt64\\nCPS JIT: export\\textra\\t\\tInt64\\nCPS JIT: Emitted CPS binary to %s\\n' \"$out\" >&2\n\
+             exit 0\n",
+            octal(&bundle),
+            bundle.len()
+        ),
+    );
+    let helper = dir.join("fake-cps2cell-manifest");
+    let log = dir.join("cps2cell.log");
+    executable(
+        &helper,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = \"--allow-all\" ] || exit 8\n\
+             shift\n\
+             [ -f \"$1\" ] || exit 9\n\
+             echo call >> '{}'\n\
+             if grep -a -q compute \"$1\"; then printf '%b' '{}' > \"$2\"; else printf '%b' '{}' > \"$2\"; fi\n\
+             exit 0\n",
+            log.display(),
+            octal(&avce("compute")),
+            octal(&avce("extra"))
+        ),
+    );
+    std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
+    let cell = dir.join("bundle.avm");
+    let seed = "66".repeat(32);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_umbrella"))
+            .arg("--project")
+            .arg(&project)
+            .arg("--austral")
+            .arg(&austral)
+            .arg("--entry")
+            .arg("compute")
+            .arg("--expect")
+            .arg("7")
+            .arg("--emit-cell")
+            .arg(&cell)
+            .arg("--cell-seed")
+            .arg(&seed)
+            .arg("--cps2cell")
+            .arg(&helper)
+            .arg("--")
+            .arg(dir.join("M.aum"))
+            .output()
+            .expect("run umbrella")
+    };
+    let first = run();
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let bytes = std::fs::read(&cell).expect("cell bytes");
+    let view = avm_manifest::cell_builder::CellView::parse(&bytes).expect("valid cell layout");
+    let names: Vec<&str> = view.symdefs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["compute", "extra"]);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "one cps2cell per module on a cold object cache"
+    );
+    let second = run();
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "both unchanged module objects are reused on the second cell build"
+    );
+}
+
+/// EX8d: a cross-module call in split per-module AVCE objects resolves against
+/// the merged cell's own symdefs rather than forcing a whole-bundle recompile.
+#[test]
+fn emit_cell_merges_cross_module_imports_without_a_bundle_fallback() {
+    let dir = scratch("emit-cell-cross-module");
+    let so = build_stageprobe(&dir);
+    let project = project_with_provider(&dir, &so);
+    let body = {
+        let mut b = vec![0x07, 0x01];
+        b.extend_from_slice(&7i64.to_le_bytes());
+        b
+    };
+    let mut funcs = Vec::new();
+    for name in ["helper", "compute"] {
+        funcs.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(name.as_bytes());
+        funcs.extend_from_slice(&0u32.to_le_bytes());
+        funcs.push(0x01);
+        funcs.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(&body);
+    }
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(&0x4350_5332u32.to_le_bytes());
+    bundle.extend_from_slice(&1u32.to_le_bytes());
+    bundle.extend_from_slice(b"B");
+    bundle.extend_from_slice(&2u32.to_le_bytes());
+    bundle.extend_from_slice(&funcs);
+    let austral = dir.join("fake-austral-cross");
+    executable(
+        &austral,
+        &format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in\n\
+                 --emit-cps=*) out=\"${{a#--emit-cps=}}\" ;;\n\
+                 --emit-adapters=*) adapters=\"${{a#--emit-adapters=}}\" ;;\n\
+               esac\n\
+             done\n\
+             [ -n \"$out\" ] && [ -n \"$adapters\" ] || exit 9\n\
+             printf '%b' '{}' > \"$out\"\n\
+             : > \"$adapters\"\n\
+             printf 'austral.cps-bundle-manifest/1\\n2\\nA\\t1\\nB\\t1\\n' > \"$AUSTRAL_CPS_BUNDLE_MANIFEST\"\n\
+             printf 'CPS JIT: module A\\nCPS JIT: module B\\nCPS JIT: Generated 2 functions ({} bytes)\\nCPS JIT: export\\thetc\\t\\tInt64\\nCPS JIT: export\\tcompute\\t\\tInt64\\nCPS JIT: Emitted CPS binary to %s\\n' \"$out\" >&2\n\
+             exit 0\n",
+            octal(&bundle),
+            bundle.len()
+        ),
+    );
+    let helper = dir.join("fake-cps2cell-cross");
+    let log = dir.join("cps2cell-cross.log");
+    executable(
+        &helper,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = \"--allow-all\" ] || exit 8\n\
+             shift\n\
+             [ -f \"$1\" ] || exit 9\n\
+             echo call >> '{}'\n\
+             if grep -a -q compute \"$1\"; then printf '%b' '{}' > \"$2\"; else printf '%b' '{}' > \"$2\"; fi\n\
+             exit 0\n",
+            log.display(),
+            octal(&avce_with_reloc("compute", Some("helper"))),
+            octal(&avce_with_reloc("helper", None))
+        ),
+    );
+    std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
+    let cell = dir.join("bundle.avm");
+    let seed = "77".repeat(32);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_umbrella"))
+            .arg("--project")
+            .arg(&project)
+            .arg("--austral")
+            .arg(&austral)
+            .arg("--entry")
+            .arg("compute")
+            .arg("--expect")
+            .arg("7")
+            .arg("--emit-cell")
+            .arg(&cell)
+            .arg("--cell-seed")
+            .arg(&seed)
+            .arg("--cps2cell")
+            .arg(&helper)
+            .arg("--")
+            .arg(dir.join("M.aum"))
+            .output()
+            .expect("run umbrella")
+    };
+    let first = run();
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let bytes = std::fs::read(&cell).expect("cell bytes");
+    let view = avm_manifest::cell_builder::CellView::parse(&bytes).expect("valid cell layout");
+    let names: Vec<&str> = view.symdefs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["helper", "compute"]);
+    assert!(
+        view.imports.is_empty(),
+        "a locally supplied cross-module symbol is not an external import: {:?}",
+        view.imports
+    );
+    assert_eq!(view.relocs.len(), 1);
+    assert_eq!(view.relocs[0].symbol, "helper");
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "one cps2cell per module; no whole-bundle fallback"
+    );
+    let second = run();
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "both module objects are reused on the second build"
+    );
+}
+
+/// EX8d: `--emit-cell-dir` writes one signed `.avm` cell per bundle module
+/// (last module = owner, earlier modules = providers). Cross-module imports
+/// stay in each cell so `avm-exec`'s linker resolves them against the
+/// provider cells at load time, and the CodeObj cache still skips unchanged
+/// modules on a warm build.
+#[test]
+fn emit_cell_dir_writes_per_module_cells_for_linker() {
+    let dir = scratch("emit-cell-dir");
+    let so = build_stageprobe(&dir);
+    let project = project_with_provider(&dir, &so);
+    let body = {
+        let mut b = vec![0x07, 0x01];
+        b.extend_from_slice(&7i64.to_le_bytes());
+        b
+    };
+    let mut funcs = Vec::new();
+    for name in ["helper", "compute"] {
+        funcs.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(name.as_bytes());
+        funcs.extend_from_slice(&0u32.to_le_bytes());
+        funcs.push(0x01);
+        funcs.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        funcs.extend_from_slice(&body);
+    }
+    let mut bundle = Vec::new();
+    bundle.extend_from_slice(&0x4350_5332u32.to_le_bytes());
+    bundle.extend_from_slice(&1u32.to_le_bytes());
+    bundle.extend_from_slice(b"B");
+    bundle.extend_from_slice(&2u32.to_le_bytes());
+    bundle.extend_from_slice(&funcs);
+    let austral = dir.join("fake-austral-split");
+    executable(
+        &austral,
+        &format!(
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in\n\
+                 --emit-cps=*) out=\"${{a#--emit-cps=}}\" ;;\n\
+                 --emit-adapters=*) adapters=\"${{a#--emit-adapters=}}\" ;;\n\
+               esac\n\
+             done\n\
+             [ -n \"$out\" ] && [ -n \"$adapters\" ] || exit 9\n\
+             printf '%b' '{}' > \"$out\"\n\
+             : > \"$adapters\"\n\
+             printf 'austral.cps-bundle-manifest/1\\n2\\nA\\t1\\nB\\t1\\n' > \"$AUSTRAL_CPS_BUNDLE_MANIFEST\"\n\
+             printf 'CPS JIT: module A\\nCPS JIT: module B\\nCPS JIT: Generated 2 functions ({} bytes)\\nCPS JIT: export\\thetc\\t\\tInt64\\nCPS JIT: export\\tcompute\\t\\tInt64\\nCPS JIT: Emitted CPS binary to %s\\n' \"$out\" >&2\n\
+             exit 0\n",
+            octal(&bundle),
+            bundle.len()
+        ),
+    );
+    let helper = dir.join("fake-cps2cell-split");
+    let log = dir.join("cps2cell-split.log");
+    executable(
+        &helper,
+        &format!(
+            "#!/bin/sh\n\
+             [ \"$1\" = \"--allow-all\" ] || exit 8\n\
+             shift\n\
+             [ -f \"$1\" ] || exit 9\n\
+             echo call >> '{}'\n\
+             if grep -a -q compute \"$1\"; then printf '%b' '{}' > \"$2\"; else printf '%b' '{}' > \"$2\"; fi\n\
+             exit 0\n",
+            log.display(),
+            octal(&avce_with_reloc("compute", Some("helper"))),
+            octal(&avce_with_reloc("helper", None))
+        ),
+    );
+    std::fs::write(dir.join("M.aum"), "module Entry;\n").unwrap();
+    let cells_dir = dir.join("cells");
+    let seed = "77".repeat(32);
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_umbrella"))
+            .arg("--project")
+            .arg(&project)
+            .arg("--austral")
+            .arg(&austral)
+            .arg("--entry")
+            .arg("compute")
+            .arg("--expect")
+            .arg("7")
+            .arg("--emit-cell-dir")
+            .arg(&cells_dir)
+            .arg("--cell-seed")
+            .arg(&seed)
+            .arg("--cps2cell")
+            .arg(&helper)
+            .arg("--")
+            .arg(dir.join("M.aum"))
+            .output()
+            .expect("run umbrella")
+    };
+    let first = run();
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    assert!(
+        stderr(&first).contains("wrote cell manifest"),
+        "{}",
+        stderr(&first)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "one cps2cell per module on a cold object cache"
+    );
+    let manifest: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(cells_dir.join("cells.json")).expect("cells manifest"),
+    )
+    .expect("manifest JSON");
+    assert_eq!(manifest["schema"], "umbrella.cells/1");
+    let cells = manifest["cells"].as_array().expect("cells array");
+    assert_eq!(cells.len(), 2);
+    assert_eq!(cells[0]["module"], "A");
+    assert_eq!(cells[0]["role"], "provider");
+    assert_eq!(cells[0]["file"], "00-A.avm");
+    assert_eq!(cells[1]["module"], "B");
+    assert_eq!(cells[1]["role"], "owner");
+    assert_eq!(cells[1]["file"], "01-B.avm");
+
+    let seed_bytes = [0x77u8; 32];
+    let key = avm_manifest::signing_key_from_seed(&seed_bytes);
+    let pubkey = avm_manifest::verifying_key_bytes(&key);
+    let provider_bytes = std::fs::read(cells_dir.join("00-A.avm")).expect("provider cell");
+    let provider =
+        avm_manifest::cell_builder::CellView::parse(&provider_bytes).expect("valid provider cell");
+    provider
+        .verify_signature(&pubkey)
+        .expect("provider signature verifies");
+    let provider_names: Vec<&str> = provider.symdefs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(provider_names, vec!["helper"]);
+    assert!(provider.imports.is_empty());
+    let provider_drv: String = provider
+        .drv_hash
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(cells[0]["drv_hash"], provider_drv.as_str());
+
+    let owner_bytes = std::fs::read(cells_dir.join("01-B.avm")).expect("owner cell");
+    let owner =
+        avm_manifest::cell_builder::CellView::parse(&owner_bytes).expect("valid owner cell");
+    owner
+        .verify_signature(&pubkey)
+        .expect("owner signature verifies");
+    let owner_names: Vec<&str> = owner.symdefs.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(owner_names, vec!["compute"]);
+    assert_eq!(owner.imports, vec!["helper".to_string()]);
+    assert_eq!(owner.relocs.len(), 1);
+    assert_eq!(owner.relocs[0].symbol, "helper");
+    let owner_drv: String = owner
+        .drv_hash
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(cells[1]["drv_hash"], owner_drv.as_str());
+
+    // Link the emitted owner cell against the provider cell through the real
+    // `avm-exec` linker (`avm-pkg load --provider`). The owner's relocation to
+    // `helper` is unresolvable without the provider, so a successful load is
+    // the linker resolving the split cells' symbol against the provider's
+    // image base. The binary is outside this crate; if it is not built on this
+    // host the structural assertions above still hold and this step is named.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let avm_pkg = std::env::var_os("AVM_PKG")
+        .map(PathBuf::from)
+        .or_else(|| {
+            ["debug", "release"]
+                .iter()
+                .map(|profile| {
+                    manifest_dir.join(format!(
+                        "../safestos/pkg/target/{profile}/avm-pkg"
+                    ))
+                })
+                .find(|candidate| candidate.is_file())
+        });
+    if let Some(avm_pkg) = avm_pkg {
+        let policy = manifest_dir.join("../safestos/pkg/policies/allow.cedar");
+        let key_hex: String = pubkey.iter().map(|b| format!("{b:02x}")).collect();
+        let loaded = Command::new(&avm_pkg)
+            .arg("load")
+            .arg(cells_dir.join("01-B.avm"))
+            .arg("--policy")
+            .arg(&policy)
+            .arg("--provider")
+            .arg(cells_dir.join("00-A.avm"))
+            .arg("--key")
+            .arg(&key_hex)
+            .output()
+            .expect("run avm-pkg load");
+        assert_eq!(
+            loaded.status.code(),
+            Some(0),
+            "avm-pkg load must link the owner against the provider: {}{}",
+            stdout(&loaded),
+            stderr(&loaded)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&loaded.stdout).expect("load report JSON");
+        assert_eq!(report["calls"], serde_json::json!(["helper"]));
+        assert_eq!(report["providers"][0]["imports"], serde_json::json!([]));
+    } else {
+        eprintln!("avm-pkg not built on this host; split-cell linking not exercised");
+    }
+
+    let second = run();
+    assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap().lines().count(),
+        2,
+        "both unchanged module objects are reused on the second split build"
     );
 }
 

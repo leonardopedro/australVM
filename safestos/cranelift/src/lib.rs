@@ -418,6 +418,20 @@ pub extern "C" fn austral_set_sandbox_region(base: u64, limit: u64) {
     crate::cps::set_sandbox_region(base, limit);
 }
 
+/// EX7c: C-stub entry points so the executable's interposed `au_alloc`/`au_free`
+/// use the same active-arena path as the bridge's own definitions (rather than
+/// bypassing it with `malloc`/`free`). With no arena installed this is the
+/// same libc allocation as before.
+#[no_mangle]
+pub extern "C" fn austral_runtime_alloc(size: i64) -> *mut u8 {
+    au_alloc(size)
+}
+
+#[no_mangle]
+pub extern "C" fn austral_runtime_free(ptr: *mut u8) {
+    au_free(ptr)
+}
+
 /// EX7c: reserve a fresh module arena and make it active, returning its base
 /// (0 on refusal) so the differential oracle can measure the real allocation
 /// high-water mark (`austral_arena_used`) after executing a module.

@@ -19,6 +19,11 @@ open Error
    user-written region name. *)
 let group_region_counter: int ref = ref 0
 
+type snapshot = int
+
+let snapshot () : snapshot = !group_region_counter
+let restore (n : snapshot) : unit = group_region_counter := n
+
 let fresh_group_region _: int =
   let n = !group_region_counter in
   group_region_counter := n + 1;

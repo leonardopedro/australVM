@@ -83,6 +83,18 @@ gap() {
     exit 3
 }
 
+# EX7d: host `cap-std` verbs are root-only absent an explicit root-declared
+# delegation chain, and callback exports need an explicit allowlist. Pin the
+# authorizer wiring here too: a cap-std probe that runs against a bridge whose
+# authorizer lost these checks must not report success.
+_auth_rs="$root/safestos/cranelift/src/auth.rs"
+for _needle in au_cap_ rs_cap_ cap_call_allowed check_exported_callbacks allow_callbacks; do
+    if ! grep -q "$_needle" "$_auth_rs" 2>/dev/null; then
+        echo "[FAIL] capstd-probe: EX7d authorizer wiring is missing '$_needle' in $_auth_rs" >&2
+        exit 1
+    fi
+done
+
 for tool in cargo rustc ld ar readelf nm; do
     command -v "$tool" >/dev/null 2>&1 || gap "$tool is not on PATH; the probe needs it"
 done

@@ -249,6 +249,7 @@ type cmd =
   | HelpCommand
   | VersionCommand
   | CompileHelp
+  | CachePrune of { max_gb: float; dry_run: bool }
   | WholeProgramCompile of {
       modules: mod_source list;
       target: target;
@@ -615,5 +616,25 @@ let parse (arglist: arglist): cmd =
      let (arglist, cmd) = parse_compile_command (arglist_from_list rest) in
      let _ = check_leftovers arglist in
      cmd
+  | (PositionalArg "cache")::(PositionalArg "prune")::rest ->
+     let parse_gb value =
+       match float_of_string_opt (String.trim value) with
+       | Some gb when gb >= 0.0 -> gb
+       | _ -> err "--max-gb must be a non-negative number."
+     in
+     let rec loop max_gb dry_run = function
+       | [] ->
+           (match max_gb with
+            | Some gb -> CachePrune { max_gb = gb; dry_run }
+            | None -> err "cache prune requires --max-gb <N>.")
+       | BoolFlag "dry-run" :: rest -> loop max_gb true rest
+       | BoolFlag "max-gb" :: PositionalArg value :: rest ->
+           loop (Some (parse_gb value)) dry_run rest
+       | ValueFlag ("max-gb", value) :: rest ->
+           loop (Some (parse_gb value)) dry_run rest
+       | BoolFlag "max-gb" :: [] -> err "--max-gb requires a value."
+       | _ -> err "cache prune accepts only --max-gb <N> and --dry-run."
+     in
+     loop None false rest
   | _ ->
      HelpCommand

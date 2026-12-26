@@ -73,6 +73,11 @@ open Error
 
 let counter = ref 0
 
+type snapshot = int
+
+let snapshot () : snapshot = !counter
+let restore (n : snapshot) : unit = counter := n
+
 let new_variable _: string =
   let v = "tmp" ^ (string_of_int !counter) in
   counter := !counter + 1;

@@ -89,6 +89,17 @@ let rec exec (cmd: cmd): unit =
      print_version ()
   | CompileHelp ->
      print_compile_usage ()
+  | CachePrune { max_gb; dry_run } ->
+     (match IncrementalCache.cache_root () with
+      | Error msg -> err msg
+      | Ok None -> Printf.printf "cache disabled\n%!"
+      | Ok (Some root) ->
+          let (removed, remaining) =
+            IncrementalCache.prune ~now:(Unix.gettimeofday ())
+              ~max_gb ~dry_run root
+          in
+          Printf.printf "cache %s: removed %d entries, remaining %Ld bytes\n%!"
+            (if dry_run then "dry-run" else "pruned") removed remaining)
   | WholeProgramCompile { modules; target; error_reporting_mode; use_cps_jit; jit_server; lfi_sandbox; allow_all; auth_manifest; emit_cps_path; emit_cps_only; emit_cps_bundle; emit_adapters_path; pkg_totality; liquid_required; egison_specialize; emit_derivations; emit_linearity_ledger } ->
      if emit_cps_only && emit_cps_path = None then
        err "--emit-cps-only requires --emit-cps=<path>.";
@@ -165,7 +176,8 @@ and print_usage _: unit =
   print_endline "    --version  Print the compiler's version.";
   print_endline "";
   print_endline "Commands:";
-  print_endline "    compile    Compile modules."
+  print_endline "    compile    Compile modules.";
+  print_endline "    cache prune --max-gb N [--dry-run]  Prune the incremental cache."
 
 and print_version _: unit =
   print_endline version_string
@@ -391,9 +403,10 @@ and handle_server_line (line: string): unit =
           in
           if m_name = new_name then List.hd new_mods else m
         ) all_mods in
-        if cps_jit_swap_modules combined then
+        if cps_jit_swap_modules combined then begin
+          last_module_sources := combined;
           Printf.printf "SWAP_OK\n%!"
-        else
+        end else
           Printf.printf "SWAP_FAIL\n%!";
         flush stdout
     | ["exit"] -> exit 0

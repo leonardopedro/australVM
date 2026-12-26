@@ -10,6 +10,13 @@ type compiler
 
 val empty_compiler : compiler
 
+(** EX8a: build or load the cached prelude (`Austral.Pervasive` + `Austral.Memory`).
+    `use_store:false` forces the uncached build. *)
+val build_prelude : use_store:bool -> unit -> compiler
+
+(** EX8a: `hit`, `miss`, `disabled`, `invalid`, `store-error`, or `gap:<why>`. *)
+val last_prelude_cache_status : string ref
+
 val compiler_code : compiler -> string
 
 (** The environment after the builtins and any compiled modules. *)
@@ -51,6 +58,9 @@ val prepare_module :
   Env.env * prepared_module
 
 val compile_mod : compiler -> module_source -> compiler
+
+(** EX8b: measured facet hit/miss/run-only counters for this process. *)
+val module_cache_stats : unit -> string
 
 val compile_multiple : compiler -> module_source list -> compiler
 
@@ -100,3 +110,7 @@ val jit_functions : (string, int64) Hashtbl.t
 (** Hot-swap: recompile the given module sources via CPS-JIT and replace
     the running JIT module. Returns true on success. *)
 val cps_jit_swap_modules : module_source list -> bool
+
+(** EX8d: measured warm-swap counters (modules prepared vs reused). *)
+val swap_cache_stats : unit -> string
+val reset_swap_cache_stats : unit -> unit

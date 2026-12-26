@@ -79,3 +79,7 @@ val qident_to_sident : qident -> sident
 
 (** Create a fresh identifier. *)
 val fresh_ident : unit -> identifier
+
+type snapshot = int
+val snapshot : unit -> snapshot
+val restore : snapshot -> unit
