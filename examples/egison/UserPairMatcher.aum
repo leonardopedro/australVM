@@ -2,6 +2,7 @@
 -- Consumer-defined matcher for PLAN_egison.md's Extensibility contract.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Liquid_Hw_Relaxed;
 module body Example.UserPairMatcher is
     record MatcherTarget: Free is
         first: Int64;

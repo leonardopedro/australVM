@@ -117,6 +117,9 @@ type walk = {
      allocation in an unknown-trip loop is charged at saturation and refused
      by the separate unbounded-loop scan (`E6051`). *)
   mutable loop_mult: int option;
+  (* EX6b: `Liquid_Hw_Relaxed` opts the module out of the unknown-loop
+     allocation bound: loops charge one iteration and E6051 is skipped. *)
+  relaxed: bool;
   (* EX6b: the declared `Allocation` bound of the declaration being walked,
      when it has one. A dynamic-size allocation covered by the bound is charged
      in the placement plan at that bound, so E6009/E6010 see the bytes. *)
@@ -129,7 +132,7 @@ type walk = {
   unions: (Id.mono_id, int) Hashtbl.t;
 }
 
-let new_walk ?(allocators = [])
+let new_walk ?(allocators = []) ?(relaxed = false)
     ?(consts: (string, mexpr) Hashtbl.t = Hashtbl.create 4)
     ?(unions: (Id.mono_id, int) Hashtbl.t = Hashtbl.create 4) () =
   {
@@ -146,6 +149,7 @@ let new_walk ?(allocators = [])
     dynamic_allocs = [];
     fptr_calls = [];
     loop_mult = Some 1;
+    relaxed;
     dynamic_bound = None;
     const_temps = Hashtbl.create 16;
     consts;
@@ -557,7 +561,9 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       let saved = w.loop_mult in
       (* A `while` inside a zero-trip constant loop never runs either, so the
          enclosing multiplier 0 is kept; otherwise its trip count is unknown. *)
-      w.loop_mult <- (match saved with Some 0 -> Some 0 | _ -> None);
+      w.loop_mult <-
+        (if w.relaxed then saved
+         else match saved with Some 0 -> Some 0 | _ -> None);
       let _ = walk_expr w condition in
       (* A loop is the shape a lane stages a step through: its iteration is a
          step across the lane's seam, so the walk reports where it begins. *)
@@ -570,9 +576,10 @@ let rec walk_stmt (w: walk) (s: mstmt) : int =
       let _ = walk_expr w to_value in
       w.loops <- start :: w.loops;
       let saved = w.loop_mult in
-      w.loop_mult <-
-        loop_product w.loop_mult
-          (loop_iterations w.consts w.const_temps from_value to_value);
+      if not w.relaxed then
+        w.loop_mult <-
+          loop_product w.loop_mult
+            (loop_iterations w.consts w.const_temps from_value to_value);
       let index_key = ident_string index in
       let hidden = hide_consts w.const_temps [ index_key ] in
       let last = walk_stmt w body in
@@ -739,12 +746,12 @@ let rec stmt_depth (s: mstmt) : int =
    `registers` lists the static tiles the lowering keeps as CPS variables
    ({!RegTile}); an empty list is the claim "no array stays resident", which is
    what a body with no recognized tile really does. *)
-let plan_json ?(lane = "emit") ?(allocation_bounds = [])
+let plan_json ?(lane = "emit") ?(allocation_bounds = []) ?(relaxed = false)
     (MonoModule (module_name, decls) : mono_module) : string =
   let allocators = RegTile.allocators_of_decls decls in
   let consts = module_constants (MonoModule (module_name, decls)) in
   let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
-  let w = new_walk ~allocators ~consts ~unions () in
+  let w = new_walk ~allocators ~relaxed ~consts ~unions () in
   let set_bound name =
     w.dynamic_bound <- List.assoc_opt name allocation_bounds
   in
@@ -1448,6 +1455,7 @@ type cap_walk = {
   cw_granule: int;
   cw_dynamic_bound: int option;
   mutable cw_mult: int option;
+  cw_relaxed: bool;
   cw_const_temps: (string, int64) Hashtbl.t;
   cw_consts: (string, mexpr) Hashtbl.t;
   cw_unions: (Id.mono_id, int) Hashtbl.t;
@@ -1578,8 +1586,11 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
   | MWhile (condition, body) ->
       let saved = cw.cw_mult in
       (* A `while` inside a zero-trip constant loop never runs either, so the
-         enclosing multiplier 0 is kept; otherwise its trip count is unknown. *)
-      cw.cw_mult <- (match saved with Some 0 -> Some 0 | _ -> None);
+         enclosing multiplier 0 is kept; otherwise its trip count is unknown.
+         A relaxed module charges one iteration. *)
+      cw.cw_mult <-
+        (if cw.cw_relaxed then saved
+         else match saved with Some 0 -> Some 0 | _ -> None);
       cap_walk_expr cw condition;
       cap_walk_stmt cw body;
       cw.cw_mult <- saved
@@ -1587,10 +1598,11 @@ let rec cap_walk_stmt (cw: cap_walk) (s: mstmt) : unit =
       cap_walk_expr cw from_value;
       cap_walk_expr cw to_value;
       let saved = cw.cw_mult in
-      cw.cw_mult <-
-        loop_product cw.cw_mult
-          (loop_iterations cw.cw_consts cw.cw_const_temps from_value
-             to_value);
+      if not cw.cw_relaxed then
+        cw.cw_mult <-
+          loop_product cw.cw_mult
+            (loop_iterations cw.cw_consts cw.cw_const_temps from_value
+               to_value);
       let before_calls = cw.cw_calls in
       let hidden = hide_consts cw.cw_const_temps [ ident_string index ] in
       cap_walk_stmt cw body;
@@ -2030,7 +2042,8 @@ let uncontracted_calls ~(contracts: (string * capacity_contract) list)
     decls;
   List.rev !found
 
-let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_module) : cap_summary list =
+let call_summaries ?(relaxed = false) ~granule ~contracts
+    (MonoModule (module_name, decls) : mono_module) : cap_summary list =
   let allocators = RegTile.allocators_of_decls decls in
   let consts = module_constants (MonoModule (module_name, decls)) in
   let unions = union_fields_of_decls (MonoModule (module_name, decls)) in
@@ -2118,6 +2131,7 @@ let call_summaries ~granule ~contracts (MonoModule (module_name, decls) : mono_m
       cw_granule = granule;
       cw_dynamic_bound = dynamic_bound;
       cw_mult = Some 1;
+      cw_relaxed = relaxed;
       cw_const_temps = Hashtbl.create 16;
       cw_consts = consts;
       cw_unions = unions;
@@ -2879,7 +2893,7 @@ let verdict_class (pragmas: pragma list) : string =
 
 let precheck_refusals ~(plan: string) ~(mono: mono_module)
     ~(machine_json: string option) ~(host_json: string option)
-    ~(strict: bool) ~(strict_marker: bool)
+    ~(strict: bool) ~(relaxed: bool) ~(strict_marker: bool)
     ~(contracts: (string * capacity_contract) list) :
     refusal list =
   let plan_json = try Some (Yojson.Basic.from_string plan) with _ -> None in
@@ -2964,7 +2978,8 @@ let precheck_refusals ~(plan: string) ~(mono: mono_module)
                (String.concat ", " described) }
          :: !refusals);
   let loop_allocs = unbounded_loop_allocations mono in
-  (if loop_allocs <> [] && (strict || Option.is_some machine_json) then
+  (if loop_allocs <> [] && not relaxed
+      && (strict || Option.is_some machine_json) then
      let described =
        List.map
          (fun (fn, name) ->
@@ -3009,7 +3024,7 @@ let precheck_refusals ~(plan: string) ~(mono: mono_module)
                     (String.concat ", " described) capacity }
               :: !refusals
           else
-            let summaries = call_summaries ~granule ~contracts mono in
+            let summaries = call_summaries ~relaxed ~granule ~contracts mono in
             List.iter
               (fun refusal -> refusals := refusal :: !refusals)
               (List.rev
@@ -3629,12 +3644,13 @@ let gate ?(outdir = "") ?(pragmas : pragma list = []) (mono: mono_module)
           | None -> None)
         contracts
     in
-    let plan = plan_json ~lane ~allocation_bounds mono in
+    let plan = plan_json ~lane ~allocation_bounds ~relaxed:relaxed_marker mono in
     let machine_json = Option.map (fun p -> p.pe_json) machine_profile in
     let host_json = Option.map (fun p -> p.pe_json) host_profile in
     let extra_refusals =
       precheck_refusals ~plan ~mono ~machine_json ~host_json
-        ~strict:(not relaxed_marker) ~strict_marker ~contracts
+        ~strict:(not relaxed_marker) ~relaxed:relaxed_marker
+        ~strict_marker ~contracts
     in
     let answer () =
       CamlCompiler_rust_bridge.hardware_gate plan outdir

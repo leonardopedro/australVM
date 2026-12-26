@@ -254,7 +254,8 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   - `Math`: `max`/`min`/`hypot` (variadic `hypot` uses the ECMAScript/V8
     scaling algorithm: one shared max, sum of squared ratios, then `max *
     sqrt(sum)`, which matches Node's rounding for small and large arguments),
-    `abs`/`floor`/
+    `random` (seeded SplitMix64, uniform in `[0, 1)`, arguments evaluated and
+    ignored), `abs`/`floor`/
     `ceil`/`round`/`trunc`/`sqrt`/`cbrt`/`pow`/`sign`/`sin`/`cos`/`tan`/`asin`/
     `acos`/`atan`/`atan2`/`log`/`log2`/`log10`/`exp`/`log1p`/`expm1`/`sinh`/
     `cosh`/`tanh`/`asinh`/`acosh`/`atanh`, `imul`, `clz32` and `fround`, and

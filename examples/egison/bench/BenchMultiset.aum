@@ -5,6 +5,7 @@
 -- the manifest's model before timing.
 --
 -- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+pragma Liquid_Hw_Relaxed;
 import Egison.Core (
     Target,
     ChecksumOf,
