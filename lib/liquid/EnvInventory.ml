@@ -39,6 +39,8 @@ let all : entry list =
       env_effect = "cache verification posture (`full` or `dirty`)" };
     { env_name = "AUSTRAL_COMPILER_ARENA"; env_area = Hardware;
       env_effect = "host compiler arena ceiling for the hardware gate" };
+    { env_name = "AUSTRAL_CPS_BUNDLE_MANIFEST"; env_area = Compile;
+      env_effect = "per-module CPS bundle manifest path (umbrella loader)" };
     { env_name = "AUSTRAL_GPU_CHECKER"; env_area = Tool;
       env_effect = "explicit `avm-gpu` checker path" };
     { env_name = "AUSTRAL_HW_CERT_DIR"; env_area = Hardware;
