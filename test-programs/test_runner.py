@@ -22,6 +22,7 @@ Run with `python3 test-programs/test_runner.py`.
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import runner
 
@@ -171,6 +172,185 @@ class SuiteListTest(unittest.TestCase):
                     suites_dir=suites_dir, suites=("998-empty",)
                 ),
                 [],
+            )
+
+
+class TestVerdictCacheTest(unittest.TestCase):
+    def _with_cache_env(self, directory: str):
+        return mock.patch.dict(
+            os.environ,
+            {
+                "AUSTRAL_CACHE_DIR": os.path.join(directory, "cache"),
+                "AUSTRAL_NO_TEST_CACHE": "",
+                "AUSTRAL_CACHE_VERIFY": "remember",
+            },
+        )
+
+    def _pure_fixture(self, directory: str) -> runner.TestSuccess:
+        _write(
+            directory,
+            "Test.aum",
+            "module body Test is\n"
+            "    function main(): ExitCode is\n"
+            "        return ExitSuccess();\n"
+            "    end;\n"
+            "end module body.\n",
+        )
+        return runner.TestSuccess(
+            name="case",
+            suite_name="999-scratch",
+            directory=directory,
+            cli=None,
+            expected_output=None,
+        )
+
+    def test_pure_test_hits_and_invalidates_on_cone_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = os.path.join(scratch, "fixture")
+            os.makedirs(fixture)
+            test = self._pure_fixture(fixture)
+            with self._with_cache_env(scratch):
+                self.assertTrue(runner.is_pure_test(test))
+                key1 = runner._test_cache_key(test)
+                self.assertIsNotNone(key1)
+                self.assertIsNone(runner._test_cache_read(key1))
+                runner._test_cache_write(key1, "pass")
+                self.assertEqual(runner._test_cache_read(key1), "pass")
+                # A transitive dependency in the same fixture cone is part of
+                # the digest.
+                _write(
+                    fixture,
+                    "Dep.aum",
+                    "module body Dep is\n"
+                    "    function helper(): Int64 is\n"
+                    "        return 1;\n"
+                    "    end;\n"
+                    "end module body.\n",
+                )
+                with open(os.path.join(fixture, "Test.aum"), encoding="utf-8") as stream:
+                    body = stream.read()
+                _write(fixture, "Test.aum", "import Dep (helper);\n" + body)
+                key2 = runner._test_cache_key(test)
+                self.assertNotEqual(key1, key2)
+                _write(
+                    fixture,
+                    "Dep.aum",
+                    "module body Dep is\n"
+                    "    function helper(): Int64 is\n"
+                    "        return 2;\n"
+                    "    end;\n"
+                    "end module body.\n",
+                )
+                key3 = runner._test_cache_key(test)
+                self.assertNotEqual(key2, key3)
+
+    def test_impure_and_capability_tests_never_enter_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = os.path.join(scratch, "fixture")
+            os.makedirs(fixture)
+            test = self._pure_fixture(fixture)
+            _write(
+                fixture,
+                "Test.aum",
+                "module body Test is\n"
+                "    function main(root: RootCapability): ExitCode is\n"
+                "        print(\"hi\");\n"
+                "        surrenderRoot(root);\n"
+                "        return ExitSuccess();\n"
+                "    end;\n"
+                "end module body.\n",
+            )
+            with self._with_cache_env(scratch):
+                self.assertFalse(runner.is_pure_test(test))
+                self.assertIsNone(runner._test_cache_key(test))
+                _write(fixture, "test-meta.json", '{"caps": ["fs"]}')
+                self.assertFalse(runner.is_pure_test(test))
+                _write(fixture, "test-meta.json", '{"caps": []}')
+                self.assertTrue(runner.is_pure_test(test))
+
+    def test_no_test_cache_and_dirty_and_full(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = os.path.join(scratch, "fixture")
+            os.makedirs(fixture)
+            test = self._pure_fixture(fixture)
+            with self._with_cache_env(scratch):
+                key = runner._test_cache_key(test)
+                self.assertIsNotNone(key)
+                runner._test_cache_write(key, "pass")
+                called = {"n": 0}
+
+                def fresh(t, replace_stderr):
+                    called["n"] += 1
+                    return runner.TestPass(test=t)
+
+                with mock.patch.object(runner, "run_test_inner", side_effect=fresh):
+                    self.assertIsInstance(runner.run_test(test, False), runner.TestPass)
+                    self.assertEqual(called["n"], 0, "remember reuses cached pass")
+                with mock.patch.dict(os.environ, {"AUSTRAL_CACHE_VERIFY": "dirty"}):
+                    with mock.patch.object(runner, "run_test_inner", side_effect=fresh):
+                        self.assertIsInstance(runner.run_test(test, False), runner.TestPass)
+                        self.assertEqual(called["n"], 1, "dirty forces a rerun")
+                with mock.patch.dict(os.environ, {"AUSTRAL_CACHE_VERIFY": "full"}):
+                    with mock.patch.object(
+                        runner,
+                        "run_test_inner",
+                        return_value=runner.TestFail(
+                            test=test,
+                            austral_cmd=None,
+                            cc_cmd=None,
+                            reason="fresh fail",
+                            outputs=[],
+                        ),
+                    ):
+                        result = runner.run_test(test, False)
+                        self.assertIsInstance(result, runner.TestFail)
+                        self.assertIn("Conflict", result.reason)
+                with mock.patch.dict(os.environ, {"AUSTRAL_NO_TEST_CACHE": "1"}):
+                    self.assertIsNone(runner._test_cache_key(test))
+
+    def test_reaching_cone_selection_includes_transitive_imports(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            a_dir = os.path.join(scratch, "a")
+            b_dir = os.path.join(scratch, "b")
+            os.makedirs(a_dir)
+            os.makedirs(b_dir)
+            _write(
+                a_dir,
+                "Dep.aum",
+                "module body Dep is\n"
+                "    function alpha(): Int64 is\n"
+                "        return 1;\n"
+                "    end;\n"
+                "end module body.\n",
+            )
+            _write(
+                a_dir,
+                "Test.aum",
+                "import Dep (alpha);\n"
+                "module body Test is\n"
+                "    function main(): ExitCode is\n"
+                "        return ExitSuccess();\n"
+                "    end;\n"
+                "end module body.\n",
+            )
+            _write(
+                b_dir,
+                "Test.aum",
+                "module body Test is\n"
+                "    function beta(): Int64 is\n"
+                "        return 2;\n"
+                "    end;\n"
+                "end module body.\n",
+            )
+            a = runner.TestSuccess("case", "999-a", a_dir, None, None)
+            b = runner.TestSuccess("case", "999-b", b_dir, None, None)
+            self.assertEqual(
+                [t.suite_name for t in runner.select_tests_reaching([a, b], "alpha")],
+                ["999-a"],
+            )
+            self.assertEqual(
+                [t.suite_name for t in runner.select_tests_reaching([a, b], "beta")],
+                ["999-b"],
             )
 
 

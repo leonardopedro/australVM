@@ -455,6 +455,11 @@ let emitted_callee_keys : (string, unit) Hashtbl.t = Hashtbl.create 16
    Reset per module so the artifact is byte-stable across runs. *)
 let xfer_counter = ref 0
 
+type snapshot = int
+
+let snapshot () : snapshot = !xfer_counter
+let restore (n : snapshot) : unit = xfer_counter := n
+
 (* Set while converting the call a {!caller_release_setup} hoisted, so the
    expression path does not insist on (or perform) the release itself. *)
 let xfer_hoisting = ref false

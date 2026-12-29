@@ -1,0 +1,5 @@
+; EX8a: StageId keying and warm/uncached prelude snapshot identity.
+(tests
+ (names IncCacheTest)
+ (modules IncCacheTest)
+ (libraries austral_lib austral_liquid austral_core austral_rust_bridge ounit2 unix str))

@@ -31,8 +31,8 @@ pub const USAGE: &str = "usage: umbrella [--project <json>] [--manifest <toml>] 
        \x20            [--emit-trust-record <json>] [--emit-bundle-manifest <json>]\n\
        \x20            [--claim-out <file> --claim-seed <hex32> --claim-epoch <n>\n\
        \x20             [--claim-issued-unix <n>]]\n\
-       \x20            [--emit-cell <file> --cell-seed <hex32>\n\
-       \x20             [--cell-drv <hex32>] [--cell-caps <json>] [--cps2cell <bin>]]\n\
+       \x20            [--emit-cell <file>] [--emit-cell-dir <dir>] --cell-seed <hex32>\n\
+       \x20            [--cell-drv <hex32>] [--cell-caps <json>] [--cps2cell <bin>]\n\
        \x20            [--cache-dir <dir>] [--supervised [--deadline-ms <n>]\n\
        \x20             [--worker-memory-mb <n>]]\n\
        \x20            [--descriptor-document <file>] [--emit-wrappers <dir>]\n\
@@ -90,6 +90,11 @@ pub struct Cli {
     /// U25: build the signed `.avm` cell for the admitted bundle in umbrella
     /// itself (front-end CPS → `cps2cell` AVCE → shared cell builder).
     pub emit_cell: Option<PathBuf>,
+    /// EX8d: emit one signed `.avm` cell per bundle module into this
+    /// directory, plus `cells.json` naming the owner (last module) and the
+    /// provider modules. Cross-module imports stay in each cell for
+    /// `avm-exec`'s linker to resolve against the provider cells.
+    pub emit_cells_dir: Option<PathBuf>,
     /// The 32-byte FIPS 204 seed for the cell signature, as 64 hex digits.
     pub cell_seed: Option<String>,
     /// The 32-byte derivation input hash recorded in the cell, as 64 hex digits.
@@ -493,6 +498,13 @@ where
                     "emit-cell",
                 )?);
             }
+            "emit-cell-dir" => {
+                once(&mut seen, "emit-cell-dir")?;
+                cli.emit_cells_dir = Some(path_value(
+                    take_value("emit-cell-dir", false)?,
+                    "emit-cell-dir",
+                )?);
+            }
             "cell-seed" => {
                 once(&mut seen, "cell-seed")?;
                 cli.cell_seed = Some(hex32_value(take_value("cell-seed", false)?, "cell-seed")?);
@@ -658,16 +670,17 @@ where
         || cli.cell_caps.is_some()
         || cli.cps2cell.is_some()
     {
-        if cli.emit_cell.is_none() {
+        if cli.emit_cell.is_none() && cli.emit_cells_dir.is_none() {
             return Err(UsageError::new(
-                "`--cell-*` and `--cps2cell` build the payload of `--emit-cell <file>`; \
-                 pass `--emit-cell` in the same run",
+                "`--cell-*` and `--cps2cell` build the payload of `--emit-cell <file>` \
+                 or `--emit-cell-dir <dir>`; pass `--emit-cell` or `--emit-cell-dir` \
+                 in the same run",
             ));
         }
     }
-    if cli.emit_cell.is_some() && cli.cell_seed.is_none() {
+    if (cli.emit_cell.is_some() || cli.emit_cells_dir.is_some()) && cli.cell_seed.is_none() {
         return Err(UsageError::new(
-            "`--emit-cell` needs `--cell-seed <hex32>`",
+            "`--emit-cell` needs `--cell-seed <hex32>` and so does `--emit-cell-dir`",
         ));
     }
 
@@ -1242,6 +1255,20 @@ mod tests {
             .0
             .contains("pass `--emit-cell`"));
         assert!(p(&["--emit-cell", "bundle.avm", "D.aum"])
+            .unwrap_err()
+            .0
+            .contains("needs `--cell-seed <hex32>`"));
+        let split = p(&[
+            "--project",
+            "project.json",
+            "--emit-cell-dir",
+            "cells",
+            "--cell-seed",
+            &hex,
+        ])
+        .expect("valid grammar");
+        assert_eq!(split.cli.emit_cells_dir, Some(PathBuf::from("cells")));
+        assert!(p(&["--emit-cell-dir", "cells", "D.aum"])
             .unwrap_err()
             .0
             .contains("needs `--cell-seed <hex32>`"));

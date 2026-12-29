@@ -60,6 +60,11 @@ let qident_to_sident { source; original; _ }: sident =
 
 let counter = ref 0
 
+type snapshot = int
+
+let snapshot () : snapshot = !counter
+let restore (n : snapshot) : unit = counter := n
+
 let fresh_ident _: identifier =
   let id: int = !counter in
   let ident: identifier = make_ident ("_t" ^ (string_of_int id)) in
