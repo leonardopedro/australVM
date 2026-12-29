@@ -65,6 +65,29 @@ def cargo_runs() -> bool:
     return probe.returncode == 0
 
 
+def host_toolchain() -> Path | None:
+    """The first directory on PATH that ships its own `rustc`, else None.
+
+    The unfer example is linked with the system `cc` so that it runs on this
+    host (see `env`), and that pairing only holds for the host toolchain.
+    Under `nix develop` the first `cargo` on PATH is the Nix one, and Nix rustc
+    plus the system linker produces build-script executables the host loader
+    cannot run: on 2026-12-29 `proc-macro2`'s build script died with
+    `undefined symbol: __pointer_chk_guard, version GLIBC_PRIVATE`. A rustup
+    toolchain ships `cargo` and `rustc` in one directory and points `rustc` at
+    that toolchain, so such a directory gives the matching pair. A directory
+    under `/nix/store` is the toolchain that does not match, so it is skipped.
+    """
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or entry.startswith("/nix/store"):
+            continue
+        cargo = os.path.join(entry, "cargo")
+        rustc = os.path.join(entry, "rustc")
+        if os.access(cargo, os.X_OK) and os.access(rustc, os.X_OK):
+            return Path(entry)
+    return None
+
+
 def env(bridge: bool = False) -> dict:
     """The environment for a child process.
 
@@ -162,15 +185,23 @@ def main() -> int:
 
         # 2. The default build is unaffected: no feature, no new target.
         if not args.skip_cargo:
-            default_build = run(
-                ["cargo", "build", "--offline", "-p", "fock_sirk", "--lib"],
-                cwd=unfer)
+            build_env = env()
+            toolchain = host_toolchain()
+            if toolchain is not None:
+                build_env["PATH"] = f"{toolchain}:" + build_env.get("PATH", "")
+                print(f"  [detail] G18 toolchain: {toolchain}/cargo and rustc "
+                      "(the host toolchain; the example runs against the host's "
+                      "loader, so it must be built by the same toolchain)")
+            default_build = subprocess.run(
+                [str(c) for c in
+                 ["cargo", "build", "--offline", "-p", "fock_sirk", "--lib"]],
+                cwd=str(unfer), env=build_env, capture_output=True, text=True,
+                timeout=900)
             if default_build.returncode != 0:
                 raise Failure(f"the feature-off build failed:\n{default_build.stderr}")
             print("  [pass] G18 feature-off: `cargo build -p fock_sirk` (no features) "
                   "still builds; the example is gated by `required-features`")
 
-            build_env = env()
             # The example must run on this host, whose Vulkan loader lives in
             # the system libc's search path: link it with the system `cc`.
             build_env.setdefault(

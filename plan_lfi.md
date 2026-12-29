@@ -321,6 +321,96 @@ device), and reconciled with
     executables are built (`make all`). The build prunes `unfer_protocol` from
     `safestos/cranelift/Cargo.lock`; that one line is restored and the bridge
     copy touched so `check-bridge-fresh` stays satisfied.
+  - **The four non-LFI reds closed (2026-12-27):** the same gate command run the
+    next day reports **320 passed, 24 explained gap(s), 0 failed**, exit 0.
+    The four earlier reds each had a cause outside the LFI code:
+    the census paragraph quoted a stale count (431 statements / 267 distinct /
+    93 neither for the measured 434 / 270 / 96), now updated in
+    `PLAN_sota_kernel_verification.md` and `scripts/check-census` exits 0; U25's
+    offline resolve only needed the missing crates present in the local cargo
+    cache (`cargo metadata --locked` run once for `umbrella` and `fuzz` without
+    `--offline`; no lockfile changed) and `scripts/check-lockfiles` now passes
+    all four rows; the checked-in `./austral` was built at 23:19 before commit
+    `060f22f64` added the `Liquid_Hw_Relaxed` walk/gate change, so rebuilding
+    `lib/` and `bin/` with the flake's OCaml 5.5.2 in
+    `nix develop "git+file://$PWD#ocaml"` (and replacing `./austral`) makes the
+    Egison runners admit again (the conformance line is `[pass]`).
+    EX7b's typechecker control passes in this run too. EX7a and EX7c stay
+    `[gap]` (`EnvDriftTest.exe` and `HwBoundsDiffTest.exe` are not built;
+    `make all` is still not run).
+  - **The two EX7 gaps closed (2026-12-28):** building
+    `_build/default/test/env_drift/EnvDriftTest.exe` and
+    `_build/default/test/hw_bounds_diff/HwBoundsDiffTest.exe` with `dune build
+    -j 2` in the flake's OCaml shell makes EX7a pass (3/3). EX7c first failed:
+    the differential oracle read `used=0` for every seed because
+    `lib/rust_bridge.c` still defined legacy `au_print_int`/`au_exit`/`au_alloc`/
+    `au_free` C stubs. Those definitions interposed the Rust bridge's
+    arena-aware `au_alloc` in the executable, so JIT allocations skipped the
+    installed arena (L6). Removing the four duplicate C definitions fixes it:
+    `HwBoundsDiffTest.exe` now passes 2/2 (`minimal seed: ex7c-0, static=0,
+    used=8`), `JitTest.exe` passes 30/30, and `CpsLoopLoweringTest.exe` passes
+    106/106. The full gate run with that fix reports **322 passed, 22 explained
+    gap(s), 0 failed**, exit 0; EX7a, EX7b and EX7c are all `[pass]`. `./austral`
+    is rebuilt from the fixed `lib/`.
+  - **The why3 gaps closed (2026-12-28):** running the gate in
+    `nix develop "git+file://$PWD#default"` instead of `#ocaml` puts why3 1.8.2,
+    alt-ergo 2.6.5 and z3 5.4.1 on PATH (all already in the Nix store; the
+    `#ocaml` shell leaves the provers out). The witness `~/.why3.conf` now
+    registers those store paths from `why3 config detect` (backup:
+    `~/.why3.conf.bak-20261228`). The full gate run in that shell reports
+    **346 passed, 15 explained gap(s), 0 failed**, exit 0, and closes seven
+    why3 rows: D21 (epoch, fence, replay, audit), UL7/UL7b, and the four Liquid
+    golden checks plus the LFI CPS gate extraction and proof.
+  - **Four more gaps closed (2026-12-29):** the gate run in the same
+    `#default` shell now reports **349 passed, 11 explained gap(s), 0 failed**,
+    exit 0 (`target/vi-rerun6.log`). PC05a, G16b and G18 needed built checkers:
+    `cargo build --bin avm-gpu` and `cargo build --release --bin avm-gpu --bin
+    avm-target` in `safestos/gpu` (a CPU-only build; no device feature), so
+    PC05a's mm0 replay of the reflected clamp and G16b's `wgsl-f32-v1` profile
+    both run. W9.3 needed the pinned model realised: `nix build
+    .#sail-riscv-lean.src`, after which `scripts/mem-refines` reads
+    `LeanRV64D/InstsEnd.lean` and reports the documented `REFUTED as stated`
+    (exit 0) instead of exit 2. G18 exposed a toolchain pairing bug:
+    `scripts/gpu/unfer-scale` links the unfer example with the system `cc` so
+    it runs against the host loader, but took `cargo` from PATH, which is the
+    Nix one inside `nix develop`; Nix rustc plus the system linker produced a
+    `proc-macro2` build script that died with `undefined symbol:
+    __pointer_chk_guard, version GLIBC_PRIVATE`. The script now prepends the
+    first PATH directory that ships its own `rustc` (a rustup toolchain; Nix
+    store entries are skipped), so the example is built and run by one
+    toolchain: G18 passes on the Intel UHD 630 adapter (6 of 6 values match
+    unfer's f64 scale bit for bit, control refused). Removing three gaps made
+    two wider ones visible, both NVIDIA-only: G21a and PC10 now name the
+    missing `avm-nvlaunch` `nvidia`-feature build instead of a missing
+    `avm-gpu`/`avm-target`.
+  - **The NVIDIA and MLIR rows closed (2026-12-29, second run):** the gate run
+    in the same shell reports **354 passed, 7 explained gap(s), 0 failed**,
+    exit 0 (`target/vi-rerun8.log`). This host now has a device, a
+    `NVIDIA GeForce GTX 1060 with Max-Q Design` (sm_61, driver API 13000), so
+    the three rows that only needed the launcher build are closed:
+    `cargo build --release --features nvidia --bin avm-nvlaunch --bin
+    avm-target --bin avm-gpu` in `safestos/gpu` (`nvidia` is a dlopen path, no
+    CUDA toolkit at build time). G21a launches the v1 corpus on the device —
+    14 launches over 12 entries agree with the `avm-gpu reference` evaluator,
+    and the four named controls plus the two helper-call refusals hold
+    (`CUDA_ERROR_INVALID_PTX` for the newer target is the driver's own verdict);
+    PC10 captures two native blobs and refuses the ptx-under-native policy and
+    the operand/memory/ABI mutations; PC10b lists 24 instruction words per
+    384-byte `.text` and localises the two edits to different words. G16b's
+    device leg needed `--features device` on the release `avm-gpu` build, which
+    is what the Makefile worktree card already prescribes: the kernel now runs
+    on the Intel UHD 630 through wgpu (4 elements, max 1 ULP from the binary32
+    oracle, budget 2), so the row is no longer a gap naming the missing
+    feature. G20b needed the pinned tool: `nix build
+    "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c#llvmPackages_19.mlir"`
+    (that channel rev is the `flake.lock` `nixpkgs` one) realises
+    `mlir-19.1.7`. Once the recorded store path had been GC-collected,
+    `scripts/mlir-bundle` looked at the override, the record and `PATH` only, so
+    a store-resident tool was invisible; it now falls back to the same
+    `/nix/store/*mlir-1*` glob `scripts/gpu/launch` and
+    `scripts/gpu/mlir-probe` use, so the bundle check runs with no environment
+    override (`scripts/gpu/mlir-probe` still reports G19a as pinned rather than
+    re-run, because `llc` is not installed; that row is unchanged).
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
