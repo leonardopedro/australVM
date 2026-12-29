@@ -35,7 +35,7 @@ use austral_cranelift_bridge::{
     auth, compile_entry_i64, compile_to_function_named, cranelift_clear_error,
     cranelift_last_error, execute_function, JIT_PANIC,
 };
-use avm_manifest::cell_builder::{build_cell, parse_avce, BuildCell};
+use avm_manifest::cell_builder::{build_cell, parse_avce, AvceDoc, BuildCell};
 use umbrella::{
     cache, cargo, cli, elf, frontend, interface, layout, policy, process, project, provider, trust,
     worker,
@@ -59,6 +59,25 @@ fn hex_of(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// A safe file stem for a per-module cell: the manifest's module name keeps
+/// its alphanumeric characters and dots/underscores/dashes; anything else
+/// (path separators, spaces) becomes `_`, and an empty or dot-only name falls
+/// back to `module`.
+fn cell_file_slug(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() || out.chars().all(|c| c == '.') {
+        out.push_str("module");
     }
     out
 }
@@ -889,6 +908,11 @@ fn main() {
         eprintln!("{}", cli::USAGE);
         std::process::exit(2);
     }
+    if cli.emit_cells_dir.is_some() && cli.project.is_none() {
+        eprintln!("umbrella: `--emit-cell-dir` requires `--project <json>`");
+        eprintln!("{}", cli::USAGE);
+        std::process::exit(2);
+    }
 
     // U21 bounded start: a descriptor document on its own is enough to render
     // the provider wrappers. No cargo, no front-end, no dlopen.
@@ -1494,10 +1518,15 @@ fn main() {
     // becomes the bridge's AVCE container (`cps2cell`), then `avm-manifest`'s
     // shared cell builder lays out and signs the cell with the ML-DSA-65
     // seed. The layout and signature stay in the one shared module.
-    if let Some(path) = &cli.emit_cell {
+    if cli.emit_cell.is_some() || cli.emit_cells_dir.is_some() {
+        let mode = if cli.emit_cell.is_some() {
+            "--emit-cell"
+        } else {
+            "--emit-cell-dir"
+        };
         let artifact = match artifacts.as_slice() {
             [only] => only,
-            _ => die("--emit-cell needs exactly one compiled CPS bundle"),
+            _ => die(format!("{mode} needs exactly one compiled CPS bundle")),
         };
         let seed_hex = cli.cell_seed.as_deref().expect("validated by the parser");
         let seed = decode_hex32(seed_hex)
@@ -1542,58 +1571,260 @@ fn main() {
             "umbrella-cell-{}-{nanos}",
             std::process::id()
         ));
-        let cps_path = work.join("bundle.cps");
-        let avce_path = work.join("bundle.avce");
-        let built: Result<(Vec<u8>, usize, usize, usize), String> = (|| {
+        // EX8d: the CodeObj product is the AVCE bytes `cps2cell` emitted, not
+        // the signed cell. Unchanged modules reuse their own object; only a
+        // changed module (or one whose cross-module link shape changed) is
+        // compiled again. A hit skips code generation only: the cell is still
+        // parsed, laid out and signed below, and every host admission check
+        // still runs on the result.
+        struct ModuleDoc {
+            name: String,
+            cps: Vec<u8>,
+            doc: AvceDoc,
+        }
+        struct Emitted {
+            merged: Option<Vec<u8>>,
+            split: Option<Vec<(String, Vec<u8>, [u8; 32], usize, usize, usize)>>,
+            functions: usize,
+            imports: usize,
+            relocs: usize,
+        }
+        let built: Result<Emitted, String> = (|| {
             std::fs::create_dir_all(&work).map_err(|e| format!("create work dir: {e}"))?;
-            std::fs::write(&cps_path, &artifact.cps)
-                .map_err(|e| format!("write CPS for cps2cell: {e}"))?;
-            let output = Command::new(&helper)
-                .arg("--allow-all")
-                .arg(&cps_path)
-                .arg(&avce_path)
-                .output()
-                .map_err(|e| format!("cannot run cps2cell {}: {e}", helper.display()))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "cps2cell {} failed ({}): {}",
-                    helper.display(),
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
+            let cached_or_run = |cps: &[u8], stem: &str| -> Result<Vec<u8>, String> {
+                let codeobj = cache_pair
+                    .and_then(|(root, _)| {
+                        cache::codeobj_key(cps, &helper)
+                            .ok()
+                            .map(|key| (root, key))
+                    });
+                if let Some((root, key)) = &codeobj {
+                    if let Ok(Some(bytes)) = cache::load_codeobj(root, key) {
+                        return Ok(bytes);
+                    }
+                }
+                let input = work.join(format!("{stem}.cps"));
+                let output_path = work.join(format!("{stem}.avce"));
+                std::fs::write(&input, cps)
+                    .map_err(|e| format!("write CPS for cps2cell: {e}"))?;
+                let output = Command::new(&helper)
+                    .arg("--allow-all")
+                    .arg(&input)
+                    .arg(&output_path)
+                    .output()
+                    .map_err(|e| format!("cannot run cps2cell {}: {e}", helper.display()))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "cps2cell {} failed ({}): {}",
+                        helper.display(),
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                let bytes = std::fs::read(&output_path)
+                    .map_err(|e| format!("read AVCE produced by cps2cell: {e}"))?;
+                if let Some((root, key)) = &codeobj {
+                    let _ = cache::store_codeobj(root, key, &bytes);
+                }
+                Ok(bytes)
+            };
+            let mut modules: Vec<ModuleDoc> = Vec::new();
+            if !artifact.module_cps.is_empty() {
+                for (i, (name, chunk)) in artifact.module_cps.iter().enumerate() {
+                    let bytes = cached_or_run(chunk, &format!("module{i}"))
+                        .map_err(|e| format!("module {name}: {e}"))?;
+                    let doc = parse_avce(&bytes)
+                        .map_err(|e| format!("module {name}: {e}"))?;
+                    modules.push(ModuleDoc {
+                        name: name.clone(),
+                        cps: chunk.clone(),
+                        doc,
+                    });
+                }
+            } else {
+                let bytes = cached_or_run(&artifact.cps, "bundle")?;
+                let doc = parse_avce(&bytes).map_err(|e| e.to_string())?;
+                modules.push(ModuleDoc {
+                    name: "bundle".to_string(),
+                    cps: artifact.cps.clone(),
+                    doc,
+                });
             }
-            let avce = std::fs::read(&avce_path)
-                .map_err(|e| format!("read AVCE produced by cps2cell: {e}"))?;
-            let doc = parse_avce(&avce).map_err(|e| e.to_string())?;
-            let cell = build_cell(&BuildCell {
-                drv_hash: drv,
-                capability_table: &caps,
-                avce: &doc,
-                signing_seed: &seed,
+            let mut merged_cell: Option<Vec<u8>> = None;
+            let mut functions = 0usize;
+            let mut imports = 0usize;
+            let mut relocs = 0usize;
+            if cli.emit_cell.is_some() {
+                let mut merged: Option<AvceDoc> = None;
+                if !artifact.module_cps.is_empty() {
+                    let arch = modules
+                        .first()
+                        .map(|m| m.doc.arch.clone())
+                        .unwrap_or_default();
+                    let mut names = std::collections::HashSet::new();
+                    let mut conflict = false;
+                    for m in &modules {
+                        if m.doc.arch != arch {
+                            conflict = true;
+                        }
+                        for f in &m.doc.functions {
+                            if !names.insert(f.name.clone()) {
+                                conflict = true;
+                            }
+                        }
+                        for d in &m.doc.data {
+                            if !names.insert(d.name.clone()) {
+                                conflict = true;
+                            }
+                        }
+                    }
+                    let mut merged_imports = std::collections::BTreeSet::new();
+                    for m in &modules {
+                        for import in &m.doc.imports {
+                            // A call to another bundle module is a local symbol
+                            // in the merged cell: its relocations resolve
+                            // against the merged symdefs, so it is not an
+                            // external call the loader's gate should judge.
+                            if !names.contains(import) {
+                                merged_imports.insert(import.clone());
+                            }
+                        }
+                    }
+                    if !conflict {
+                        let mut out = AvceDoc {
+                            arch,
+                            functions: Vec::new(),
+                            data: Vec::new(),
+                            imports: merged_imports.into_iter().collect(),
+                        };
+                        for m in &modules {
+                            out.functions.extend(m.doc.functions.clone());
+                            out.data.extend(m.doc.data.clone());
+                        }
+                        merged = Some(out);
+                    }
+                }
+                let doc = match merged {
+                    Some(doc) => doc,
+                    None => {
+                        let avce = cached_or_run(&artifact.cps, "bundle")?;
+                        parse_avce(&avce).map_err(|e| e.to_string())?
+                    }
+                };
+                let cell = build_cell(&BuildCell {
+                    drv_hash: drv,
+                    capability_table: &caps,
+                    avce: &doc,
+                    signing_seed: &seed,
+                })
+                .map_err(|e| e.to_string())?;
+                functions = doc.functions.len();
+                imports = doc.imports.len();
+                relocs = doc.functions.iter().map(|f| f.relocs.len()).sum();
+                merged_cell = Some(cell);
+            }
+            let mut split_cells = None;
+            if cli.emit_cells_dir.is_some() {
+                let mut out = Vec::with_capacity(modules.len());
+                for m in &modules {
+                    let module_drv = decode_hex32(&trust::sha256_bytes(&m.cps))
+                        .ok_or_else(|| "module CPS digest is not 64 hex digits".to_string())?;
+                    let cell = build_cell(&BuildCell {
+                        drv_hash: module_drv,
+                        capability_table: &caps,
+                        avce: &m.doc,
+                        signing_seed: &seed,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    let fns = m.doc.functions.len();
+                    let imps = m.doc.imports.len();
+                    let rels: usize = m.doc.functions.iter().map(|f| f.relocs.len()).sum();
+                    out.push((m.name.clone(), cell, module_drv, fns, imps, rels));
+                }
+                split_cells = Some(out);
+            }
+            Ok(Emitted {
+                merged: merged_cell,
+                split: split_cells,
+                functions,
+                imports,
+                relocs,
             })
-            .map_err(|e| e.to_string())?;
-            let functions = doc.functions.len();
-            let imports = doc.imports.len();
-            let relocs: usize = doc.functions.iter().map(|f| f.relocs.len()).sum();
-            Ok((cell, functions, imports, relocs))
         })();
         let _ = std::fs::remove_dir_all(&work);
-        let (cell, functions, imports, relocs) =
-            built.unwrap_or_else(|e| die(format!("--emit-cell: {e}")));
-        if let Err(e) = std::fs::write(path, &cell) {
-            die(format!("cannot write cell {}: {e}", path.display()));
-        }
+        let emitted = built.unwrap_or_else(|e| die(format!("{mode}: {e}")));
         let key = avm_manifest::signing_key_from_seed(&seed);
         let pubkey = hex_of(&avm_manifest::verifying_key_bytes(&key));
-        eprintln!(
-            "umbrella: wrote cell {} ({} bytes, {} function(s), {} import(s), \
-             {relocs} relocation(s), drv {}, ML-DSA-65 pubkey {pubkey})",
-            path.display(),
-            cell.len(),
-            functions,
-            imports,
-            drv_hex
-        );
+        if let (Some(path), Some(cell)) = (&cli.emit_cell, emitted.merged) {
+            if let Err(e) = std::fs::write(path, &cell) {
+                die(format!("cannot write cell {}: {e}", path.display()));
+            }
+            eprintln!(
+                "umbrella: wrote cell {} ({} bytes, {} function(s), {} import(s), \
+                 {} relocation(s), drv {}, ML-DSA-65 pubkey {pubkey})",
+                path.display(),
+                cell.len(),
+                emitted.functions,
+                emitted.imports,
+                emitted.relocs,
+                drv_hex
+            );
+        }
+        if let (Some(dir), Some(cells)) = (&cli.emit_cells_dir, emitted.split) {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                die(format!("cannot create cell directory {}: {e}", dir.display()));
+            }
+            let owner_index = cells.len().saturating_sub(1);
+            let mut entries = Vec::with_capacity(cells.len());
+            for (i, (name, bytes, module_drv, fns, imps, rels)) in cells.iter().enumerate() {
+                let file = format!("{i:02}-{}.avm", cell_file_slug(name));
+                let out_path = dir.join(&file);
+                if let Err(e) = std::fs::write(&out_path, bytes) {
+                    die(format!("cannot write cell {}: {e}", out_path.display()));
+                }
+                let role = if i == owner_index { "owner" } else { "provider" };
+                entries.push(serde_json::json!({
+                    "module": name,
+                    "file": file,
+                    "role": role,
+                    "drv_hash": hex_of(module_drv),
+                    "bytes": bytes.len(),
+                    "functions": fns,
+                    "imports": imps,
+                    "relocs": rels,
+                }));
+                eprintln!(
+                    "umbrella: wrote cell {} ({} bytes, {} function(s), {} import(s), \
+                     {rels} relocation(s), drv {}, ML-DSA-65 pubkey {pubkey})",
+                    out_path.display(),
+                    bytes.len(),
+                    fns,
+                    imps,
+                    hex_of(module_drv)
+                );
+            }
+            let manifest = serde_json::json!({
+                "schema": "umbrella.cells/1",
+                "bundle_drv": drv_hex,
+                "cells": entries,
+            });
+            let manifest_path = dir.join("cells.json");
+            let mut text = serde_json::to_string_pretty(&manifest)
+                .unwrap_or_else(|e| die(format!("serialize cells manifest: {e}")));
+            text.push('\n');
+            if let Err(e) = std::fs::write(&manifest_path, text) {
+                die(format!(
+                    "cannot write cell manifest {}: {e}",
+                    manifest_path.display()
+                ));
+            }
+            let owner = &cells[owner_index].0;
+            eprintln!(
+                "umbrella: wrote cell manifest {} ({} cell(s), owner {owner}, ML-DSA-65 pubkey {pubkey})",
+                manifest_path.display(),
+                cells.len()
+            );
+        }
     }
 
     // 2b. The typed contract is admitted above, so only now may the provider be

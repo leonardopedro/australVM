@@ -58,3 +58,15 @@ let fresh_mono_id _: mono_id =
   let id = !mono_counter in
   mono_counter := id + 1;
   MonoId id
+
+type snapshot = int * int * int * int * int
+
+let snapshot () : snapshot =
+  (!file_counter, !mod_counter, !decl_counter, !ins_meth_counter, !mono_counter)
+
+let restore ((f, m, d, i, mo) : snapshot) : unit =
+  file_counter := f;
+  mod_counter := m;
+  decl_counter := d;
+  ins_meth_counter := i;
+  mono_counter := mo

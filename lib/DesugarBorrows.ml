@@ -137,6 +137,13 @@ and lift_borrows_list (exprs: AstDP.aexpr list) (acc: acc): (AstDB.aexpr list * 
 
 let counter: int ref = ref 0
 
+type snapshot = int * int
+
+let snapshot () : snapshot = (!tmp_counter, !counter)
+let restore ((t, c) : snapshot) : unit =
+  tmp_counter := t;
+  counter := c
+
 let anonymous_region _: identifier =
   let fresh_id = "_tmp_region_" ^ string_of_int !counter in
   counter := !counter + 1;

@@ -65,6 +65,8 @@ type cmd =
   (** Print the compiler's version. *)
   | CompileHelp
   (** Print usage of the compile command. *)
+  | CachePrune of { max_gb: float; dry_run: bool }
+  (** EX8c: prune the incremental cache to a size bound. *)
   | WholeProgramCompile of {
       modules: mod_source list;
       target: target;

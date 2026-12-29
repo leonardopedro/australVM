@@ -23,3 +23,7 @@ val c_string_type : c_ty
 val fn_type : c_ty
 
 val gen_module : env -> mono_module -> c_unit
+
+type snapshot = int
+val snapshot : unit -> snapshot
+val restore : snapshot -> unit

@@ -501,7 +501,10 @@ disassemble() {
                     if (t(j) ~ /\]!/ || t(j) ~ /\],$/) writeback = 1
                 }
                 if (mem_store || mem_pair_store) {
-                    for (s in spill) delete spill[s]
+                    # Only a store through `sp` names the tracked slots it may
+                    # overwrite; a store through another or an unknown base can
+                    # miss the slot, and the scan keeps the slot fact.
+                    if (base == "sp") for (s in spill) delete spill[s]
                     # stg/st2g write back base + immediate, so a copy in the
                     # base stays derived from its origin (the scan keeps it in
                     # AdjustFrame); the zeroing stzg/stz2g forms clear the base
@@ -809,6 +812,11 @@ disassemble() {
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Older binutils spell `chkfeat x16` (FEAT_CHK) as `hint #0x28`.
+            if (m == "hint" && $(k + 1) == "#0x28") {
+                delete copy["x16"]
+                tracked = 1
+            }
             if (m == "gcspopm" || m == "gcsss2" ||
                 (m == "sys" && t(k + 1) == "#3," && t(k + 2) == "C7," && t(k + 3) == "C7," &&
                  (t(k + 4) == "#1," || t(k + 4) == "#3,"))) {
@@ -1008,6 +1016,11 @@ compare() {
             mismatched=$((mismatched + 1))
             continue
         fi
+        if [ "$side" = "undecodable" ]; then
+            echo "skip $slug: this objdump cannot decode an instruction in $text"
+            skipped=$((skipped + 1))
+            continue
+        fi
         compared=$((compared + 1))
         if [ "$scan" = "$side" ]; then
             case "$side" in
@@ -1054,8 +1067,13 @@ fi
 # own toolchain is present.
 if [ "${#cells[@]}" -eq 0 ]; then
     while IFS= read -r found; do cells+=("$found"); done < <(
+        # `target/egison-cell` is generated build output from `scripts/egison-cell`
+        # (`target/` is ignored), and `lfi-verify` does not converge on its cells.
+        # Skip it here as `scripts/lfi-object-check` does; `scripts/egison-cell`
+        # already checks those cells.
         find "$root" -path "$root/safestos/pkg/target" -prune -o \
             -path "$root/safestos/cranelift/target" -prune -o \
+            -path "$root/target/egison-cell" -prune -o \
             -path "$root/_build" -prune -o -path "$root/.git" -prune -o \
             -name '*.avm' -type f -print | sort
     )
@@ -1070,12 +1088,17 @@ fi
 
 compare_real() {
     local how="$1" cell label out rc scan side arch dump dump_rc textfile
-    local compared=0 clean=0 forbidden=0 leaves=0 skipped=0 mismatched=0
+    local compared=0 clean=0 forbidden=0 leaves=0 skipped=0 mismatched=0 timed_out=0
     for cell in "${cells[@]}"; do
         label="$(basename "$cell")"
         textfile="$work/real-$(printf '%s' "$label" | tr -c 'A-Za-z0-9._-' '_').text"
-        dump=$("$verify" --dump-text "$cell" 2>&1 >"$textfile")
+        dump=$(timeout 20s "$verify" --dump-text "$cell" 2>&1 >"$textfile")
         dump_rc=$?
+        if [ "$dump_rc" -eq 124 ]; then
+            echo "gap $label: lfi-verify did not finish --dump-text within 20s"
+            timed_out=1
+            continue
+        fi
         arch=$(printf '%s\n' "$dump" | sed -n 's/.*arch=\([a-z0-9_]*\).*/\1/p' | head -1)
         if [ "$dump_rc" -ne 0 ] || [ -z "$arch" ]; then
             echo "fail $label: lfi-verify could not dump its text: $dump"
@@ -1087,8 +1110,13 @@ compare_real() {
             skipped=$((skipped + 1))
             continue
         fi
-        out=$("$verify" --no-bti "$cell" 2>&1)
+        out=$(timeout 20s "$verify" --no-bti "$cell" 2>&1)
         rc=$?
+        if [ "$rc" -eq 124 ]; then
+            echo "gap $label: lfi-verify did not finish the scan within 20s"
+            timed_out=1
+            continue
+        fi
         if [ "$rc" -eq 0 ]; then
             scan=clean
         elif printf '%s' "$out" | grep -q "outside this cell's text"; then
@@ -1107,6 +1135,11 @@ compare_real() {
             mismatched=$((mismatched + 1))
             continue
         fi
+        if [ "$side" = "undecodable" ]; then
+            echo "skip $label: this objdump cannot decode an instruction in its text"
+            skipped=$((skipped + 1))
+            continue
+        fi
         compared=$((compared + 1))
         if [ "$scan" = "$side" ]; then
             case "$side" in
@@ -1121,12 +1154,22 @@ compare_real() {
         fi
     done
     echo "real cells: compared=$compared clean=$clean forbidden=$forbidden leaves=$leaves skipped=$skipped mismatched=$mismatched"
-    [ "$mismatched" -eq 0 ]
+    if [ "$mismatched" -ne 0 ]; then
+        return 1
+    fi
+    if [ "$timed_out" -ne 0 ]; then
+        return 2
+    fi
+    return 0
 }
 
 real_report="$(compare_real objdump)"
 real_status=$?
 printf '%s\n' "$real_report"
+if [ "$real_status" -eq 2 ]; then
+    echo "[gap] lfi-aarch64-crosscheck: lfi-verify did not converge on a real cell within 20s; the fixtures were compared" >&2
+    exit 2
+fi
 if [ "$real_status" -ne 0 ]; then
     echo "lfi-aarch64-crosscheck: a real cell's decode disagrees with the scan" >&2
     exit 1

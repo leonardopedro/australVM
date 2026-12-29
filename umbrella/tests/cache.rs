@@ -338,3 +338,31 @@ fn without_a_cache_directory_every_run_compiles() {
         assert_eq!(runs(&dir), expected_run);
     }
 }
+
+/// EX8d: the CodeObj cache stores AVCE bytes under the CPS digest and helper
+/// bytes, and refuses a tampered object instead of returning it.
+#[test]
+fn codeobj_cache_reuses_avce_and_refuses_tamper() {
+    let dir = scratch("codeobj");
+    let helper = dir.join("cps2cell");
+    executable(&helper, "#!/bin/sh\nexit 0\n");
+    let root = dir.join("cache");
+    let cps = b"bundle-cps";
+    let key = cache::codeobj_key(cps, &helper).expect("key");
+    assert_eq!(key, cache::codeobj_key(cps, &helper).expect("same key"));
+    executable(&helper, "#!/bin/sh\nexit 1\n");
+    let changed = cache::codeobj_key(cps, &helper).expect("changed key");
+    assert_ne!(key, changed, "a new helper invalidates the object");
+
+    let avce = b"AVCE-object";
+    cache::store_codeobj(&root, &key, avce).expect("store");
+    assert_eq!(
+        cache::load_codeobj(&root, &key).expect("load"),
+        Some(avce.to_vec())
+    );
+    std::fs::write(root.join("codeobj").join(&key).join("object.avce"), b"tampered").unwrap();
+    assert!(
+        cache::load_codeobj(&root, &key).is_err(),
+        "tampered cached object must be refused"
+    );
+}

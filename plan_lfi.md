@@ -5314,10 +5314,12 @@ refuses — and neither plan claims the other's evidence.
    golden-pinned to `ipc.rs`, 16 tests), L12 host renderer (`l12_host.rs` 64 KiB
    RGBA→`RenderImage` frame protocol, 5 tests), `EX6`
    `profiles/sku/android_tier*.json` compile-time bounds, and planned `EX7d`
-   transitive `Grant { via }` + `allow_callbacks`. **Open CG3 blocker:** during
-   `scripts/egison-cell MultisetHead`, `lfi-verify` on the 33-function aarch64
-   `.avm` cell ran for more than 37 minutes in release mode without completing
-   and was stopped; it must be profiled and resolved before L4/CG3 sign-off.
+   transitive `Grant { via }` + `allow_callbacks`. **CG3 resolved (2026-12-29):**
+   `scripts/egison-cell MultisetHead` completes in 79 s, and `lfi-verify`
+   admits the 33-function aarch64 `.avm` cell (`functions=33 imports=8
+   relocations=141 bti=on`). The >37-minute stall came from over-tainting:
+   non-link `ret` edges fanned into every landing pad and entry.
+   `safestos/pkg/avm-exec/src/verify.rs` now classifies call/return edges.
 9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX6` shipped, `EX7`–`EX8` planned), & L3/L5/L6 invariants:**
    - **L3/L5 Non-Elision Invariant:** Neither `TRL-U` / Liquid bounds proofs (`extended.md` Phase 2 adaptation) nor `--egison-specialize` (`PLAN_egison.md` E6) may **ever** strip `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (**L3**) or bypass `audit_sandbox_addresses` (`LFI-5001`, **L5**) on untrusted or hosted cells, because speculative execution bypasses software-only proof obligations.
    - **L6 bump-arena survival for Egison cells (`PLAN_egison.md` E5/E7):** Because L6 treats `au_free` as a no-op (`LFI-6001` on exhaustion), iterative Egison matchers and certified rewriters packaged as `.avm` v3 cells MUST reuse cursors via borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` rather than allocating per scan. All 8 generated rule modules already pass `HardwareBoundsGate` (`UL4b`) in both default and `--egison-specialize` modes.

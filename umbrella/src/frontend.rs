@@ -131,6 +131,10 @@ pub struct Artifact {
     pub exports: Vec<Export>,
     pub cps: Vec<u8>,
     pub cps_sha256: String,
+    /// EX8d: one valid CPS binary per module, in bundle order, when the
+    /// compiler wrote the optional bundle manifest. Empty means the compiler
+    /// did not report module boundaries (or a fake compiler was used).
+    pub module_cps: Vec<(String, Vec<u8>)>,
     pub functions: usize,
     /// The adapter descriptor document, still unparsed by this module.
     pub adapters: String,
@@ -195,6 +199,7 @@ pub fn compile_with(
     let staging = Staging::create("front").map_err(|e| format!("staging: {e}"))?;
     let cps_path = staging.fresh_path("module.cps")?;
     let adapters_path = staging.fresh_path("module.adapters")?;
+    let manifest_path = staging.fresh_path("module.manifest")?;
 
     let mut cmd = Command::new(austral);
     // The dune-built front-end links libaustral_cranelift_bridge.so even in
@@ -221,6 +226,10 @@ pub fn compile_with(
     // This mode must not depend on the advisory opt-out at all. Removing it
     // means an ambient value cannot turn a lowering failure into a pass.
     cmd.env_remove("CPS_JIT_ADVISORY");
+    // EX8d: ask the compiler for the per-module function boundaries of the
+    // bundle. The sidecar is optional: an older compiler or a stand-in that
+    // ignores it leaves no file, and the caller falls back to one object.
+    cmd.env("AUSTRAL_CPS_BUNDLE_MANIFEST", &manifest_path);
     // §2.7: hardening is an explicit input. `AVM_LFI_SANDBOX` selects the
     // checked-memory lowering inside `Compiler_cps`, so an inherited value
     // would change the artifact behind the driver's back (and the cache key
@@ -332,6 +341,12 @@ pub fn compile_with(
         )
     })?;
     let module_names = parse_module_names(&stderr);
+    let module_cps = match fs::read_to_string(&manifest_path) {
+        Ok(text) if !text.trim().is_empty() => split_bundle_cps(&cps, &text),
+        Ok(_) => Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("read CPS bundle manifest {}: {e}", manifest_path.display())),
+    }?;
     let exports = parse_exports(&stderr)?;
     let liquid_notes: Vec<String> = stderr
         .lines()
@@ -350,12 +365,135 @@ pub fn compile_with(
         exports,
         cps,
         cps_sha256,
+        module_cps,
         functions,
         adapters,
         liquid,
         liquid_notes,
         hardening,
     })
+}
+
+fn cps_u32(b: &[u8], pos: &mut usize, what: &str) -> Result<u32, String> {
+    let end = pos
+        .checked_add(4)
+        .ok_or_else(|| format!("CPS bundle offset overflow reading {what}"))?;
+    if end > b.len() {
+        return Err(format!("CPS bundle truncated reading {what}"));
+    }
+    let value = u32::from_le_bytes(b[*pos..end].try_into().unwrap());
+    *pos = end;
+    Ok(value)
+}
+
+fn cps_string(b: &[u8], pos: &mut usize, what: &str) -> Result<String, String> {
+    let len = cps_u32(b, pos, what)? as usize;
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| format!("CPS bundle length overflow reading {what}"))?;
+    if end > b.len() {
+        return Err(format!("CPS bundle truncated reading {what}"));
+    }
+    let value = String::from_utf8(b[*pos..end].to_vec())
+        .map_err(|_| format!("CPS bundle has non-UTF-8 {what}"))?;
+    *pos = end;
+    Ok(value)
+}
+
+/// EX8d: split one CPS bundle into a valid CPS binary per module using the
+/// compiler's optional manifest (`module<TAB>function_count` lines). Returns
+/// an empty list only when there is no manifest; a manifest that disagrees
+/// with the bundle is an error, never a silent partial split.
+fn split_bundle_cps(cps: &[u8], manifest: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut lines = manifest.lines().filter(|line| !line.trim().is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| "CPS bundle manifest is empty".to_string())?;
+    if header.trim() != "austral.cps-bundle-manifest/1" {
+        return Err(format!("unknown CPS bundle manifest header `{header}`"));
+    }
+    let count: usize = lines
+        .next()
+        .ok_or_else(|| "CPS bundle manifest has no module count".to_string())?
+        .trim()
+        .parse()
+        .map_err(|_| "CPS bundle manifest module count is not a number".to_string())?;
+    let mut entries: Vec<(String, usize)> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let line = lines
+            .next()
+            .ok_or_else(|| "CPS bundle manifest has fewer module rows than declared".to_string())?;
+        let (name, funcs) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("CPS bundle manifest row `{line}` has no tab"))?;
+        let funcs: usize = funcs
+            .trim()
+            .parse()
+            .map_err(|_| format!("CPS bundle manifest row `{line}` has a bad function count"))?;
+        entries.push((name.to_string(), funcs));
+    }
+    if lines.next().is_some() {
+        return Err("CPS bundle manifest has trailing rows".into());
+    }
+
+    let mut pos = 0usize;
+    let magic = cps_u32(cps, &mut pos, "header magic")?;
+    if magic != 0x4350_5332 && magic != 0x4350_5331 {
+        return Err(format!("CPS bundle has unknown magic {magic:#010x}"));
+    }
+    if magic == 0x4350_5332 {
+        let _name = cps_string(cps, &mut pos, "module name")?;
+    }
+    let func_count = cps_u32(cps, &mut pos, "function count")? as usize;
+    let mut funcs: Vec<&[u8]> = Vec::with_capacity(func_count);
+    for _ in 0..func_count {
+        let start = pos;
+        let _name = cps_string(cps, &mut pos, "function name")?;
+        let params = cps_u32(cps, &mut pos, "parameter count")? as usize;
+        for _ in 0..params {
+            let _param = cps_string(cps, &mut pos, "parameter name")?;
+        }
+        if pos >= cps.len() {
+            return Err("CPS bundle truncated reading return type".into());
+        }
+        pos += 1;
+        let body_len = cps_u32(cps, &mut pos, "body length")? as usize;
+        let end = pos
+            .checked_add(body_len)
+            .ok_or_else(|| "CPS bundle body length overflow".to_string())?;
+        if end > cps.len() {
+            return Err("CPS bundle truncated reading function body".into());
+        }
+        pos = end;
+        funcs.push(&cps[start..pos]);
+    }
+    if pos != cps.len() {
+        return Err(format!(
+            "CPS bundle has {} trailing bytes",
+            cps.len() - pos
+        ));
+    }
+    let declared: usize = entries.iter().map(|(_, n)| *n).sum();
+    if declared != func_count {
+        return Err(format!(
+            "CPS bundle manifest names {declared} functions but the bundle holds {func_count}"
+        ));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    let mut index = 0usize;
+    for (name, n) in entries {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&0x4350_5332u32.to_le_bytes());
+        chunk.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(name.as_bytes());
+        chunk.extend_from_slice(&(n as u32).to_le_bytes());
+        for f in &funcs[index..index + n] {
+            chunk.extend_from_slice(f);
+        }
+        index += n;
+        out.push((name, chunk));
+    }
+    Ok(out)
 }
 
 /// One digest over every module's CPS, in emission order, length-prefixed so
@@ -1145,5 +1283,45 @@ mod tests {
         let f = Fixture::new(body);
         let err = compile(&f.austral, &f.modules(), false).unwrap_err();
         assert!(err.contains("refusing to read a different file"), "{err}");
+    }
+
+    fn one_func(name: &str, ret: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        f.extend_from_slice(name.as_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.push(ret);
+        f.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        f.extend_from_slice(body);
+        f
+    }
+
+    #[test]
+    fn a_bundle_manifest_splits_each_module_into_a_valid_cps_binary() {
+        let f1 = one_func("first", 0, &[0x01]);
+        let f2 = one_func("second", 4, &[0x02, 0x03]);
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(&0x4350_5332u32.to_le_bytes());
+        bundle.extend_from_slice(&1u32.to_le_bytes());
+        bundle.extend_from_slice(b"B");
+        bundle.extend_from_slice(&2u32.to_le_bytes());
+        bundle.extend_from_slice(&f1);
+        bundle.extend_from_slice(&f2);
+        let manifest = "austral.cps-bundle-manifest/1\n2\nA\t1\nB\t1\n";
+        let parts = split_bundle_cps(&bundle, manifest).expect("split");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].0, "A");
+        assert_eq!(parts[1].0, "B");
+        assert_eq!(&parts[0].1[..4], &0x4350_5332u32.to_le_bytes());
+        assert_eq!(&parts[0].1[4..9], &{
+            let mut h = 1u32.to_le_bytes().to_vec();
+            h.push(b'A');
+            h
+        }[..]);
+        assert_eq!(&parts[0].1[9..13], &1u32.to_le_bytes());
+        assert_eq!(&parts[0].1[13..], &f1[..]);
+        assert_eq!(&parts[1].1[13..], &f2[..]);
+        let bad = "austral.cps-bundle-manifest/1\n1\nA\t1\n";
+        assert!(split_bundle_cps(&bundle, bad).is_err());
     }
 }

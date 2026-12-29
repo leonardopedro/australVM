@@ -1236,7 +1236,7 @@ the artifact, so `mm0-c` checks them too.
   `($_w3_rows row(s), …)`, `(9 structural / 0 grounded)`) is dropped: it reports a
   number, not a different claim. 41 of those 270 have a measured perturbed-tree
   run (`probes.tsv`, one whole-gate run each; a row may name a `gap` line or a
-  per-artifact name rather than one of the 265 texts verbatim, which is why the
+  per-artifact name rather than one of the 270 texts verbatim, which is why the
   row count is not the covered count), and   `scripts/check-census` reports
      96 distinct texts with neither: `scripts/check-census -v` names them and they
   are the CI, GPU, distributed-trace, proof-chain, LFI, bridging and packaging

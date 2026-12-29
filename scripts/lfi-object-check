@@ -68,7 +68,14 @@ case "$mode" in
             cells=("${args[@]}")
         else
             while IFS= read -r cell; do cells+=("$cell"); done < <(
+                # `target/egison-cell` is build output from `scripts/egison-cell`,
+                # which already admits each cell with `lfi-verify` and refuses a
+                # tampered copy. Scanning that generated directory here would
+                # re-verify every rule cell on each gate run (the cells are not
+                # version-controlled; `target/` is ignored). Keep the scan on
+                # source and staged cells (`target/nix-pkg` included).
                 find "$root" -path "$root/safestos/pkg/target" -prune -o \
+                    -path "$root/target/egison-cell" -prune -o \
                     -path "$root/_build" -prune -o -path "$root/.git" -prune -o \
                     -name '*.avm' -type f -print | sort
             )

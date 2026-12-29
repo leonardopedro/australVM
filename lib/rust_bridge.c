@@ -34,6 +34,8 @@ extern char* hardware_default_machine_profile(void);
 extern char* hardware_default_host_profile(void);
 extern uint64_t austral_install_arena(int64_t size);
 extern uint64_t austral_arena_used(void);
+extern void* austral_runtime_alloc(int64_t size);
+extern void austral_runtime_free(void* ptr);
 extern void set_allow_all(void);
 extern void set_link_time_imports(int on);
 extern int64_t safestos_load_auth_manifest(const unsigned char* ptr, size_t len);

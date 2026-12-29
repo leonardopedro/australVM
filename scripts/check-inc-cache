@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# extended.md EX8c control: the incremental cache fails closed on a corrupted
+# facet under AUSTRAL_CACHE_VERIFY=full, recomputes under dirty, prunes safely
+# (dry-run mutates nothing), and keeps cold/warm CPS output byte-identical.
+#
+# Requires a built `./austral` (run `make all` first); a missing binary exits 2
+# so `verify-invariants` reports an explained gap, never a pass.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+AUS="${AUSTRAL_BIN:-$ROOT/austral}"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() { echo "check-inc-cache: $*" >&2; exit 1; }
+ok() { echo "[ok] $1"; }
+
+export LD_LIBRARY_PATH="$ROOT:$ROOT/safestos/cranelift/target/release:${LD_LIBRARY_PATH:-}"
+
+[ -x "$AUS" ] || { echo "check-inc-cache: $AUS is not executable; run make all" >&2; exit 2; }
+
+CACHE="$TMP/cache"
+FIXTURE="$TMP/IncProbe.aum"
+cat >"$FIXTURE" <<'EOF'
+module body IncProbe is
+    function value(): Int64 is
+        return 7;
+    end;
+end module body.
+EOF
+
+compile_cps() {
+    local out="$1" verify="$2"
+    AUSTRAL_STD_STORE=0 AUSTRAL_CACHE_DIR="$CACHE" AUSTRAL_CACHE_VERIFY="$verify" \
+        "$AUS" compile --use-cps-jit --emit-cps-only --emit-cps-bundle \
+        --target-type=tc --emit-cps="$out" "$FIXTURE" \
+        >"$TMP/stdout" 2>"$TMP/stderr"
+}
+
+entry_count() {
+    find "$CACHE" -maxdepth 1 -type f ! -name .cache.lock 2>/dev/null | wc -l | tr -d ' '
+}
+
+# Cold then warm with verify=full: both succeed and produce identical bytes.
+compile_cps "$TMP/cold.cps" full
+compile_cps "$TMP/warm.cps" full
+cmp "$TMP/cold.cps" "$TMP/warm.cps" || fail "warm CPS differs from cold CPS"
+n_entries="$(entry_count)"
+[ "$n_entries" -gt 0 ] || fail "compile wrote no module cache entries"
+ok "cold and warm verify=full builds are byte-identical ($n_entries entries)"
+
+# A corrupted facet under verify=full must fail closed.
+victim="$(find "$CACHE" -maxdepth 1 -type f ! -name .cache.lock | head -n 1)"
+printf 'not-a-cache-entry' >"$victim"
+if compile_cps "$TMP/full-tamper.cps" full; then
+    fail "verify=full accepted a corrupted cache entry"
+fi
+grep -q 'Conflict\|corrupt' "$TMP/stderr" \
+    || fail "verify=full refused without naming the corruption: $(cat "$TMP/stderr")"
+ok "verify=full refuses a corrupted facet with Conflict"
+
+# dirty recomputes the tampered entry and produces the same bytes again.
+compile_cps "$TMP/dirty.cps" dirty
+cmp "$TMP/cold.cps" "$TMP/dirty.cps" || fail "dirty rebuild differs from cold CPS"
+ok "verify=dirty rebuilds the corrupted facet byte-identically"
+
+# prune --dry-run mutates nothing.
+before="$(entry_count)"
+AUSTRAL_STD_STORE=0 AUSTRAL_CACHE_DIR="$CACHE" \
+    "$AUS" cache prune --max-gb 0 --dry-run >"$TMP/prune-dry.out" 2>&1
+after_dry="$(entry_count)"
+[ "$before" = "$after_dry" ] \
+    || fail "prune --dry-run changed the entry count ($before -> $after_dry)"
+grep -q 'cache dry-run:' "$TMP/prune-dry.out" || fail "prune --dry-run printed no summary"
+ok "prune --dry-run mutates nothing ($before entries kept)"
+
+# prune --max-gb 0 empties the cache entries.
+AUSTRAL_STD_STORE=0 AUSTRAL_CACHE_DIR="$CACHE" \
+    "$AUS" cache prune --max-gb 0 >"$TMP/prune.out" 2>&1
+left="$(entry_count)"
+[ "$left" = "0" ] || fail "prune --max-gb 0 left $left cache entries"
+ok "prune --max-gb 0 empties the cache entries"
+
+# A relative cache root is refused before compilation.
+if AUSTRAL_STD_STORE=0 AUSTRAL_CACHE_DIR="relative/cache" \
+    "$AUS" compile --target-type=tc "$FIXTURE" >"$TMP/rel.out" 2>"$TMP/rel.err"; then
+    fail "relative cache root was accepted"
+fi
+grep -q 'must be an absolute path' "$TMP/rel.err" \
+    || fail "relative cache root refused without the expected reason: $(cat "$TMP/rel.err")"
+ok "relative cache root is refused"
+
+echo "[ok] EX8c: incremental cache verification, pruning, and output identity hold"

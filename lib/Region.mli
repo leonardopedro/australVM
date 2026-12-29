@@ -17,3 +17,7 @@ val static_region_name : identifier
 val static_region : region
 
 val fresh_region : unit -> region
+
+type snapshot = int
+val snapshot : unit -> snapshot
+val restore : snapshot -> unit

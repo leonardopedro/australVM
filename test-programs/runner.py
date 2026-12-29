@@ -6,8 +6,13 @@
 """
 This script runs the end-to-end tests of the compiler.
 """
+import hashlib
+import json
 import os
+import re
 import subprocess
+import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, Future
 
@@ -587,13 +592,320 @@ def _get_file_contents(test_dir: str, filename: str) -> str | None:
 
 
 #
+# EX8e: pure test-verdict cache and reaching-cone selection
+#
+
+TEST_CACHE_SCHEMA = "austral.test-verdict/1"
+
+_CACHE_VERIFY_MODES = {"full", "verify", "dirty", "remember"}
+
+
+def _cache_verify_mode() -> str:
+    value = os.environ.get("AUSTRAL_CACHE_VERIFY", "remember").strip().lower()
+    if value == "verify":
+        return "full"
+    return value if value in _CACHE_VERIFY_MODES else "remember"
+
+
+def _test_cache_enabled() -> bool:
+    value = os.environ.get("AUSTRAL_NO_TEST_CACHE", "").strip().lower()
+    return value not in ("1", "true", "on", "yes")
+
+
+def _test_cache_root() -> str | None:
+    if not _test_cache_enabled():
+        return None
+    explicit = os.environ.get("AUSTRAL_CACHE_DIR", "").strip()
+    if explicit:
+        if explicit.lower() in ("0", "off"):
+            return None
+        if not os.path.isabs(explicit) or ".." in explicit.split("/"):
+            print(f"runner: refusing cache root {explicit!r} (must be absolute without '..')", file=sys.stderr)
+            return None
+        cwd = os.path.realpath(os.getcwd())
+        real = os.path.realpath(explicit)
+        if real == cwd or real.startswith(cwd + os.sep):
+            print(f"runner: refusing cache root {explicit!r} inside the checkout", file=sys.stderr)
+            return None
+        return os.path.join(explicit, "test-verdicts")
+    base = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if not base:
+        home = os.environ.get("HOME", "").strip()
+        base = os.path.join(home, ".cache") if home else os.path.join(tempfile.gettempdir(), "austral-cache")
+    return os.path.join(base, "austral", "cache", "test-verdicts")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _framed(label: str, value: str) -> str:
+    data = value.encode("utf-8")
+    return f"{len(label)}:{label}{len(data)}:{value}"
+
+
+def _stage_digest() -> str | None:
+    """Whole-image StageId: compiler executable + bridge + runner bytes."""
+    compiler = os.path.join(_ROOT, "austral")
+    try:
+        with open(compiler, "rb") as stream:
+            image = stream.read()
+    except OSError:
+        return None
+    if not image:
+        return None
+    h = hashlib.sha256()
+    h.update(_framed("schema", TEST_CACHE_SCHEMA).encode("utf-8"))
+    h.update(_framed("compiler", _sha256_bytes(image)).encode("utf-8"))
+    bridge = os.path.join(_ROOT, "libaustral_cranelift_bridge.so")
+    release = os.path.join(_ROOT, "safestos", "cranelift", "target", "release", "libaustral_cranelift_bridge.so")
+    for path in (bridge, release):
+        if os.path.isfile(path):
+            with open(path, "rb") as stream:
+                b = stream.read()
+            if b:
+                h.update(_framed("bridge", _sha256_bytes(b)).encode("utf-8"))
+                break
+    with open(os.path.abspath(__file__), "rb") as stream:
+        h.update(_framed("runner", _sha256_bytes(stream.read())).encode("utf-8"))
+    return h.hexdigest()
+
+
+_ENV_PREFIXES = ("AUSTRAL_", "AUSTRALVM_", "AVM_", "WHY3_", "UNFER_", "EGISON_", "CPS_")
+
+
+def _audited_env_digest() -> str:
+    # Cache-control variables select how this cache is used, not what a test
+    # computes; excluding them keeps one key across remember/dirty/full runs.
+    cache_controls = {
+        "AUSTRAL_CACHE_VERIFY",
+        "AUSTRAL_NO_TEST_CACHE",
+        "AUSTRAL_CACHE_DIR",
+        "AUSTRAL_CACHE_ROOT",
+        "AUSTRAL_CACHE_MAX_AGE_DAYS",
+        "AUSTRAL_STD_STORE",
+    }
+    items = sorted(
+        (name, value)
+        for name, value in os.environ.items()
+        if name.startswith(_ENV_PREFIXES) and name not in cache_controls
+    )
+    h = hashlib.sha256()
+    for name, value in items:
+        h.update(_framed(name, value).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _cone_files(test: Test) -> list[str]:
+    """The transitive module-source cone of a fixture (same-dir imports)."""
+    directory = test.directory
+    if not os.path.isdir(directory):
+        return []
+    wanted: list[str] = list(module_sources(directory))
+    seen_names: set[str] = set()
+    ordered: list[str] = []
+    index = 0
+    while index < len(wanted):
+        name = wanted[index]
+        index += 1
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        ordered.append(path)
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                text = stream.read()
+        except OSError:
+            continue
+        for imported in re.findall(r"\bimport\s+([A-Za-z_][A-Za-z0-9_.]*)", text):
+            short = imported.split(".")[-1]
+            for suffix in (".aui", ".aum"):
+                candidate = short + suffix
+                candidate_path = os.path.join(directory, candidate)
+                if os.path.isfile(candidate_path) and candidate not in seen_names:
+                    wanted.append(candidate)
+    for extra in ("cli.txt", "test-meta.json", "pure.txt", "compile-only.txt"):
+        path = os.path.join(directory, extra)
+        if os.path.isfile(path):
+            ordered.append(path)
+    return ordered
+
+
+def _module_cone_text(test: Test) -> str:
+    chunks: list[str] = []
+    for path in _cone_files(test):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as stream:
+                chunks.append(stream.read())
+        except OSError:
+            pass
+    return "\n".join(chunks)
+
+
+def _cone_digest(test: Test) -> str | None:
+    files = _cone_files(test)
+    if not files:
+        return None
+    h = hashlib.sha256()
+    h.update(_framed("schema", TEST_CACHE_SCHEMA).encode("utf-8"))
+    for path in sorted(files):
+        try:
+            with open(path, "rb") as stream:
+                data = stream.read()
+        except OSError:
+            return None
+        rel = os.path.relpath(path, test.directory)
+        h.update(_framed("path", rel).encode("utf-8"))
+        h.update(_framed("bytes", _sha256_bytes(data)).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _meta_caps(test: Test) -> list | None:
+    meta_path = os.path.join(test.directory, "test-meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as stream:
+            meta = json.load(stream)
+        caps = meta.get("caps") if isinstance(meta, dict) else None
+        if isinstance(caps, list):
+            return caps
+        return ["unknown-meta"]
+    except (OSError, ValueError):
+        return ["invalid-meta"]
+
+
+def is_pure_test(test: Test) -> bool:
+    """Strict purity check: an impure/capability test never enters the cache."""
+    if isinstance(test, (TestFixtureCopy, TestLoaderPath)):
+        return False
+    caps = _meta_caps(test)
+    if caps is not None:
+        return len(caps) == 0
+    if os.path.isfile(os.path.join(test.directory, "pure.txt")):
+        return True
+    if isinstance(test, TestSuccess) and test.compile_only:
+        return True
+    if isinstance(test, TestFailure):
+        return True
+    if isinstance(test, TestProgramFailure):
+        return False
+    if test.cli is not None:
+        return False
+    forbidden = re.compile(
+        r"\b(print|printLn|readLine|RootCapability|surrenderRoot|argumentCount|"
+        r"nthArgument|countdown|embed|clock|socket|readFile|writeFile|system|foreign|extern)\b"
+        r"|@embed|\b(uk_|uz_|rs_)[A-Za-z0-9_]*"
+    )
+    return forbidden.search(_module_cone_text(test)) is None
+
+
+def _test_cache_key(test: Test) -> str | None:
+    if not is_pure_test(test):
+        return None
+    root = _test_cache_root()
+    if root is None:
+        return None
+    stage = _stage_digest()
+    if stage is None:
+        return None
+    cone = _cone_digest(test)
+    if cone is None:
+        return None
+    h = hashlib.sha256()
+    for label, value in (
+        ("schema", TEST_CACHE_SCHEMA),
+        ("stage", stage),
+        ("cone", cone),
+        ("env", _audited_env_digest()),
+        ("test", test.suite_name + "/" + test.name),
+    ):
+        h.update(_framed(label, value).encode("utf-8"))
+    return h.hexdigest()
+
+
+def _test_cache_path(key: str) -> str | None:
+    root = _test_cache_root()
+    if root is None:
+        return None
+    return os.path.join(root, key + ".json")
+
+
+def _test_cache_read(key: str) -> str | None:
+    path = _test_cache_path(key)
+    if path is None or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            data = json.load(stream)
+        if (
+            isinstance(data, dict)
+            and data.get("schema") == TEST_CACHE_SCHEMA
+            and data.get("key") == key
+            and data.get("verdict") in ("pass", "fail")
+        ):
+            return str(data["verdict"])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _test_cache_write(key: str, verdict: str) -> None:
+    path = _test_cache_path(key)
+    if path is None:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+        with open(tmp, "w", encoding="utf-8") as stream:
+            json.dump({"schema": TEST_CACHE_SCHEMA, "key": key, "verdict": verdict}, stream)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def select_tests_reaching(tests: list[Test], symbol: str) -> list[Test]:
+    """Reaching-cone selection: tests whose transitive source cone contains symbol."""
+    pattern = re.compile(r"\b" + re.escape(symbol) + r"\b")
+    selected: list[Test] = []
+    for test in tests:
+        if isinstance(test, (TestFixtureCopy, TestLoaderPath)):
+            continue
+        if pattern.search(_module_cone_text(test)):
+            selected.append(test)
+    return selected
+
+
+#
 # Test Execution
 #
 
 
 def run_test(test: Test, replace_stderr: bool) -> TestResult | None:
     try:
+        key = _test_cache_key(test)
+        mode = _cache_verify_mode()
+        if key is not None and mode != "dirty":
+            cached = _test_cache_read(key)
+            if cached == "pass":
+                if mode != "full":
+                    return TestPass(test=test)
+                fresh = run_test_inner(test, replace_stderr)
+                if isinstance(fresh, TestPass):
+                    return fresh
+                return TestFail(
+                    test=test,
+                    austral_cmd=None,
+                    cc_cmd=None,
+                    reason="test verdict cache Conflict: cached pass differs from a fresh run under AUSTRAL_CACHE_VERIFY=full",
+                    outputs=[("CACHE KEY", key)],
+                )
         result: TestResult = run_test_inner(test, replace_stderr)
+        if key is not None and isinstance(result, TestPass):
+            _test_cache_write(key, "pass")
         return result
     except Exception as e:
         print(e)
@@ -1143,12 +1455,25 @@ def have_failures(l: list[TestResult]) -> bool:
 
 
 if __name__ == "__main__":
-    import sys
-
-    replace_stderr: bool = "--replace-stderr" in sys.argv
-    args: list[str] = [arg for arg in sys.argv if not arg.startswith("--")]
-    suite_pattern: str | None = args[1] if len(args) > 1 else None
-    name_pattern: str | None = args[2] if len(args) > 2 else None
+    argv: list[str] = sys.argv[1:]
+    replace_stderr: bool = "--replace-stderr" in argv
+    if "--list" in argv:
+        idx = argv.index("--list")
+        if idx + 1 >= len(argv) or argv[idx + 1].startswith("--"):
+            print("runner: --list requires a symbol", file=sys.stderr)
+            exit(2)
+        symbol = argv[idx + 1]
+        try:
+            tests = collect_tests()
+            for test in select_tests_reaching(tests, symbol):
+                print(f"{test.suite_name}/{test.name}")
+            exit(0)
+        except ValueError as e:
+            print(e)
+            exit(-1)
+    args: list[str] = [arg for arg in argv if not arg.startswith("--")]
+    suite_pattern: str | None = args[0] if len(args) > 0 else None
+    name_pattern: str | None = args[1] if len(args) > 1 else None
     try:
         print("Collecting...")
         tests: list[Test] = collect_tests()

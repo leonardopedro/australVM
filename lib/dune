@@ -88,6 +88,6 @@
   ; live in this directory so dune picks them up with the explicit list below.
   ; UL4b: LratBvCheck is the in-process LRAT checker HardwareBoundsGate
   ; re-verifies the certificate it wrote with (no external checker needed).
-  (modules Authorize_gate CertifiedRewrite Compiler HardwareBoundsGate LratBvCheck Cli CliEngine CliParser CliUtil Deltanet_plugin Formalize_plugin Npu_dma_gate Npu_dma_plugin Vm_plugin Why3_plugin Admission))
+  (modules Authorize_gate CertifiedRewrite Compiler HardwareBoundsGate LratBvCheck Cli CliEngine CliParser CliUtil Deltanet_plugin Formalize_plugin Npu_dma_gate Npu_dma_plugin Vm_plugin Why3_plugin Admission StageId IncrementalCache CounterSnapshot))
 
 (documentation)

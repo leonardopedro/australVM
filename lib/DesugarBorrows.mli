@@ -11,3 +11,7 @@ open Stages
 val transform_expr : AstDP.aexpr -> AstDB.aexpr
 
 val transform_stmt : AstDP.astmt -> AstDB.astmt
+
+type snapshot = int * int
+val snapshot : unit -> snapshot
+val restore : snapshot -> unit

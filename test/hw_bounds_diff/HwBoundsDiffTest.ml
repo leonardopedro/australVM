@@ -135,9 +135,6 @@ let check_seed ~mutate seed =
   let shape = decode seed in
   let static = static_bound ~mutate shape in
   let used = run_dynamic shape in
-  if Sys.getenv_opt "DEBUG_DIFF" <> None then
-    Printf.eprintf "seed=%d token=%s static=%d used=%d\n%!" seed
-      (seed_token seed) static used;
   if used <= static then Agree { static; used }
   else Mismatch { seed; token = seed_token seed; static; used }
 

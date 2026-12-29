@@ -656,6 +656,7 @@ exec "$program" "$@"
 fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
     let program = Path::new(program);
     let mut binds = vec![format!("{}\n{}", program.display(), program.display())];
+    let mut elf_targets: Vec<PathBuf> = vec![program.to_path_buf()];
     let mut head = [0u8; 2];
     let mut file = std::fs::File::open(program)?;
     if file.read_exact(&mut head).is_ok() && &head == b"#!" {
@@ -664,6 +665,7 @@ fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
         if let Some(interp) = first.trim_start_matches("#!").split_whitespace().next() {
             let resolved = std::fs::canonicalize(interp)?;
             binds.push(format!("{}\n{}", resolved.display(), interp));
+            elf_targets.push(resolved);
         }
     }
     if let Some(shell) = host_shell_bind() {
@@ -671,7 +673,183 @@ fn hermetic_binds(program: &OsStr) -> Result<Vec<String>, RunnerError> {
             binds.push(shell);
         }
     }
+    if let Some(shell) = host_shell() {
+        elf_targets.push(shell);
+    }
+    // A host-linked program (a cargo-built `cps_worker`, the host's bash) has
+    // its loader and shared libraries outside `/nix/store`; bind those too, or
+    // the kernel reports the missing loader as "required file not found".
+    for target in elf_targets {
+        elf_runtime_binds(&target, &mut binds);
+    }
     Ok(binds)
+}
+
+/// The ELF facts the hermetic root needs: the `PT_INTERP` loader path and the
+/// `DT_NEEDED` library names of a 64-bit little-endian executable or library.
+struct Elf {
+    interp: Option<String>,
+    needed: Vec<String>,
+}
+
+impl Elf {
+    fn parse(bytes: &[u8]) -> Option<Elf> {
+        if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+            return None;
+        }
+        let u16_at = |o: usize| {
+            bytes
+                .get(o..o + 2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        };
+        let u32_at = |o: usize| {
+            bytes
+                .get(o..o + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let u64_at = |o: usize| {
+            bytes
+                .get(o..o + 8)
+                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        };
+        let phoff = u64_at(0x20)? as usize;
+        let phentsize = u16_at(0x36)? as usize;
+        let phnum = u16_at(0x38)? as usize;
+        let mut interp = None;
+        let mut dynamic = None;
+        let mut loads: Vec<(u64, u64, u64)> = Vec::new();
+        for i in 0..phnum {
+            let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+            let p_type = u32_at(off)?;
+            let p_offset = u64_at(off + 8)?;
+            let p_vaddr = u64_at(off + 16)?;
+            let p_filesz = u64_at(off + 32)?;
+            match p_type {
+                1 => loads.push((p_vaddr, p_offset, p_filesz)),
+                2 => dynamic = Some((p_offset as usize, p_filesz as usize)),
+                3 => {
+                    let s = bytes.get(p_offset as usize..(p_offset + p_filesz) as usize)?;
+                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                    interp = Some(String::from_utf8_lossy(&s[..end]).into_owned());
+                }
+                _ => {}
+            }
+        }
+        let mut needed = Vec::new();
+        if let Some((doff, dsize)) = dynamic {
+            let mut strtab = None;
+            let mut n = 0usize;
+            while n + 16 <= dsize {
+                let tag = i64::from_le_bytes(bytes[doff + n..doff + n + 8].try_into().ok()?);
+                let val = u64_at(doff + n + 8)?;
+                if tag == 0 {
+                    break;
+                }
+                if tag == 5 {
+                    strtab = Some(val);
+                }
+                n += 16;
+            }
+            let vaddr_to_off = |addr: u64| -> Option<usize> {
+                loads.iter().find_map(|&(v, o, sz)| {
+                    (addr >= v && addr < v.checked_add(sz)?).then(|| (o + (addr - v)) as usize)
+                })
+            };
+            if let Some(strtab) = strtab.and_then(vaddr_to_off) {
+                let mut n = 0usize;
+                while n + 16 <= dsize {
+                    let tag = i64::from_le_bytes(bytes[doff + n..doff + n + 8].try_into().ok()?);
+                    let val = u64_at(doff + n + 8)?;
+                    if tag == 0 {
+                        break;
+                    }
+                    if tag == 1 {
+                        let s = bytes.get(strtab + val as usize..)?;
+                        let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                        needed.push(String::from_utf8_lossy(&s[..end]).into_owned());
+                    }
+                    n += 16;
+                }
+            }
+        }
+        Some(Elf { interp, needed })
+    }
+}
+
+/// Bind `program`'s ELF loader (`PT_INTERP`) and the transitive closure of its
+/// `DT_NEEDED` libraries that live outside `/nix/store` (which the root already
+/// carries whole). The loader keeps its own requested path so the kernel finds
+/// it, and a library is bound at `/lib64/<soname>`, a directory glibc's loader
+/// searches on both x86_64 and aarch64.
+fn elf_runtime_binds(program: &Path, binds: &mut Vec<String>) {
+    let mut dirs: Vec<PathBuf> = [
+        "/lib64",
+        "/usr/lib64",
+        "/lib",
+        "/usr/lib",
+        "/lib/aarch64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/lib/x86_64-linux-gnu",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let mut queue: Vec<PathBuf> = vec![program.to_path_buf()];
+    let mut parsed: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    while let Some(path) = queue.pop() {
+        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if !parsed.insert(key.clone()) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&key) else {
+            continue;
+        };
+        let Some(elf) = Elf::parse(&bytes) else {
+            continue;
+        };
+        if let Some(interp) = elf.interp {
+            if !interp.starts_with("/nix/store/") {
+                if let Ok(resolved) = std::fs::canonicalize(&interp) {
+                    if let Some(parent) = resolved.parent() {
+                        dirs.push(parent.to_path_buf());
+                    }
+                    push_bind(binds, &resolved, Path::new(&interp));
+                    queue.push(resolved);
+                }
+            }
+        }
+        for name in elf.needed {
+            if name.contains('/') {
+                let p = Path::new(&name);
+                if !name.starts_with("/nix/store/") && p.is_file() {
+                    if let Ok(resolved) = std::fs::canonicalize(p) {
+                        push_bind(binds, &resolved, p);
+                        queue.push(resolved);
+                    }
+                }
+                continue;
+            }
+            let Some(found) = dirs.iter().map(|d| d.join(&name)).find(|c| c.is_file()) else {
+                continue;
+            };
+            let Ok(resolved) = std::fs::canonicalize(&found) else {
+                continue;
+            };
+            if resolved.starts_with("/nix/store") {
+                continue;
+            }
+            push_bind(binds, &resolved, &Path::new("/lib64").join(&name));
+            queue.push(resolved);
+        }
+    }
+}
+
+fn push_bind(binds: &mut Vec<String>, src: &Path, dst: &Path) {
+    let line = format!("{}\n{}", src.display(), dst.display());
+    if !binds.contains(&line) {
+        binds.push(line);
+    }
 }
 
 /// The host's `/bin/sh` bound at `/bin/sh`.
@@ -740,7 +918,9 @@ mod tests {
             );
         }
         if checked == 0 {
-            eprintln!("SKIP (explained gap, not a pass): the host PATH holds none of the prelude tools");
+            eprintln!(
+                "SKIP (explained gap, not a pass): the host PATH holds none of the prelude tools"
+            );
         }
     }
 
