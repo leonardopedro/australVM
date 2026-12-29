@@ -218,6 +218,17 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
     match arch {
         "aarch64" => {
             let (words, _) = view.text[..code.len()].as_chunks::<4>();
+            let import_symbol = |name: &str| view.imports.iter().any(|import| import == name);
+            let symdef_entry = |name: &str| -> Option<usize> {
+                view.symdefs.iter().find_map(|symdef| {
+                    if symdef.name == name && symdef.offset < view.data_start as u64 {
+                        let at = symdef.offset as usize;
+                        (at < code.len() && at % 4 == 0).then_some(at / 4)
+                    } else {
+                        None
+                    }
+                })
+            };
             // Provenance is a forward must-analysis over the control-flow
             // graph, not a straight-line table: a `mov` chain that crosses a
             // branch target keeps its origin when every path into that word
@@ -242,6 +253,12 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 .enumerate()
                 .map(|(index, word)| {
                     let word = u32::from_le_bytes(*word);
+                    // A permanently undefined word (`udf`, the 0x0000xxxx class)
+                    // traps instead of falling through; a path into padding must
+                    // not enter the next body.
+                    if word & 0xFFFF_0000 == 0 {
+                        return Vec::new();
+                    }
                     let fallthrough = (index + 1 < words.len()).then_some(index + 1);
                     match branch_target(word, index * 4) {
                         Some((target, name)) => {
@@ -321,19 +338,8 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 })
                 .collect();
             // A `ret` ends a path in the graph above. Its state is still the
-            // state a caller receives when the callee returns, so a return edge
-            // links it to every call fall-through. The fall-through index is
-            // where the caller continues after `bl` or `blr`.
-            let call_fallthroughs: Vec<usize> = words
-                .iter()
-                .enumerate()
-                .filter_map(|(index, word)| {
-                    let word = u32::from_le_bytes(*word);
-                    let is_call = word & 0xFC00_0000 == 0x9400_0000
-                        || word & 0xFFFF_FC1F == 0xD63F_0000;
-                    (is_call && index + 1 < words.len()).then_some(index + 1)
-                })
-                .collect();
+            // state a caller receives when the callee returns, so return edges
+            // link a `ret` to the call fall-throughs that can call its function.
             let return_words: Vec<usize> = words
                 .iter()
                 .enumerate()
@@ -349,6 +355,74 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     is_entry[at / 4] = true;
                 }
             }
+            // A separate small must-analysis decides whether a `ret`'s x30 is
+            // still a call-return link. A linked `ret` returns to a call
+            // fall-through, not to an arbitrary landing pad; a `ret` that
+            // overwrote x30 (like `adr x30, pad`) must still reach every pad.
+            // This pass follows only ordinary control flow: calls write the
+            // link, and a normal `ret` target is the link it carries.
+            let mut entry_template = State::empty();
+            entry_template.regs[30] = Some((LINK_ORIGIN, 0));
+            let mut link_predecessors: Vec<Vec<usize>> = vec![Vec::new(); words.len()];
+            for (index, targets) in successors.iter().enumerate() {
+                for &target in targets {
+                    link_predecessors[target].push(index);
+                }
+            }
+            let mut link_states: Vec<Option<State>> = vec![None; words.len()];
+            let mut link_outputs: Vec<Option<State>> = vec![None; words.len()];
+            let mut link_work: std::collections::VecDeque<usize> =
+                std::collections::VecDeque::new();
+            for (index, entry) in is_entry.iter().enumerate() {
+                if *entry {
+                    link_states[index] = Some(entry_template.clone());
+                    link_work.push_back(index);
+                }
+            }
+            while let Some(index) = link_work.pop_front() {
+                let Some(state) = link_states[index].clone() else {
+                    continue;
+                };
+                let word = u32::from_le_bytes(words[index]);
+                let out = transfer_with_link(word, index * 4, state, true);
+                if link_outputs[index].as_ref() == Some(&out) {
+                    continue;
+                }
+                link_outputs[index] = Some(out);
+                for &successor in &successors[index] {
+                    let mut merged = if is_entry[successor] {
+                        Some(entry_template.clone())
+                    } else {
+                        None
+                    };
+                    for &predecessor in &link_predecessors[successor] {
+                        if let Some(out) = link_outputs[predecessor].as_ref() {
+                            merged = Some(match merged {
+                                Some(existing) => merge(existing, out.clone()),
+                                None => out.clone(),
+                            });
+                        }
+                    }
+                    let Some(merged) = merged else {
+                        continue;
+                    };
+                    if link_states[successor].as_ref() != Some(&merged) {
+                        link_states[successor] = Some(merged);
+                        link_work.push_back(successor);
+                    }
+                }
+            }
+            let ret_link: Vec<bool> = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    word & 0xFFFF_FC1F == 0xD65F_0000
+                        && link_states[index].as_ref().is_some_and(|state| {
+                            state.regs[30].is_some_and(|(origin, _)| is_link(origin))
+                        })
+                })
+                .collect();
             // Only ordinary branch joins intersect facts. A call, a branch or
             // fall-through that enters a function entry, and an indirect
             // transfer (`br`, `blr` or `ret`) to a landing pad, keep the
@@ -386,6 +460,136 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     *slot = Some(owner);
                 }
             }
+            // A `blr`/`br` through a register loaded from a literal whose
+            // relocation names an import cannot land in this cell. Follow a
+            // must property over the same control-flow graph: a register is
+            // marked only when every path proves it holds an import address.
+            let import_literal_dst: Vec<Option<usize>> = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    if word & 0x3F00_0000 == 0x1800_0000 && word >> 30 == 1 {
+                        let imm19 = ((word >> 5) & 0x7_FFFF) as i32;
+                        let delta = i64::from((imm19 << 13) >> 13) * 4;
+                        let target = index as i64 * 4 + delta;
+                        if target >= 0
+                            && target % 4 == 0
+                            && (target as usize) / 4 < words.len()
+                            && view.relocs.iter().any(|reloc| {
+                                reloc.offset == target as u64 && import_symbol(&reloc.symbol)
+                            })
+                        {
+                            let rt = (word & 0x1F) as usize;
+                            if rt != 31 {
+                                return Some(rt);
+                            }
+                        }
+                    }
+                    None
+                })
+                .collect();
+            let mut import_must: Vec<Option<u32>> = vec![None; words.len()];
+            let mut must_work: std::collections::VecDeque<usize> =
+                std::collections::VecDeque::new();
+            for (index, entry) in is_entry.iter().enumerate() {
+                if *entry {
+                    import_must[index] = Some(0);
+                    must_work.push_back(index);
+                }
+            }
+            while let Some(index) = must_work.pop_front() {
+                let Some(in_mask) = import_must[index] else {
+                    continue;
+                };
+                let word = u32::from_le_bytes(words[index]);
+                let mut out_mask = match written_registers(word) {
+                    Some(mask) => in_mask & !mask,
+                    None => 0,
+                };
+                if let Some(dst) = import_literal_dst[index] {
+                    out_mask |= 1u32 << dst;
+                }
+                for &successor in &successors[index] {
+                    let next = match import_must[successor] {
+                        Some(existing) => existing & out_mask,
+                        None => out_mask,
+                    };
+                    if import_must[successor] != Some(next) {
+                        import_must[successor] = Some(next);
+                        must_work.push_back(successor);
+                    }
+                }
+            }
+            let external_branch_at: Vec<bool> = words
+                .iter()
+                .enumerate()
+                .map(|(index, word)| {
+                    let word = u32::from_le_bytes(*word);
+                    let is_branch = matches!(
+                        word & 0xFFFF_FC1F,
+                        0xD61F_0000 | 0xD63F_0000
+                    );
+                    let register = ((word >> 5) & 0x1F) as usize;
+                    is_branch
+                        && register != 31
+                        && import_must[index]
+                            .is_some_and(|mask| mask & (1u32 << register) != 0)
+                })
+                .collect();
+            enum CallKind {
+                Symdef(usize),
+                Import,
+                IndirectUnknown,
+            }
+            let mut call_sites: Vec<(usize, CallKind)> = Vec::new();
+            for (index, word) in words.iter().enumerate() {
+                if index + 1 >= words.len() {
+                    continue;
+                }
+                let word = u32::from_le_bytes(*word);
+                if word & 0xFC00_0000 == 0x9400_0000 {
+                    let target = view
+                        .relocs
+                        .iter()
+                        .find(|reloc| {
+                            reloc.offset == (index * 4) as u64 && reloc.kind == "Arm64Call"
+                        })
+                        .map(|reloc| {
+                            if import_symbol(&reloc.symbol) {
+                                CallKind::Import
+                            } else if let Some(entry) = symdef_entry(&reloc.symbol) {
+                                match owner_of[entry] {
+                                    Some(owner) => CallKind::Symdef(owner),
+                                    None => CallKind::IndirectUnknown,
+                                }
+                            } else {
+                                CallKind::IndirectUnknown
+                            }
+                        })
+                        .unwrap_or_else(|| match branch_target(word, index * 4) {
+                            Some((target, _))
+                                if target >= 0
+                                    && target % 4 == 0
+                                    && (target as usize) / 4 < words.len() =>
+                            {
+                                match owner_of[(target as usize) / 4] {
+                                    Some(owner) => CallKind::Symdef(owner),
+                                    None => CallKind::IndirectUnknown,
+                                }
+                            }
+                            _ => CallKind::IndirectUnknown,
+                        });
+                    call_sites.push((index + 1, target));
+                } else if word & 0xFFFF_FC1F == 0xD63F_0000 {
+                    let kind = if external_branch_at[index] {
+                        CallKind::Import
+                    } else {
+                        CallKind::IndirectUnknown
+                    };
+                    call_sites.push((index + 1, kind));
+                }
+            }
             for (index, word) in words.iter().enumerate() {
                 let word = u32::from_le_bytes(*word);
                 let is_indirect = matches!(
@@ -393,6 +597,15 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
                 );
                 if is_indirect {
+                    if matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000)
+                        && external_branch_at[index]
+                    {
+                        continue;
+                    }
+                    let is_ret = word & 0xFFFF_FC1F == 0xD65F_0000;
+                    if is_ret && ret_link[index] {
+                        continue;
+                    }
                     for &pad in &landing_pads {
                         if is_entry[pad]
                             && owner_of[index].is_some()
@@ -405,8 +618,16 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 }
             }
             for &return_word in &return_words {
-                for &return_site in &call_fallthroughs {
-                    predecessors[return_site].push((return_word, true));
+                let return_owner = owner_of[return_word];
+                for (return_site, kind) in &call_sites {
+                    let include = match kind {
+                        CallKind::Import => false,
+                        CallKind::Symdef(owner) => return_owner == Some(*owner),
+                        CallKind::IndirectUnknown => true,
+                    };
+                    if include {
+                        predecessors[*return_site].push((return_word, true));
+                    }
                 }
             }
             // `states[i]` is the state entering word `i`; `None` is "no path on
@@ -475,10 +696,14 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 for &successor in &successors[index] {
                     recompute(successor, &outputs, &mut states, &mut work);
                 }
+                let is_ret = word & 0xFFFF_FC1F == 0xD65F_0000;
                 if matches!(
                     word & 0xFFFF_FC1F,
                     0xD61F_0000 | 0xD63F_0000 | 0xD65F_0000
-                ) {
+                ) && !(matches!(word & 0xFFFF_FC1F, 0xD61F_0000 | 0xD63F_0000)
+                    && external_branch_at[index])
+                    && !(is_ret && ret_link[index])
+                {
                     for &pad in &landing_pads {
                         if is_entry[pad]
                             && owner_of[index].is_some()
@@ -489,9 +714,17 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         recompute(pad, &outputs, &mut states, &mut work);
                     }
                 }
-                if word & 0xFFFF_FC1F == 0xD65F_0000 {
-                    for &return_site in &call_fallthroughs {
-                        recompute(return_site, &outputs, &mut states, &mut work);
+                if is_ret {
+                    let return_owner = owner_of[index];
+                    for (return_site, kind) in &call_sites {
+                        let include = match kind {
+                            CallKind::Import => false,
+                            CallKind::Symdef(owner) => return_owner == Some(*owner),
+                            CallKind::IndirectUnknown => true,
+                        };
+                        if include {
+                            recompute(*return_site, &outputs, &mut states, &mut work);
+                        }
                     }
                 }
             }
@@ -602,11 +835,14 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         let provenance =
                             states[index].clone().unwrap_or_else(State::empty).regs[register as usize];
                         if let Some((origin, copied_at)) = provenance {
-                            let why = named_register(origin as u32).unwrap_or("a named register");
-                            return Err(refuse(format!(
-                                "{} contains `{form} x{register}` at offset {offset}: x{register} was copied from x{origin} at offset {copied_at} ({why}), so the branch targets an address this scan never admitted",
-                                owner(offset)
-                            )));
+                            if !is_link(origin) {
+                                let why =
+                                    named_register(origin as u32).unwrap_or("a named register");
+                                return Err(refuse(format!(
+                                    "{} contains `{form} x{register}` at offset {offset}: x{register} was copied from x{origin} at offset {copied_at} ({why}), so the branch targets an address this scan never admitted",
+                                    owner(offset)
+                                )));
+                            }
                         }
                     }
                     if !call {
@@ -634,6 +870,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // and atomic stores, the unprivileged-release `stlur` and the
                 // 64-byte `st64b` family are decoded far enough to name the
                 // registers they write to memory.
+                let store_state = states[index].clone().unwrap_or_else(State::empty);
                 if !matches!(effect(word), Some(Effect::StoreStack { .. })) {
                     let mut sources = [0usize; 10];
                     let mut count = 0;
@@ -651,7 +888,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             count += 1;
                         }
                     }
-                    let state = states[index].clone().unwrap_or_else(State::empty);
+                    let state = store_state;
                     for &src in &sources[..count] {
                         // The register itself, or the register it copied.
                         let (named, copy) = match state.regs[src] {
@@ -681,8 +918,13 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                 // so refuse it at the copy.
                 if let Some((destination, source)) = memory_copy_pointers(word) {
                     let state = states[index].clone().unwrap_or_else(State::empty);
-                    if let Some((slot, _, _)) = state.stack.first().copied() {
-                        let slots = state.stack.clone();
+                    if let Some((slot, _, _)) = state.any_named_slot() {
+                        let slots: Vec<(i64, usize, usize)> = state
+                            .stack
+                            .iter()
+                            .copied()
+                            .filter(|&(_, origin, _)| named_register(origin as u32).is_some())
+                            .collect();
                         let overlap = |register: usize| -> Option<i64> {
                             let start = if register == 31 {
                                 Some(0)
@@ -694,10 +936,22 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                                 None
                             };
                             let start = start?;
-                            slots
+                            if let Some(hit) = slots
                                 .iter()
                                 .find(|&&(slot, _, _)| start < slot + 8)
                                 .map(|&(slot, _, _)| slot)
+                            {
+                                return Some(hit);
+                            }
+                            if state
+                                .far
+                                .is_some_and(|(origin, _)| {
+                                    named_register(origin as u32).is_some()
+                                })
+                            {
+                                return Some(SLOT_WINDOW_MIN);
+                            }
+                            None
                         };
                         if let Some(hit) = overlap(destination).or_else(|| overlap(source)) {
                             return Err(refuse(format!(
@@ -750,15 +1004,19 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             && state.frames[access.base].is_none()
                             && state.affine & (1u32 << access.base) != 0;
                         let overlapping = if affine_base {
-                            state.stack.first().copied()
+                            state.any_named_slot()
                         } else {
                             match base_offset {
                                 Some(base_offset) => match access.offset {
                                     Some(offset) => {
                                         let start = base_offset + offset;
-                                        tracked_slot_overlap(&state, start, start + access.bytes)
+                                        tracked_named_slot_overlap(
+                                            &state,
+                                            start,
+                                            start + access.bytes,
+                                        )
                                     }
-                                    None => state.stack.first().copied(),
+                                    None => state.any_named_slot(),
                                 },
                                 None => None,
                             }
@@ -791,7 +1049,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                         || state.frames[base].is_some()
                         || state.affine & (1u32 << base) != 0;
                     if base_known {
-                        if let Some((slot, origin, copied_at)) = state.stack.first().copied() {
+                        if let Some((slot, origin, copied_at)) = state.any_named_slot() {
                             let why = named_register(origin as u32)
                                 .unwrap_or("a named register");
                             return Err(refuse(format!(
@@ -821,7 +1079,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                             && state.affine & (1u32 << base) != 0
                         {
                             if let Some((slot, origin, copied_at)) =
-                                state.stack.first().copied()
+                                state.any_named_slot()
                             {
                                 let why = named_register(origin as u32)
                                     .unwrap_or("a named register");
@@ -864,7 +1122,7 @@ fn forbid_supervisor_calls(view: &CellView<'_>, arch: &str) -> Result<(), String
                     _ => false,
                 };
                 if unknown_sp_write {
-                    if let Some((slot, origin, copied_at)) = state.stack.first().copied() {
+                    if let Some((slot, origin, copied_at)) = state.any_named_slot() {
                         return Err(refuse(format!(
                             "{} contains a write to `sp` at offset {offset} by an offset this scan does not know while the tracked slot at {slot} holds an address this scan never admitted (it was copied from x{origin} at offset {copied_at}): the new `sp` could equal the old one, so the slot cannot be dropped",
                             owner(offset)
@@ -949,14 +1207,30 @@ fn named_register(register: u32) -> Option<&'static str> {
     }
 }
 
+/// A provenance origin for a call-return address. It is not a named register
+/// (so stores and branches do not refuse it), but a `ret` whose x30 still
+/// carries it returns to a call fall-through and cannot land on an arbitrary
+/// pad. The origin is intersected at joins, unlike a taint origin, so one path
+/// that overwrote x30 drops the link fact.
+const LINK_ORIGIN: usize = 32;
+
+fn is_link(origin: usize) -> bool {
+    origin == LINK_ORIGIN
+}
+
+fn strip_link(provenance: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    provenance.filter(|&(origin, _)| !is_link(origin))
+}
+
 /// The provenance a source register carries into the word at `at`: a direct
 /// named register is recorded at this word, and any copied origin is read from
-/// the state.
+/// the state. A link origin is not carried through arithmetic: a return address
+/// plus an offset is not a return address.
 fn provenance_from(state: &State, register: usize, at: usize) -> Option<(usize, usize)> {
     if named_register(register as u32).is_some() {
         Some((register, at))
     } else {
-        state.regs[register]
+        strip_link(state.regs[register])
     }
 }
 
@@ -974,6 +1248,15 @@ type Provenance = [Option<(usize, usize)>; 32];
 /// slot is written, and a later reload from the first slot would then branch
 /// through a copy the scan had already followed.
 ///
+/// The window of `sp`-relative slot offsets tracked exactly. A slot that
+/// drifts outside it (the dataflow permits arbitrary call depth, so these
+/// offsets can grow without bound) is kept as one `far` fact instead: a load
+/// whose effective offset falls outside the window is attributed to it, and
+/// an unknown-base access is refused while it is present. The window covers
+/// every direct `sp` offset an instruction can encode.
+const SLOT_WINDOW_MIN: i64 = -128;
+const SLOT_WINDOW_MAX: i64 = 512;
+
 /// The whole must-analysis state at one word: what the registers hold, what
 /// each register is known to equal relative to `sp` (a frame-derived base,
 /// `Some(offset)` means `sp + offset`), and what the `sp`-relative slots hold.
@@ -986,6 +1269,8 @@ struct State {
     /// Bit N is xN; a register with a known `frames` offset does not set it.
     affine: u32,
     stack: Vec<(i64, usize, usize)>,
+    /// A slot fact whose offset left the exact window, as `(origin, at)`.
+    far: Option<(usize, usize)>,
 }
 
 impl State {
@@ -996,7 +1281,76 @@ impl State {
             frames: [None; 32],
             affine: 0,
             stack: Vec::new(),
+            far: None,
         }
+    }
+
+    /// Move every slot fact outside the exact window into `far`, then order
+    /// and deduplicate the exact slots so two equal sets compare equal.
+    fn normalize(&mut self) {
+        let mut kept = Vec::with_capacity(self.stack.len());
+        let mut far = self.far;
+        for (offset, origin, copied_at) in self.stack.drain(..) {
+            if offset < SLOT_WINDOW_MIN || offset > SLOT_WINDOW_MAX {
+                // A link fact outside the exact window is dropped, not folded
+                // into `far`: a must fact cannot survive an unknown offset.
+                if !is_link(origin) {
+                    let candidate = (origin, copied_at);
+                    far = Some(match far {
+                        Some(existing) => existing.min(candidate),
+                        None => candidate,
+                    });
+                }
+            } else {
+                kept.push((offset, origin, copied_at));
+            }
+        }
+        self.far = far;
+        kept.sort_unstable();
+        kept.dedup_by_key(|entry| entry.0);
+        self.stack = kept;
+    }
+
+    /// Record a slot fact outside the exact window, keeping a deterministic
+    /// representative so the join commutes.
+    fn note_far(&mut self, origin: usize, copied_at: usize) {
+        let candidate = (origin, copied_at);
+        self.far = Some(match self.far {
+            Some(existing) => existing.min(candidate),
+            None => candidate,
+        });
+    }
+
+    /// Any slot whose fact is a named register (a link origin is admitted and
+    /// does not trigger the named-register guards).
+    fn any_named_slot(&self) -> Option<(i64, usize, usize)> {
+        self.stack
+            .iter()
+            .copied()
+            .find(|&(_, origin, _)| named_register(origin as u32).is_some())
+            .or_else(|| {
+                self.far
+                    .filter(|&(origin, _)| named_register(origin as u32).is_some())
+                    .map(|(origin, copied_at)| (SLOT_WINDOW_MIN, origin, copied_at))
+            })
+    }
+
+    /// A store through a frame-derived base at an unknown offset may overwrite
+    /// any tracked slot. Taint facts stay (keeping extra provenance only
+    /// refuses more), but a link fact no longer holds, so drop it.
+    fn strip_link_slots(&mut self) {
+        self.stack.retain(|&(_, origin, _)| !is_link(origin));
+        if self.far.is_some_and(|(origin, _)| is_link(origin)) {
+            self.far = None;
+        }
+    }
+
+    /// A conditional store at a known frame offset may overwrite the link
+    /// slots in that range when it succeeds.
+    fn strip_link_slots_overlap(&mut self, start: i64, end: i64) {
+        self.stack.retain(|&(offset, origin, _)| {
+            !(is_link(origin) && offset < end && offset + 8 > start)
+        });
     }
 
     /// Drop every slot that a store covering `[start, end)` overwrites
@@ -1018,6 +1372,7 @@ impl State {
         if let Some((origin, copied_at)) = provenance {
             self.stack.push((offset, origin, copied_at));
         }
+        self.normalize();
     }
 }
 
@@ -1236,12 +1591,93 @@ fn unmodelled_vector_load_base(word: u32) -> Option<usize> {
 
 /// The tracked slot whose 8-byte range overlaps `[start, end)`, if any.
 fn tracked_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usize, usize)> {
-    state
+    if let Some(hit) = state
         .stack
         .iter()
         .find_map(|&(stored_at, origin, copied_at)| {
             (stored_at < end && stored_at + 8 > start).then_some((stored_at, origin, copied_at))
         })
+    {
+        return Some(hit);
+    }
+    if let Some((origin, copied_at)) = state.far {
+        if start < SLOT_WINDOW_MIN + 7 || end > SLOT_WINDOW_MAX + 1 {
+            return Some((start, origin, copied_at));
+        }
+    }
+    None
+}
+
+/// Like `tracked_slot_overlap`, but only for named-register slots; a link
+/// slot is an admitted return address and does not trigger the named guards.
+fn tracked_named_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usize, usize)> {
+    if let Some(hit) = state.stack.iter().find_map(|&(stored_at, origin, copied_at)| {
+        (stored_at < end
+            && stored_at + 8 > start
+            && named_register(origin as u32).is_some())
+            .then_some((stored_at, origin, copied_at))
+    }) {
+        return Some(hit);
+    }
+    if let Some((origin, copied_at)) = state.far {
+        if named_register(origin as u32).is_some()
+            && (start < SLOT_WINDOW_MIN + 7 || end > SLOT_WINDOW_MAX + 1)
+        {
+            return Some((start, origin, copied_at));
+        }
+    }
+    None
+}
+
+/// Join one register's provenance. Named-register taint is a may fact (either
+/// path keeps it), but a link origin is a must fact: only both paths keep it.
+fn join_provenance(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    match (a, b) {
+        (Some((a_origin, a_at)), Some((b_origin, b_at))) => {
+            if is_link(a_origin) && is_link(b_origin) {
+                Some((a_origin, a_at.min(b_at)))
+            } else if is_link(a_origin) {
+                Some((b_origin, b_at))
+            } else if is_link(b_origin) {
+                Some((a_origin, a_at))
+            } else if a_origin == b_origin {
+                Some((a_origin, a_at.min(b_at)))
+            } else {
+                Some((a_origin, a_at))
+            }
+        }
+        (Some((origin, _)), None) | (None, Some((origin, _))) if is_link(origin) => None,
+        (Some(value), None) | (None, Some(value)) => Some(value),
+        (None, None) => None,
+    }
+}
+
+/// Join the two tracked slot tables: named taint from either path survives,
+/// and a link slot survives only when both paths prove the same offset.
+fn join_stack(a: &State, b: &State) -> Vec<(i64, usize, usize)> {
+    let mut out = Vec::new();
+    for &(offset, origin, copied_at) in &a.stack {
+        if is_link(origin) {
+            if let Some(&(_, b_origin, b_at)) = b.stack.iter().find(|&&(o, _, _)| o == offset) {
+                if is_link(b_origin) {
+                    out.push((offset, origin, copied_at.min(b_at)));
+                } else {
+                    out.push((offset, b_origin, b_at));
+                }
+            }
+        } else {
+            out.push((offset, origin, copied_at));
+        }
+    }
+    for &(offset, origin, copied_at) in &b.stack {
+        if out.iter().any(|&(o, _, _)| o == offset) {
+            continue;
+        }
+        if !is_link(origin) {
+            out.push((offset, origin, copied_at));
+        }
+    }
+    out
 }
 
 /// Join two states where two control-flow paths meet: keep every fact
@@ -1251,21 +1687,7 @@ fn tracked_slot_overlap(state: &State, start: i64, end: i64) -> Option<(i64, usi
 fn merge(a: State, b: State) -> State {
     let mut out = State::empty();
     for register in 0..32 {
-        out.regs[register] = match (a.regs[register], b.regs[register]) {
-            (Some((a_origin, a_at)), Some((b_origin, b_at))) => {
-                // Every provenance origin is a named register. Two paths that
-                // copied the same named register from different sites still
-                // agree on what the register holds; even different named
-                // origins both name an address this scan never admitted.
-                if a_origin == b_origin {
-                    Some((a_origin, a_at.min(b_at)))
-                } else {
-                    Some((a_origin, a_at))
-                }
-            }
-            (Some(value), None) | (None, Some(value)) => Some(value),
-            (None, None) => None,
-        };
+        out.regs[register] = join_provenance(a.regs[register], b.regs[register]);
     }
     for register in 0..32 {
         let spare = 1u32 << register;
@@ -1296,13 +1718,11 @@ fn merge(a: State, b: State) -> State {
     // slots and both entries when they spill to overlapping-but-different
     // offsets (for example [sp] and [sp, #4]) ensures a later load across the
     // overlap still sees the provenance either path stored.
-    let mut stack = a.stack;
-    for &(offset, origin, copied_at) in &b.stack {
-        if !stack.iter().any(|&(kept, _, _)| kept == offset) {
-            stack.push((offset, origin, copied_at));
-        }
+    out.stack = join_stack(&a, &b);
+    for far in [a.far, b.far].into_iter().flatten() {
+        out.note_far(far.0, far.1);
     }
-    out.stack = stack;
+    out.normalize();
     out
 }
 
@@ -1317,14 +1737,7 @@ fn merge(a: State, b: State) -> State {
 fn return_merge(a: State, b: State) -> State {
     let mut out = State::empty();
     for register in 0..32 {
-        out.regs[register] = match (a.regs[register], b.regs[register]) {
-            (Some((a_origin, a_at)), Some((b_origin, b_at))) if a_origin == b_origin => {
-                Some((a_origin, a_at.min(b_at)))
-            }
-            (Some(value), Some(_)) => Some(value),
-            (Some(value), None) | (None, Some(value)) => Some(value),
-            (None, None) => None,
-        };
+        out.regs[register] = join_provenance(a.regs[register], b.regs[register]);
     }
     for register in 0..32 {
         let spare = 1u32 << register;
@@ -1347,19 +1760,34 @@ fn return_merge(a: State, b: State) -> State {
             _ => out.affine |= spare,
         }
     }
+    // The caller's stack facts (including a saved link) survive a callee that
+    // does not touch the caller's frame. A callee's own link slots are relative
+    // to its frame, not the caller's, so only its named taint joins in.
     out.stack = a.stack;
     for &(offset, origin, copied_at) in &b.stack {
+        if is_link(origin) {
+            continue;
+        }
         if !out.stack.iter().any(|&(kept, _, _)| kept == offset) {
             out.stack.push((offset, origin, copied_at));
         }
     }
+    for far in [a.far, b.far].into_iter().flatten() {
+        out.note_far(far.0, far.1);
+    }
+    out.normalize();
     out
 }
 
 /// Apply one word to the state entering it. A word the pass does not decode
 /// clears the state rather than keep a copy alive across an instruction that
 /// may have overwritten it — the pass refuses only what it can prove.
+#[allow(unused_mut)]
 fn transfer(word: u32, at: usize, mut state: State) -> State {
+    transfer_with_link(word, at, state, false)
+}
+
+fn transfer_with_link(word: u32, at: usize, mut state: State, track_link: bool) -> State {
     match effect(word) {
         Some(Effect::Copy { dst, src }) => {
             let copy = if named_register(src as u32).is_some() {
@@ -1410,7 +1838,7 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             let copy = if named_register(src as u32).is_some() {
                 Some((src, at))
             } else {
-                state.regs[src]
+                strip_link(state.regs[src])
             };
             clear_write(&mut state, dst);
             if dst != 31 {
@@ -1429,7 +1857,7 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             let previous = state.regs[dst];
             clear_write(&mut state, dst);
             if dst != 31 {
-                state.regs[dst] = source.or(previous);
+                state.regs[dst] = strip_link(source.or(previous));
             }
         }
         Some(Effect::AdjustFrame { dst, base, delta }) => {
@@ -1562,14 +1990,14 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             let affine = base != 31
                 && state.frames[base].is_none()
                 && state.affine & (1u32 << base) != 0;
-            let provenance = if base_offset.is_some() || affine {
+            let provenance = strip_link(if base_offset.is_some() || affine {
                 state
                     .stack
                     .first()
                     .map(|&(_, origin, copied_at)| (origin, copied_at))
             } else {
                 None
-            };
+            });
             clear_write(&mut state, dst);
             state.regs[dst] = provenance;
         }
@@ -1767,8 +2195,16 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 }
             } else {
                 // The base's offset is unknown, so the store may miss the
-                // tracked slot or cover only part of it. Keep the slot rather
-                // than dropping a fact the load could still read.
+                // tracked slot or cover only part of it. Keep the taint fact
+                // rather than dropping a fact the load could still read, but
+                // a frame-derived base at an unknown offset could have
+                // overwritten a saved link.
+                if base != 31
+                    && state.frames[base].is_none()
+                    && state.affine & (1u32 << base) != 0
+                {
+                    state.strip_link_slots();
+                }
                 if matches!(writeback, Some(delta) if delta != 0) {
                     state.regs[base] = None;
                 }
@@ -1793,7 +2229,15 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 }
                 None => {
                     // Unknown offset: the store may not cover the slot, or may
-                    // cover only some of its bytes, so keep the fact.
+                    // cover only some of its bytes, so keep the taint fact, but
+                    // a frame-derived base at an unknown offset could have
+                    // overwritten a saved link.
+                    if base != 31
+                        && state.frames[base].is_none()
+                        && state.affine & (1u32 << base) != 0
+                    {
+                        state.strip_link_slots();
+                    }
                 }
             }
             if let Some(delta) = writeback {
@@ -1831,9 +2275,18 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                     let start = base_offset + offset;
                     let end = start + bytes;
                     state.stack_overwrite(start, end);
+                } else {
+                    // An unknown or register-offset store may miss the slot or
+                    // cover only some of it, so keep the taint fact, but a
+                    // frame-derived base at an unknown offset could have
+                    // overwritten a saved link.
+                    if base != 31
+                        && state.frames[base].is_none()
+                        && state.affine & (1u32 << base) != 0
+                    {
+                        state.strip_link_slots();
+                    }
                 }
-                // An unknown or register-offset store may miss the slot or
-                // cover only some of it, so keep the fact.
                 apply_vector_writeback(&mut state, base, base_offset, writeback);
             }
         }
@@ -1886,7 +2339,20 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 }
             }
             // An unknown base may miss the slot or cover only some of it, and
-            // a conditional store may not happen at all, so keep the fact.
+            // a conditional store may not happen at all, so keep the taint
+            // fact, but a possible overwrite invalidates any link fact.
+            match base_offset {
+                Some(base_offset) if conditional => {
+                    state.strip_link_slots_overlap(base_offset, base_offset + bytes);
+                }
+                None if base != 31
+                    && state.frames[base].is_none()
+                    && state.affine & (1u32 << base) != 0 =>
+                {
+                    state.strip_link_slots();
+                }
+                _ => {}
+            }
         }
         Some(Effect::AtomicStoreFrame {
             base,
@@ -1918,7 +2384,20 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 }
             }
             // An unknown base may miss the slot or cover only some of it, and
-            // a conditional store may not happen at all, so keep the fact.
+            // a conditional store may not happen at all, so keep the taint
+            // fact, but a possible overwrite invalidates any link fact.
+            match base_offset {
+                Some(base_offset) if conditional => {
+                    state.strip_link_slots_overlap(base_offset, base_offset + bytes);
+                }
+                None if base != 31
+                    && state.frames[base].is_none()
+                    && state.affine & (1u32 << base) != 0 =>
+                {
+                    state.strip_link_slots();
+                }
+                _ => {}
+            }
         }
         Some(Effect::LoadPairFrame {
             dst,
@@ -2059,8 +2538,11 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
                 state.regs[register] = provenance[step];
             }
         }
-        Some(Effect::Registers { mask, store: _ }) => {
+        Some(Effect::Registers { mask, store }) => {
             let old_sp = state.regs[31];
+            if store {
+                state.strip_link_slots();
+            }
             for register in 0..32 {
                 if mask & (1 << register) != 0 {
                     state.regs[register] = None;
@@ -2076,6 +2558,7 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
             // sp) moves the base every slot was named against.
             if mask & (1 << 31) != 0 {
                 state.stack.clear();
+        state.far = None;
                 state.frames = [None; 32];
                 state.affine = 0;
                 state.regs[31] = old_sp;
@@ -2083,6 +2566,10 @@ fn transfer(word: u32, at: usize, mut state: State) -> State {
         }
         Some(Effect::Inert) => {}
         None => state = State::empty(),
+    }
+    if track_link && (word & 0xFC00_0000 == 0x9400_0000 || word & 0xFFFF_FC1F == 0xD63F_0000) {
+        clear_write(&mut state, 30);
+        state.regs[30] = Some((LINK_ORIGIN, at));
     }
     state
 }
@@ -2108,6 +2595,7 @@ fn apply_vector_writeback(
             Writeback::Unknown => {
                 let old_sp = state.regs[31];
                 state.stack.clear();
+        state.far = None;
                 state.frames = [None; 32];
                 state.affine = 0;
                 state.regs[31] = old_sp;
@@ -2152,6 +2640,7 @@ fn shift_sp(state: &mut State, delta: i64) {
             *offset = Some(value - delta);
         }
     }
+    state.normalize();
 }
 
 /// Clear what a write to `dst` ends: its provenance and its frame offset. A
@@ -2163,6 +2652,7 @@ fn clear_write(state: &mut State, dst: usize) {
     state.affine &= !(1u32 << dst);
     if dst == 31 {
         state.stack.clear();
+        state.far = None;
         state.frames = [None; 32];
         state.affine = 0;
     }
@@ -4208,6 +4698,87 @@ fn effect(word: u32) -> Option<Effect> {
         return Some(Effect::Writes { dst });
     }
     None
+}
+
+/// The general-purpose registers `word` writes, as a mask (bit N is xN), or
+/// `None` when the word is not decoded and therefore clears every register.
+fn written_registers(word: u32) -> Option<u32> {
+    let mut mask = 0u32;
+    let mut add = |register: usize| {
+        if register != 31 {
+            mask |= 1u32 << register;
+        }
+    };
+    match effect(word)? {
+        Effect::Copy { dst, .. }
+        | Effect::CopyTruncated { dst, .. }
+        | Effect::BitfieldInsert { dst, .. }
+        | Effect::AdjustFrame { dst, .. }
+        | Effect::AdjustFrameByRegister { dst, .. }
+        | Effect::FrameAffine { dst, .. }
+        | Effect::Writes { dst }
+        | Effect::LoadStack { dst, .. }
+        | Effect::LoadFrame { dst, .. }
+        | Effect::LoadRegisterOffsetFrame { dst, .. } => add(dst),
+        Effect::WritesSp { .. } => mask |= 1u32 << 31,
+        Effect::Registers { mask: written, .. } => mask |= written,
+        Effect::StoreStack { .. } | Effect::Inert => {}
+        Effect::LoadFrameWriteback { dst, base, .. } => {
+            add(dst);
+            add(base);
+        }
+        Effect::LoadTruncatedWriteback {
+            dst, dst2, base, ..
+        } => {
+            add(dst);
+            if let Some(dst2) = dst2 {
+                add(dst2);
+            }
+            add(base);
+        }
+        Effect::LoadNarrowPairFrame { dst, dst2, .. } => {
+            add(dst);
+            add(dst2);
+        }
+        Effect::StoreFrame { base, writeback: Some(_), .. }
+        | Effect::StoreFrameBytes { base, writeback: Some(_), .. } => add(base),
+        Effect::StoreFrame { .. } | Effect::StoreFrameBytes { .. } => {}
+        Effect::VectorMemory { base, writeback, .. } => {
+            if matches!(writeback, Some(Writeback::Known(delta)) if delta == 0) {
+                // An identity write-back writes nothing.
+            } else if writeback.is_some() {
+                add(base);
+            }
+        }
+        Effect::AtomicLoadFrame { dst, dst2, .. } => {
+            if let Some(dst) = dst {
+                add(dst);
+            }
+            if let Some(dst2) = dst2 {
+                add(dst2);
+            }
+        }
+        Effect::AtomicStoreFrame { mask: written, .. } => mask |= written,
+        Effect::LoadPairFrame {
+            dst,
+            dst2,
+            base,
+            writeback,
+            ..
+        } => {
+            add(dst);
+            add(dst2);
+            if writeback.is_some() {
+                add(base);
+            }
+        }
+        Effect::LoadBlockFrame { dst, .. } => {
+            for step in 0..8 {
+                add((dst + step) & 0x1F);
+            }
+        }
+    }
+    Some(mask)
 }
 
 /// The destination and source pointer registers of a memory copy

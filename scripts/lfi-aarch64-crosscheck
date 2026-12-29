@@ -143,12 +143,25 @@ disassemble() {
         function zero(tok) {
             return tok == "xzr" || tok == "xzr," || tok == "wzr" || tok == "wzr,"
         }
-        BEGIN { bad = 0; leaves = 0; n = 0 }
+        BEGIN { bad = 0; leaves = 0; n = 0; undecodable = 0 }
         {
-            m = ""; k = 0
+            m = ""; k = 0; addr = -1
             for (i = 1; i < NF; i++) {
                 if ($i ~ /^[0-9a-fA-F]+:$/ && $(i + 1) ~ /^[0-9a-fA-F]+$/) {
-                    m = $(i + 2); k = i + 2; n++; break
+                    m = $(i + 2); k = i + 2; n++
+                    addr = hexval(substr($i, 1, length($i) - 1))
+                    break
+                }
+            }
+            if (m == ".inst" || m == "<unknown>") undecodable = 1
+            # A conditional branch can reach its target while the fall-through
+            # still holds the copy map at the branch. Carry the pre-branch
+            # copies to the target address (the scan joins the two paths by
+            # keeping a copy either path still holds).
+            if (addr >= 0) {
+                for (pk in pend) {
+                    split(pk, pp, SUBSEP)
+                    if (pp[1] + 0 == addr) copy[pp[2]] = pp[3]
                 }
             }
             if (m == "svc" || m == "hvc" || m == "smc" || m == "mrs") bad = 1
@@ -434,7 +447,10 @@ disassemble() {
                     if ($j ~ /\]!/ || $j ~ /\],$/) writeback = 1
                 }
                 if (mem_store || mem_pair_store) {
-                    for (s in spill) delete spill[s]
+                    # Only a store through `sp` names the tracked slots it may
+                    # overwrite; a store through another or an unknown base can
+                    # miss the slot, and the scan keeps the slot fact.
+                    if (base == "sp") for (s in spill) delete spill[s]
                     # stg/st2g write back base + immediate, so a copy in the
                     # base stays derived from its origin (the scan keeps it in
                     # AdjustFrame); the zeroing stzg/stz2g forms clear the base
@@ -742,6 +758,11 @@ disassemble() {
                 if (dest ~ /^x[0-9]+$/) delete copy[regof(dest)]
                 tracked = 1
             }
+            # Older binutils spell `chkfeat x16` (FEAT_CHK) as `hint #0x28`.
+            if (m == "hint" && $(k + 1) == "#0x28") {
+                delete copy["x16"]
+                tracked = 1
+            }
             if (m == "gcspopm" || m == "gcsss2" ||
                 (m == "sys" && $(k + 1) == "#3," && $(k + 2) == "C7," && $(k + 3) == "C7," &&
                  ($(k + 4) == "#1," || $(k + 4) == "#3,"))) {
@@ -781,11 +802,16 @@ disassemble() {
                     if ($j ~ /^0x[0-9a-fA-F]+$/) { target = $j; break }
                 }
                 if (target == "") { print "unreadable"; exit 1 }
+                if (m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" ||
+                    m ~ /^b\.[a-z]+$/ || m ~ /^cb(b|h)?(gt|ge|hi|hs|eq|ne|lt|lo)$/) {
+                    for (r in copy) pend[hexval(target) SUBSEP r] = copy[r]
+                }
                 if (hexval(target) >= size) leaves = 1
             }
         }
         END {
             if (n == 0) { print "unreadable"; exit 1 }
+            if (undecodable) { print "undecodable"; exit 0 }
             print (bad ? "forbidden" : (leaves ? "leaves" : "clean"))
         }
     '
@@ -862,6 +888,11 @@ compare() {
         if ! side=$(disassemble "$work/$text" "$how"); then
             echo "fail $slug: the disassembler could not read $text"
             mismatched=$((mismatched + 1))
+            continue
+        fi
+        if [ "$side" = "undecodable" ]; then
+            echo "skip $slug: this objdump cannot decode an instruction in $text"
+            skipped=$((skipped + 1))
             continue
         fi
         compared=$((compared + 1))
@@ -961,6 +992,11 @@ compare_real() {
         if ! side=$(disassemble "$textfile" "$how"); then
             echo "fail $label: the disassembler could not read $label's text"
             mismatched=$((mismatched + 1))
+            continue
+        fi
+        if [ "$side" = "undecodable" ]; then
+            echo "skip $label: this objdump cannot decode an instruction in its text"
+            skipped=$((skipped + 1))
             continue
         fi
         compared=$((compared + 1))

@@ -95,10 +95,13 @@ leaves all Bend-language plans paused and untouched.
      Stage C `l10_host.rs` + L9 TLV/Mode A ring (16 tests), L12 `l12_host.rs`
      (5 tests), `formal_seam.rs` `ProfileProvenance` (10 tests), LRU caches +
      `onTrimMemory`, `ComposerHelmPanel`, and `MarkerSliceCap` +
-     `MarkerApprovalRouter`. **Open CG3 blocker:** `scripts/egison-cell
-     MultisetHead` passed compile, guard-count, JIT, and `.avm` cell build, but
-     `lfi-verify` on that 33-function aarch64 `.avm` cell ran >37 minutes in
-     release mode with no output and was stopped.
+     `MarkerApprovalRouter`. **CG3 resolved (2026-12-29):** `scripts/egison-cell
+     MultisetHead` now completes in 79 s (compile, guard-count, JIT, `.avm`
+     cell build, LFI admission and `cps_worker --image` returning `x0=217`).
+     The old >37-minute `lfi-verify` stall was over-tainting: non-link `ret`
+     edges fanned into every landing pad and entry. `safestos/pkg/avm-exec/src/verify.rs`
+     now classifies call/return edges; `lfi-verify` admits the 33-function
+     aarch64 cell (`functions=33 imports=8 relocations=141 bti=on`).
 
 ---
 
