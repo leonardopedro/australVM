@@ -411,6 +411,33 @@ device), and reconciled with
     `scripts/gpu/mlir-probe` use, so the bundle check runs with no environment
     override (`scripts/gpu/mlir-probe` still reports G19a as pinned rather than
     re-run, because `llc` is not installed; that row is unchanged).
+  - **The MLIR re-run, W9.1 and the pkg chain closed (2026-12-29, third run):**
+    the gate run reports **358 passed, 5 explained gap(s), 0 failed**, exit 0
+    (`target/vi-rerun9.log`). `nix build
+    "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c#llvmPackages_19.llvm"`
+    realises `llvm-19.1.7`, so `scripts/gpu/mlir-probe` now re-runs both
+    subjects (verify → lower → extract, byte-identical PTX) and its 4 controls
+    behave. `make w9` under `nix develop .#lean` converts the pinned RV64 model
+    (both stems, 24 opcodes, 0 not covered) and `mem-refines` still reports the
+    strong correspondence REFUTED as stated; the gate needs `RISCV_MODEL` plus
+    `lean`/`lean4export` on `PATH` for W9.1, which is how the third run was
+    invoked. For pkg, the four pinned tarballs were fetched into
+    `target/pkg-sources` (all four sha256 pins hold), `plan.json` was emitted by
+    the rebuilt `austral` from `stdlib/pkg/Bootstrap.aum`, the sysroot was built
+    and `safestos/pkg/target/release/avm-pkg` was built: the degraded chain run
+    now exits 1 with `"hermetic":false` and no hermeticity claim.
+  - **The three LFI drift controls re-ran and held (2026-12-29/30, fourth run):**
+    `scripts/w3-drift-controls l10-mount-order`, `l12-admission-order` and
+    `lfi-tier-refusal` each ran the full mutated gate in the `default` shell
+    (`W3_DRIFT_CASE_TIMEOUT=12000`; the default 2700 s bound is too tight on
+    this host — a solo gate spends 3249 s in W2/W5/W6 alone, and 4022 s with
+    three running at once). Every case reported `holds` (exit 0, 6109 s each,
+    logs `target/w3-drift-l10.log`, `target/w3-drift-l12.log`,
+    `target/w3-drift-l9.log`): l10 fails only the L10 mount-order pin, l12 only
+    the L12 digest pin, and `lfi-tier-refusal` fails the L9 ring-grant and L12
+    GPU-grant pins while the transport and budget pins beside them stay
+    `[pass]`. Each gate run reports 8 explained gaps (the 5 from the full-env
+    run plus W9.1/lean and the LLVM-record rows the `default` shell lacks).
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
