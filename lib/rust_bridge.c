@@ -88,23 +88,10 @@ CAMLprim value ocaml_execute_function(value ptr) {
     int64_t res = execute_function((void*)Int64_val(ptr));
     CAMLreturn(caml_copy_int64(res));
 }
-/* Runtime primitives for JIT-compiled code */
-void au_print_int(int64_t i) {
-    printf("%ld\n", i);
-    fflush(stdout);
-}
-
-void au_exit(int64_t code) {
-    printf("Austral: Exit with code %ld\n", code);
-}
-
-void* au_alloc(int64_t size) {
-    return austral_runtime_alloc(size);
-}
-
-void au_free(void* ptr) {
-    austral_runtime_free(ptr);
-}
+/* Runtime primitives for JIT-compiled code (`au_print_int`, `au_exit`,
+   `au_alloc`, `au_free`) are defined by the Rust Cranelift bridge. Do not
+   define them here: the executable's definitions would preempt the shared
+   library's, so `au_alloc` would skip the installed module arena (L6/EX7c). */
 
 CAMLprim value ocaml_execute_function_1(value ptr, value arg1) {
     CAMLparam2(ptr, arg1);

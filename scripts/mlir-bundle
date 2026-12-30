@@ -86,7 +86,18 @@ def mlir_opt() -> str | None:
                     return row["path"]
         except Exception:  # noqa: BLE001 - a broken record is not a tool
             pass
-    return shutil.which("mlir-opt")
+    found = shutil.which("mlir-opt")
+    if found:
+        return found
+    # The recorded store path is GC-collectable, so the tool a rebuild put in
+    # the store is searched for by name, as `scripts/gpu/launch` and
+    # `scripts/gpu/mlir-probe` already do: a pinned path that is gone must not
+    # hide a tool that is installed.
+    for store in sorted(Path("/nix/store").glob("*mlir-1*")):
+        candidate = store / "bin" / "mlir-opt"
+        if candidate.exists():
+            return str(candidate)
+    return None
 
 
 def environment() -> dict:

@@ -321,6 +321,123 @@ device), and reconciled with
     executables are built (`make all`). The build prunes `unfer_protocol` from
     `safestos/cranelift/Cargo.lock`; that one line is restored and the bridge
     copy touched so `check-bridge-fresh` stays satisfied.
+  - **The four non-LFI reds closed (2026-12-27):** the same gate command run the
+    next day reports **320 passed, 24 explained gap(s), 0 failed**, exit 0.
+    The four earlier reds each had a cause outside the LFI code:
+    the census paragraph quoted a stale count (431 statements / 267 distinct /
+    93 neither for the measured 434 / 270 / 96), now updated in
+    `PLAN_sota_kernel_verification.md` and `scripts/check-census` exits 0; U25's
+    offline resolve only needed the missing crates present in the local cargo
+    cache (`cargo metadata --locked` run once for `umbrella` and `fuzz` without
+    `--offline`; no lockfile changed) and `scripts/check-lockfiles` now passes
+    all four rows; the checked-in `./austral` was built at 23:19 before commit
+    `060f22f64` added the `Liquid_Hw_Relaxed` walk/gate change, so rebuilding
+    `lib/` and `bin/` with the flake's OCaml 5.5.2 in
+    `nix develop "git+file://$PWD#ocaml"` (and replacing `./austral`) makes the
+    Egison runners admit again (the conformance line is `[pass]`).
+    EX7b's typechecker control passes in this run too. EX7a and EX7c stay
+    `[gap]` (`EnvDriftTest.exe` and `HwBoundsDiffTest.exe` are not built;
+    `make all` is still not run).
+  - **The two EX7 gaps closed (2026-12-28):** building
+    `_build/default/test/env_drift/EnvDriftTest.exe` and
+    `_build/default/test/hw_bounds_diff/HwBoundsDiffTest.exe` with `dune build
+    -j 2` in the flake's OCaml shell makes EX7a pass (3/3). EX7c first failed:
+    the differential oracle read `used=0` for every seed because
+    `lib/rust_bridge.c` still defined legacy `au_print_int`/`au_exit`/`au_alloc`/
+    `au_free` C stubs. Those definitions interposed the Rust bridge's
+    arena-aware `au_alloc` in the executable, so JIT allocations skipped the
+    installed arena (L6). Removing the four duplicate C definitions fixes it:
+    `HwBoundsDiffTest.exe` now passes 2/2 (`minimal seed: ex7c-0, static=0,
+    used=8`), `JitTest.exe` passes 30/30, and `CpsLoopLoweringTest.exe` passes
+    106/106. The full gate run with that fix reports **322 passed, 22 explained
+    gap(s), 0 failed**, exit 0; EX7a, EX7b and EX7c are all `[pass]`. `./austral`
+    is rebuilt from the fixed `lib/`.
+  - **The why3 gaps closed (2026-12-28):** running the gate in
+    `nix develop "git+file://$PWD#default"` instead of `#ocaml` puts why3 1.8.2,
+    alt-ergo 2.6.5 and z3 5.4.1 on PATH (all already in the Nix store; the
+    `#ocaml` shell leaves the provers out). The witness `~/.why3.conf` now
+    registers those store paths from `why3 config detect` (backup:
+    `~/.why3.conf.bak-20261228`). The full gate run in that shell reports
+    **346 passed, 15 explained gap(s), 0 failed**, exit 0, and closes seven
+    why3 rows: D21 (epoch, fence, replay, audit), UL7/UL7b, and the four Liquid
+    golden checks plus the LFI CPS gate extraction and proof.
+  - **Four more gaps closed (2026-12-29):** the gate run in the same
+    `#default` shell now reports **349 passed, 11 explained gap(s), 0 failed**,
+    exit 0 (`target/vi-rerun6.log`). PC05a, G16b and G18 needed built checkers:
+    `cargo build --bin avm-gpu` and `cargo build --release --bin avm-gpu --bin
+    avm-target` in `safestos/gpu` (a CPU-only build; no device feature), so
+    PC05a's mm0 replay of the reflected clamp and G16b's `wgsl-f32-v1` profile
+    both run. W9.3 needed the pinned model realised: `nix build
+    .#sail-riscv-lean.src`, after which `scripts/mem-refines` reads
+    `LeanRV64D/InstsEnd.lean` and reports the documented `REFUTED as stated`
+    (exit 0) instead of exit 2. G18 exposed a toolchain pairing bug:
+    `scripts/gpu/unfer-scale` links the unfer example with the system `cc` so
+    it runs against the host loader, but took `cargo` from PATH, which is the
+    Nix one inside `nix develop`; Nix rustc plus the system linker produced a
+    `proc-macro2` build script that died with `undefined symbol:
+    __pointer_chk_guard, version GLIBC_PRIVATE`. The script now prepends the
+    first PATH directory that ships its own `rustc` (a rustup toolchain; Nix
+    store entries are skipped), so the example is built and run by one
+    toolchain: G18 passes on the Intel UHD 630 adapter (6 of 6 values match
+    unfer's f64 scale bit for bit, control refused). Removing three gaps made
+    two wider ones visible, both NVIDIA-only: G21a and PC10 now name the
+    missing `avm-nvlaunch` `nvidia`-feature build instead of a missing
+    `avm-gpu`/`avm-target`.
+  - **The NVIDIA and MLIR rows closed (2026-12-29, second run):** the gate run
+    in the same shell reports **354 passed, 7 explained gap(s), 0 failed**,
+    exit 0 (`target/vi-rerun8.log`). This host now has a device, a
+    `NVIDIA GeForce GTX 1060 with Max-Q Design` (sm_61, driver API 13000), so
+    the three rows that only needed the launcher build are closed:
+    `cargo build --release --features nvidia --bin avm-nvlaunch --bin
+    avm-target --bin avm-gpu` in `safestos/gpu` (`nvidia` is a dlopen path, no
+    CUDA toolkit at build time). G21a launches the v1 corpus on the device —
+    14 launches over 12 entries agree with the `avm-gpu reference` evaluator,
+    and the four named controls plus the two helper-call refusals hold
+    (`CUDA_ERROR_INVALID_PTX` for the newer target is the driver's own verdict);
+    PC10 captures two native blobs and refuses the ptx-under-native policy and
+    the operand/memory/ABI mutations; PC10b lists 24 instruction words per
+    384-byte `.text` and localises the two edits to different words. G16b's
+    device leg needed `--features device` on the release `avm-gpu` build, which
+    is what the Makefile worktree card already prescribes: the kernel now runs
+    on the Intel UHD 630 through wgpu (4 elements, max 1 ULP from the binary32
+    oracle, budget 2), so the row is no longer a gap naming the missing
+    feature. G20b needed the pinned tool: `nix build
+    "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c#llvmPackages_19.mlir"`
+    (that channel rev is the `flake.lock` `nixpkgs` one) realises
+    `mlir-19.1.7`. Once the recorded store path had been GC-collected,
+    `scripts/mlir-bundle` looked at the override, the record and `PATH` only, so
+    a store-resident tool was invisible; it now falls back to the same
+    `/nix/store/*mlir-1*` glob `scripts/gpu/launch` and
+    `scripts/gpu/mlir-probe` use, so the bundle check runs with no environment
+    override (`scripts/gpu/mlir-probe` still reports G19a as pinned rather than
+    re-run, because `llc` is not installed; that row is unchanged).
+  - **The MLIR re-run, W9.1 and the pkg chain closed (2026-12-29, third run):**
+    the gate run reports **358 passed, 5 explained gap(s), 0 failed**, exit 0
+    (`target/vi-rerun9.log`). `nix build
+    "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c#llvmPackages_19.llvm"`
+    realises `llvm-19.1.7`, so `scripts/gpu/mlir-probe` now re-runs both
+    subjects (verify → lower → extract, byte-identical PTX) and its 4 controls
+    behave. `make w9` under `nix develop .#lean` converts the pinned RV64 model
+    (both stems, 24 opcodes, 0 not covered) and `mem-refines` still reports the
+    strong correspondence REFUTED as stated; the gate needs `RISCV_MODEL` plus
+    `lean`/`lean4export` on `PATH` for W9.1, which is how the third run was
+    invoked. For pkg, the four pinned tarballs were fetched into
+    `target/pkg-sources` (all four sha256 pins hold), `plan.json` was emitted by
+    the rebuilt `austral` from `stdlib/pkg/Bootstrap.aum`, the sysroot was built
+    and `safestos/pkg/target/release/avm-pkg` was built: the degraded chain run
+    now exits 1 with `"hermetic":false` and no hermeticity claim.
+  - **The three LFI drift controls re-ran and held (2026-12-29/30, fourth run):**
+    `scripts/w3-drift-controls l10-mount-order`, `l12-admission-order` and
+    `lfi-tier-refusal` each ran the full mutated gate in the `default` shell
+    (`W3_DRIFT_CASE_TIMEOUT=12000`; the default 2700 s bound is too tight on
+    this host — a solo gate spends 3249 s in W2/W5/W6 alone, and 4022 s with
+    three running at once). Every case reported `holds` (exit 0, 6109 s each,
+    logs `target/w3-drift-l10.log`, `target/w3-drift-l12.log`,
+    `target/w3-drift-l9.log`): l10 fails only the L10 mount-order pin, l12 only
+    the L12 digest pin, and `lfi-tier-refusal` fails the L9 ring-grant and L12
+    GPU-grant pins while the transport and budget pins beside them stay
+    `[pass]`. Each gate run reports 8 explained gaps (the 5 from the full-env
+    run plus W9.1/lean and the LLVM-record rows the `default` shell lacks).
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in
@@ -5088,7 +5205,7 @@ refuses — and neither plan claims the other's evidence.
 
 ---
 
-## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md`, `../suzuri/PLAN_termux_avm_pkg.md` & `../suzuri/composer.md`)
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md`, `plan_js.md`, `../suzuri/PLAN_termux_avm_pkg.md` & `../suzuri/composer.md`)
 
 1. **WASM-analogous Rust+`cap-std` linking through AustralVM (reconciled with `scripts/capstd-probe`):**
    - **Host / `trusted-native` lane:** `cap-std` (`safestos/cranelift/src/capstd_mod.rs`,
@@ -5220,19 +5337,26 @@ refuses — and neither plan claims the other's evidence.
    [`../suzuri/composer.md`](../suzuri/composer.md) enforces this invariant
    Lane B boundary across Tiers 0–3: host-only `ASurfaceControl` /
    `ANativeWindow` / Vulkan / Wayland handles (zero raw handles to `.avm` v3
-   cells), L10 Stage C host renderer (`l10_host.rs` + L9 TLV/Mode A ring
-   golden-pinned to `ipc.rs`, 16 tests), L12 host renderer (`l12_host.rs` 64 KiB
-   RGBA→`RenderImage` frame protocol, 5 tests), `EX6`
-   `profiles/sku/android_tier*.json` compile-time bounds, and planned `EX7d`
-   transitive `Grant { via }` + `allow_callbacks`. **CG3 resolved (2026-12-29):**
+   cells), L10 Stage C host renderers (`l10_cpu.rs`/`l10_host.rs` + L9 TLV/Mode A
+   ring golden-pinned to `ipc.rs`, 16 tests), L12 host renderers
+   (`l12_cpu.rs`/`l12_host.rs` 64 KiB RGBA→`RenderImage` / overlay-plane frame
+   protocol, 5 tests), live `/system/bin/sh` PTY behind `mode=pty` header tap,
+   slim Tier-0 APK (`app.suzuri.composer`, 22.7 MB, 36–38 MB PSS, API 33
+   `ASurfaceControl` overlay planes via Java `SurfaceView` anchor), `EX6`
+   `profiles/sku/android_tier*.json` compile-time bounds (CG1 4-SKU
+   `E6009`–`E6052` matrix verified), `EX7c` `verdict_class` surfaced in
+   `formal_seam.rs`, and implemented `EX7d` transitive `Grant { via }` +
+   `allow_callbacks`. **CG3 resolved (2026-12-29):**
    `scripts/egison-cell MultisetHead` completes in 79 s, and `lfi-verify`
    admits the 33-function aarch64 `.avm` cell (`functions=33 imports=8
    relocations=141 bti=on`). The >37-minute stall came from over-tainting:
    non-link `ret` edges fanned into every landing pad and entry.
    `safestos/pkg/avm-exec/src/verify.rs` now classifies call/return edges.
-9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX6` shipped, `EX7`–`EX8` planned), & L3/L5/L6 invariants:**
+9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX8` implemented), [`plan_js.md`](plan_js.md), & L3/L5/L6 invariants:**
    - **L3/L5 Non-Elision Invariant:** Neither `TRL-U` / Liquid bounds proofs (`extended.md` Phase 2 adaptation) nor `--egison-specialize` (`PLAN_egison.md` E6) may **ever** strip `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (**L3**) or bypass `audit_sandbox_addresses` (`LFI-5001`, **L5**) on untrusted or hosted cells, because speculative execution bypasses software-only proof obligations.
    - **L6 bump-arena survival for Egison cells (`PLAN_egison.md` E5/E7):** Because L6 treats `au_free` as a no-op (`LFI-6001` on exhaustion), iterative Egison matchers and certified rewriters packaged as `.avm` v3 cells MUST reuse cursors via borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` rather than allocating per scan. All 8 generated rule modules already pass `HardwareBoundsGate` (`UL4b`) in both default and `--egison-specialize` modes.
+   - **`EX7`–`EX8` admission & guaranteed TCO (`extended.md §2.8b`):** Implemented `EX7d` enforces root-only transitive `[grants] delegation` chains and `allow_callbacks` allowlists alongside `LFI-4001` / Cedar `Call:<symbol>`; implemented `EX8d` per-module `.avm` v3 reuse never skips `lfi-verify` (`LFI-4003`), `load_with_bti` (`LFI-4002`), ML-DSA-65, or `LratBvCheck`. `safestos/cranelift/src/cps.rs` (`emit_return_call`, `self_tail_target`) guarantees tail calls with zero implicit drop glue because `LinearityCheck.ml` and `AbstractionPass.ml` close all borrows before tail jumps (contrasting with `` `../blood/` ``'s affine drop glue and `provide` LIFO teardown).
+   - **Out-of-process JS/TS Δ-Net frontend ([`plan_js.md`](plan_js.md)):** `crates/dnx-js` (pure JS/TS → `dnx` Δ-Net with explicit `dnx.effect` boundary) runs strictly out-of-process and is never linked into `safestos/*`; any JS/TS-derived compute entering AustralVM runtime goes through verified `.avm` v3 cells.
    - **Witness-producing reflection (`EX3`) & read-only references (`` `../rattle/` ``, `` `../blood/` ``, `` `../Vx/` ``):** Cranelift JIT fast paths only synthesize concrete certificates verified independently by a small trusted kernel (`LratBvCheck.ml`, `GramDecide.ml`, `mm0-c`), never injecting unverified JIT booleans as SMT axioms; Why3 and any optional `ANTT_CORE_BIN` stay strictly out-of-process; `` `../rattle/x86-model/` `` serves strictly as a read-only reference for executable ISA differential testing alongside `scripts/lfi-aarch64-crosscheck`, and `` `../blood/` `` / `` `../Vx/` `` are read-only architectural references only.
 
 ---

@@ -602,3 +602,44 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   arguments (`f(...xs)`), nested/array/expression `delete`, labels and object
   getters/setters are refused or unsupported;
   `if`/`switch` statements as script completions return the shared null value.
+
+## 7. Cross-Plan Compatibility & Architecture Alignment (2026-12-29)
+
+1. **Single shared Δ-Net engine ([`PLAN_avm_pkg.md`](PLAN_avm_pkg.md) `§12` & [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md) `UL7b`):**
+   `crates/dnx-js` emits `dnx_ast::Ast` into `dnx-elab` → `dnx-core` → `dnx-read`
+   (never duplicating a custom interaction-net reducer inside `australVM`),
+   complementing `../unfer/logos` CoreIR/DeltaNet + `dnx-verify`
+   (`PLAN_avm_pkg.md §12 M1–M3` **CLOSED / FROZEN**, `M4` built at 227 selftest
+   rows). *(Verified 2026-12-30: `crates/dnx-js` — `oxc_* 0.56` +
+   `dnx-{ast,core,elab,lang,prim,read}`, `src/{ir,lower,backend,runtime,lib}.rs`,
+   52 tests in `tests/lower.rs`, and the `dnx js` CLI in
+   `crates/dnx/src/main.rs` — is present on `` `../dnx/` `` `main` at
+   `caea10d` (fast-forward merged from `origin/feat/dnx-verify`).)*
+   The measured `dnx-core` cyclic-`Fix` / LO path-depth (>384) and mutating-branch
+   limits recorded in §6 remain active engine boundaries.
+2. **WASM/WASI-analogous `cap-std` split & isolation boundary ([`PLAN_umbrella_production.md`](PLAN_umbrella_production.md) & [`plan_lfi.md`](plan_lfi.md)):**
+   `dnx-js` runs out-of-process inside the `dnx` CLI/evaluator and is **never
+   linked** into `safestos/cranelift`, `safestos/adapter-rt` (`U10b`), or
+   `safestos/pkg`. Its `dnx.effect` (`Ast::Perform`) boundary mirrors AustralVM's
+   explicit capability discipline; any JS/TS-derived compute deployed into
+   AustralVM runtime enters strictly as verified `.avm` **v3** cells
+   (`lfi-verify` `LFI-4003` + `load_with_bti` `LFI-4002` + L3/L5 Non-Elision +
+   `EX7d` root-only transitive `Grant { via }` & `allow_callbacks`) calling host
+   `cap-std` verbs (`scripts/capstd-probe`). `U31`/`U32` remain descoped and all
+   Bend-language plans remain paused.
+3. **Linearity, guaranteed TCO, & verification ([`extended.md`](extended.md) `EX1`–`EX8` & read-only `` `../blood/` ``, `` `../rattle/` ``, `` `../Vx/` ``):**
+   `dnx-js` enforces explicit `Era`/`Rep` linearity wrappers and refuses shared
+   mutable aliasing (`LowerError::ImpureMutation`), while `dnx-core`'s cyclic
+   `Fix` still hits LO path-depth / mutating-branch limits. By contrast,
+   `australVM` achieves guaranteed TCO (`safestos/cranelift/src/cps.rs`
+   `emit_return_call` + `self_tail_target`) via strict linear types + closed
+   lexical borrow regions with zero implicit drop glue ([`extended.md`](extended.md)
+   `§2.8b`), alongside `EX6` hardware bounds and implemented `EX7`–`EX8`
+   hardening and incremental compilation. `` `../blood/` ``, `` `../rattle/` ``,
+   and `` `../Vx/` `` stay strictly read-only architectural references.
+4. **Symbolic rewriting & Android host separation ([`PLAN_egison.md`](PLAN_egison.md), [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md), & [`../suzuri/composer.md`](../suzuri/composer.md)):**
+   `dnx-js` never duplicates [`PLAN_egison.md`](PLAN_egison.md)'s native Austral
+   Egison matcher/rewriter (`E0`–`E7`/`EX4b`) and is **never linked** into
+   Suzuri's Android APKs (`app.suzuri` / `app.suzuri.composer`, preserving
+   zero-blob `G8`, zero Typst `G11`, **N8** zero solver linkage, and the
+   36–38 MB Tier-0 PSS envelope).
