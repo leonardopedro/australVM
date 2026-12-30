@@ -1,13 +1,13 @@
 # Adapted Verification, Proof-Caching & Cross-Plan Roadmap (`extended.md`)
 
-**Status (2026-12-25): `EX1`–`EX8` implemented (`EX1b`, `EX2b`, `EX4b`, `EX5b`, `EX6a`/`EX6b` core, `EX7a`–`EX7d`, and `EX8a`–`EX8e` landed; `CpsLoopLoweringTest.exe` 106/106 OK, `IncCacheTest.exe` 7/7 OK, `test-programs/test_runner.py` 13/13 OK).**
+**Status (2026-12-29): `EX1`–`EX8` implemented (`EX1b`, `EX2b`, `EX4b`, `EX5b`, `EX6a`/`EX6b` core, `EX7a`–`EX7d`, and `EX8a`–`EX8e` landed; `CpsLoopLoweringTest.exe` 106/106 OK, `IncCacheTest.exe` 7/7 OK, `test-programs/test_runner.py` 13/13 OK).**
 
 This document adapts the original, out-of-context six-phase verification draft
 into a grounded, mutually compatible architecture for `australVM`, `../unfer`,
 and `../timepiece`. It aligns directly with
 [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md),
 [`PLAN_avm_pkg.md`](PLAN_avm_pkg.md), [`plan_lfi.md`](plan_lfi.md),
-[`PLAN_egison.md`](PLAN_egison.md),
+[`PLAN_egison.md`](PLAN_egison.md), [`plan_js.md`](plan_js.md),
 [`PLAN_liquid_types.md`](PLAN_liquid_types.md),
 [`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md),
 [`../suzuri/PLAN_termux_avm_pkg.md`](../suzuri/PLAN_termux_avm_pkg.md),
@@ -17,7 +17,7 @@ uses `` `../rattle/` `` (`3237c1496`, Apache-2.0, Copyright 2026 Anthropic PBC),
 (`efcefabd`, MIT) strictly as **read-only architectural references**, and
 leaves all Bend-language plans paused and untouched.
 
-| Packet | Status (2026-12-25) | Shipped Artifacts | Verified Controls / Observed Gaps | Follow-Up |
+| Packet | Status (2026-12-29) | Shipped Artifacts | Verified Controls / Observed Gaps | Follow-Up |
 | :--- | :--- | :--- | :--- | :--- |
 | **`EX1`** | **Implemented (`EX1b` done)** | `lib/liquid/LiquidWhy3.ml` (`AUSTRAL_LIQUID_CACHE`, `schema=liquid.decl-cache/2`, SHA-256 via `Digestif`), [`scripts/check-liquid-cache`](scripts/check-liquid-cache) | `check-liquid-cache` passed 2026-12-20 (1 hit unchanged; 7 prover calls across contract, `Liquid_Profile`, `trusted_edges.json`, `why3` version, `WHY3_CONFIG`, and `certified_rewrites.egison`); wired in `scripts/verify-invariants` | Superseded by **`EX7a`** (`schema=liquid.decl-cache/3` framed/tagged keys + env-drift gate) and **`EX8b`** (`Liquid` facet in unified incremental cache) |
 | **`EX2`** | **Implemented (`EX2b` done)** | `lib/liquid/LiquidWhy3.ml` (`write_verdict_axioms`, `write_hardware_ledger`), [`scripts/check-trusted-edges`](scripts/check-trusted-edges) (`ledger`), Suzuri `mathed_code_tree/src/formal_seam.rs` | Relied-on edges only; `origin=proved` only on `Proved _`; hardware-gate ledger for contract-free modules; real `prover_version` in `liquid.ok`; Suzuri `formal_seam` (8 tests) + `markdown_live_preview` (2 tests) passed 2026-12-20 | Extended by **`EX7c`** (`Proved`/`Bounded`/`Relaxed`/`Unknown` ledger status taxonomy) |
@@ -30,7 +30,7 @@ leaves all Bend-language plans paused and untouched.
 
 ---
 
-## 1. Unified Cross-Plan Architecture (2026-12-25)
+## 1. Unified Cross-Plan Architecture (2026-12-29)
 
 1. **No general umbrella compiler (`U31`/`U32` descoped); WASM/WASI three-lane Rust+`cap-std` architecture:**
    Because [`scripts/capstd-probe`](scripts/capstd-probe) measured (2026-12-08)
@@ -57,7 +57,7 @@ leaves all Bend-language plans paused and untouched.
      `dnx-verify`; `M1–M3` `CLOSED / FROZEN`, `M4` built at 227 selftest rows)
      lowers pure Rust directly into Austral CPS, inheriting
      `lib/Totality.ml` `fold` totality and LFI natively.
-2. **Shipped baselines & hard stops across all seven active plans:**
+2. **Shipped baselines & hard stops across all eight active plans:**
    - [`PLAN_umbrella_production.md`](PLAN_umbrella_production.md): `U00`–`U25`
      `frontend::Hardening` + `umbrella/src/cache.rs`
      (`SCHEMA = "umbrella.frontend-cache/2"`), `U27` local `aarch64` lanes and
@@ -88,20 +88,33 @@ leaves all Bend-language plans paused and untouched.
      `.verdict.axioms` resolution landed; Sprint 2 (`termux2avm` + `$ORIGIN`
      native `app.suzuri` Tier 0–1) is the open `G1`/`G2`/`G7` blocker.
    - [`../suzuri/composer.md`](../suzuri/composer.md):
-     Tier 0–3 capability-adaptive Composer baseline partly landed (C0–C5):
+     Tier 0–3 capability-adaptive Composer baseline (updated 2026-12-29):
      four SKU profiles `profiles/sku/android_tier{0,1,2}_*.json` +
-     `desktop_tier3_full.json` schema-tested against `EX6`,
-     `crates/suzuri_composer/` (`tier0-hwc` HWC/tile policy, 15 tests), L10
-     Stage C `l10_host.rs` + L9 TLV/Mode A ring (16 tests), L12 `l12_host.rs`
-     (5 tests), `formal_seam.rs` `ProfileProvenance` (10 tests), LRU caches +
-     `onTrimMemory`, `ComposerHelmPanel`, and `MarkerSliceCap` +
-     `MarkerApprovalRouter`. **CG3 resolved (2026-12-29):** `scripts/egison-cell
-     MultisetHead` now completes in 79 s (compile, guard-count, JIT, `.avm`
-     cell build, LFI admission and `cps_worker --image` returning `x0=217`).
-     The old >37-minute `lfi-verify` stall was over-tainting: non-link `ret`
-     edges fanned into every landing pad and entry. `safestos/pkg/avm-exec/src/verify.rs`
-     now classifies call/return edges; `lfi-verify` admits the 33-function
-     aarch64 cell (`functions=33 imports=8 relocations=141 bti=on`).
+     `desktop_tier3_full.json` verified against `EX6` (CG1 4-SKU `E6009`–`E6052`
+     refusal matrix, `formal_seam.rs` 13 tests including `EX7c` `verdict_class`),
+     slim Tier-0 APK (`app.suzuri.composer`, 22.7 MB, zero-blob 6-entry archive,
+     `TOTAL PSS: 36,197–38,322 KB`, real API 33 `ASurfaceControl` overlay planes
+     via Java `SurfaceView` anchor, live `/system/bin/sh` PTY, `suzuri_composer`
+     139–140 tests), L10 Stage C `l10_cpu.rs`/`l10_host.rs` + L12 `l12_cpu.rs`/`l12_host.rs`
+     (shared `host_protocol`), LRU caches + `onTrimMemory`, `ComposerHelmPanel`,
+     and `MarkerSliceCap` + `MarkerApprovalRouter`. **CG3 resolved (2026-12-29):**
+     `scripts/egison-cell MultisetHead` now completes in 79 s (compile,
+     guard-count, JIT, `.avm` cell build, LFI admission and `cps_worker --image`
+     returning `x0=217`). The old >37-minute `lfi-verify` stall was
+     over-tainting: non-link `ret` edges fanned into every landing pad and
+     entry. `safestos/pkg/avm-exec/src/verify.rs` now classifies call/return
+     edges; `lfi-verify` admits the 33-function aarch64 cell (`functions=33
+     imports=8 relocations=141 bti=on`).
+   - [`plan_js.md`](plan_js.md):
+     ECMAScript/TypeScript → `dnx_ast::Ast` → `dnx-elab` → `dnx-core` ΔK
+     interaction-net translator (`crates/dnx-js`): pure subset with explicit
+     `Era`/`Rep` linearity wrappers, `dnx.effect` (`Ast::Perform`) boundary,
+     refusal of shared mutable aliasing (`LowerError::ImpureMutation`), and
+     documented `dnx-core` cyclic-`Fix` / LO path-depth (>384) limits. Runs
+     out-of-process with zero linkage into `safestos/*` or Suzuri. *(Verified
+     2026-12-30: present on `` `../dnx/` `` `main` at `caea10d` (merged from
+     `origin/feat/dnx-verify`) — `crates/dnx-js` with `oxc_* 0.56`, 52 tests in
+     `tests/lower.rs`, and `dnx js` CLI.)*
 
 ---
 
@@ -285,9 +298,49 @@ filtered critically rather than copied wholesale:
   (`LFI-4002`), Cedar `Execute`/`Call:<symbol>`, or `LratBvCheck`; never share
   untrusted checkout caches or incrementally patched dev binaries.
 
+#### 2.8b TCO, Implicit Drop Glue, Lexical Borrow Regions, & Proof-Certificate Audit (Fact-Checking External `anomalyco/blood` Comparison)
+
+Verified directly against `australVM` and `` `../blood/` `` (`efcefabd`) on
+2026-12-29:
+
+- **`australVM` guaranteed TCO (shipped):** `safestos/cranelift/src/cps.rs`
+  (`emit_return_call`, `self_tail_target` / `restart_block` + L2 fuel metering)
+  achieves guaranteed tail jumps and bounded stack/arena use (`EX6` `stack_max`,
+  L6 arena) because `lib/LinearityCheck.ml` enforces strict linear consumption
+  and `lib/AbstractionPass.ml` confines borrows to closed lexical regions —
+  leaving **zero implicit scope-exit drop glue** and **zero ambient teardown**
+  before a tail jump.
+- **Verified gap in `` `../blood/` `` (`efcefabd`):** Although Blood is
+  **Zero-RC** and already ships `linear struct`/`linear enum` (`?Discard`),
+  ordinary affine heap-owning types (`Vec`, `Box<T>`, `Map`, owned `str`) and
+  stateful `provide` layers (`` `../blood/docs/guide/effects.md` ``) run implicit
+  LIFO drops at scope exit, and `` `../blood/compiler/` `` currently emits **no
+  `musttail` or Wasm `return_call`** (`0` occurrences). Any frontend targeting
+  Austral CPS or guaranteed-TCO `.avm` v3 cells must therefore enforce explicit
+  consumption / drop hoisting and closed lexical borrow regions before tail jumps.
+- **Corrections to the external comparison note:**
+  1. *Zero-RC & existing static verifier:* `` `../blood/` `` (`efcefabd`) uses
+     **Zero-RC** ownership (not retain/RC drop-glue), already has
+     `linear struct`/`linear enum` + `view T`/`mut` borrow checking
+     (`compiler/own/`), and already ships a static BIR certificate-checking
+     verifier (`compiler/prove/README.md`: `VerifiedUnit`, abstract
+     interpretation, zero-search witness oracle) rather than relying solely on
+     runtime `requires`/`ensures`.
+  2. *Capabilities/effects are **not** "already aligned":* Blood's
+     `needs`/`provide` is scoped ambient effect injection with LIFO teardown,
+     which conflicts with Austral's explicit linear-capability value passing (no
+     ambient authority) and introduces scope-exit teardown that blocks TCO.
+  3. *AustralVM proof architecture:* AustralVM checks linearity statically in
+     `lib/LinearityCheck.ml`, hardware bounds via DIMACS/RUP-LRAT
+     (`lib/HardwareBoundsGate.ml` + `lib/LratBvCheck.ml`), and refinement VCs
+     via out-of-process Why3/Alt-Ergo + `U-SMK` `GramDecide.ml`, exporting
+     refinement/bridge ledgers (`refinement_ledger.mm0`,
+     `kopperman_mehler.{mm0,mm1}`) to `mm0-rs`/`mm0-c` (not per-call MM0
+     linearity proofs).
+
 ---
 
-## 3. Present Implementation Ledger (`EX1`–`EX6`) & Planned Packets (`EX7`–`EX8`)
+## 3. Present Implementation Ledger (`EX1`–`EX8`)
 
 ### `EX1` — Opaque Per-Obligation Proof Cache (`EX1b` done)
 - **Artifacts:** `lib/liquid/LiquidWhy3.ml` (`AUSTRAL_LIQUID_CACHE`, `schema=liquid.decl-cache/2`), [`scripts/check-liquid-cache`](scripts/check-liquid-cache).
@@ -347,15 +400,15 @@ filtered critically rather than copied wholesale:
 
 ### `EX8` — Incremental Compilation Pipeline (Adapted from `` `../blood/` ``, **Implemented**)
 
-Today's `australVM` compiler only caches individual Why3 goals (`EX1`) and
+Prior to `EX8`, `australVM` only cached individual Why3 goals (`EX1`) and
 whole-bundle CPS artifacts (`umbrella/src/cache.rs`, invalidated whenever any
-single file changes). `Compiler.empty_compiler` rebuilds `Austral.Pervasive` and
-`Austral.Memory` (including `HardwareBoundsGate`) from source on every startup,
-and both `compile_multiple` and `cps_jit_swap_modules` re-lower and recompile
-every module from `empty_env` on a one-line edit. Austral's explicit
-`.aui`/`.aum` split, absence of ambient macros/`provide`, deterministic
-`CpsGen` serialization, and existing `avm-exec` `linker.rs` make phased
-incremental compilation cleanly tractable:
+single file changes), rebuilding `Austral.Pervasive` and `Austral.Memory`
+(including `HardwareBoundsGate`) from source in `Compiler.empty_compiler` and
+re-lowering every module from `empty_env` on a one-line edit in both
+`compile_multiple` and `cps_jit_swap_modules`. Austral's explicit `.aui`/`.aum`
+split, absence of ambient macros/`provide`, deterministic `CpsGen`
+serialization, and existing `avm-exec` `linker.rs` make phased incremental
+compilation cleanly tractable; `EX8a`–`EX8e` are now implemented as follows:
 
 1. **`EX8a` — Prebuilt `Pervasive` + `Memory` Prelude Snapshot & `StageId`:**
    - *Files:* `lib/Compiler.ml` (`empty_compiler`, `cps_jit_swap_modules`), new `lib/StageId.ml` & `lib/IncrementalCache.ml`, `lib/CliParser.ml` (`AUSTRAL_STD_STORE`).

@@ -5178,7 +5178,7 @@ refuses — and neither plan claims the other's evidence.
 
 ---
 
-## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md`, `../suzuri/PLAN_termux_avm_pkg.md` & `../suzuri/composer.md`)
+## 2c. Cross-plan compatibility (`PLAN_umbrella_production.md`, `PLAN_avm_pkg.md`, `PLAN_gpu_kernels.md`, `plan_js.md`, `../suzuri/PLAN_termux_avm_pkg.md` & `../suzuri/composer.md`)
 
 1. **WASM-analogous Rust+`cap-std` linking through AustralVM (reconciled with `scripts/capstd-probe`):**
    - **Host / `trusted-native` lane:** `cap-std` (`safestos/cranelift/src/capstd_mod.rs`,
@@ -5310,19 +5310,26 @@ refuses — and neither plan claims the other's evidence.
    [`../suzuri/composer.md`](../suzuri/composer.md) enforces this invariant
    Lane B boundary across Tiers 0–3: host-only `ASurfaceControl` /
    `ANativeWindow` / Vulkan / Wayland handles (zero raw handles to `.avm` v3
-   cells), L10 Stage C host renderer (`l10_host.rs` + L9 TLV/Mode A ring
-   golden-pinned to `ipc.rs`, 16 tests), L12 host renderer (`l12_host.rs` 64 KiB
-   RGBA→`RenderImage` frame protocol, 5 tests), `EX6`
-   `profiles/sku/android_tier*.json` compile-time bounds, and planned `EX7d`
-   transitive `Grant { via }` + `allow_callbacks`. **CG3 resolved (2026-12-29):**
+   cells), L10 Stage C host renderers (`l10_cpu.rs`/`l10_host.rs` + L9 TLV/Mode A
+   ring golden-pinned to `ipc.rs`, 16 tests), L12 host renderers
+   (`l12_cpu.rs`/`l12_host.rs` 64 KiB RGBA→`RenderImage` / overlay-plane frame
+   protocol, 5 tests), live `/system/bin/sh` PTY behind `mode=pty` header tap,
+   slim Tier-0 APK (`app.suzuri.composer`, 22.7 MB, 36–38 MB PSS, API 33
+   `ASurfaceControl` overlay planes via Java `SurfaceView` anchor), `EX6`
+   `profiles/sku/android_tier*.json` compile-time bounds (CG1 4-SKU
+   `E6009`–`E6052` matrix verified), `EX7c` `verdict_class` surfaced in
+   `formal_seam.rs`, and implemented `EX7d` transitive `Grant { via }` +
+   `allow_callbacks`. **CG3 resolved (2026-12-29):**
    `scripts/egison-cell MultisetHead` completes in 79 s, and `lfi-verify`
    admits the 33-function aarch64 `.avm` cell (`functions=33 imports=8
    relocations=141 bti=on`). The >37-minute stall came from over-tainting:
    non-link `ret` edges fanned into every landing pad and entry.
    `safestos/pkg/avm-exec/src/verify.rs` now classifies call/return edges.
-9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX6` shipped, `EX7`–`EX8` planned), & L3/L5/L6 invariants:**
+9. **Ultrafinitist Liquid compiler ([`../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md`](../unfer/PLAN_ULTRAFINITIST_LIQUID_COMPILER.md)), [`PLAN_egison.md`](PLAN_egison.md), [`extended.md`](extended.md) (`EX1`–`EX8` implemented), [`plan_js.md`](plan_js.md), & L3/L5/L6 invariants:**
    - **L3/L5 Non-Elision Invariant:** Neither `TRL-U` / Liquid bounds proofs (`extended.md` Phase 2 adaptation) nor `--egison-specialize` (`PLAN_egison.md` E6) may **ever** strip `--lfi-sandbox` `__sandbox_load`/`__sandbox_store` + `select_spectre_guard`/`csdb` (**L3**) or bypass `audit_sandbox_addresses` (`LFI-5001`, **L5**) on untrusted or hosted cells, because speculative execution bypasses software-only proof obligations.
    - **L6 bump-arena survival for Egison cells (`PLAN_egison.md` E5/E7):** Because L6 treats `au_free` as a no-op (`LFI-6001` on exhaustion), iterative Egison matchers and certified rewriters packaged as `.avm` v3 cells MUST reuse cursors via borrow-threaded `rewind(cursor: &![Cursor, R], count, strategy)` rather than allocating per scan. All 8 generated rule modules already pass `HardwareBoundsGate` (`UL4b`) in both default and `--egison-specialize` modes.
+   - **`EX7`–`EX8` admission & guaranteed TCO (`extended.md §2.8b`):** Implemented `EX7d` enforces root-only transitive `[grants] delegation` chains and `allow_callbacks` allowlists alongside `LFI-4001` / Cedar `Call:<symbol>`; implemented `EX8d` per-module `.avm` v3 reuse never skips `lfi-verify` (`LFI-4003`), `load_with_bti` (`LFI-4002`), ML-DSA-65, or `LratBvCheck`. `safestos/cranelift/src/cps.rs` (`emit_return_call`, `self_tail_target`) guarantees tail calls with zero implicit drop glue because `LinearityCheck.ml` and `AbstractionPass.ml` close all borrows before tail jumps (contrasting with `` `../blood/` ``'s affine drop glue and `provide` LIFO teardown).
+   - **Out-of-process JS/TS Δ-Net frontend ([`plan_js.md`](plan_js.md)):** `crates/dnx-js` (pure JS/TS → `dnx` Δ-Net with explicit `dnx.effect` boundary) runs strictly out-of-process and is never linked into `safestos/*`; any JS/TS-derived compute entering AustralVM runtime goes through verified `.avm` v3 cells.
    - **Witness-producing reflection (`EX3`) & read-only references (`` `../rattle/` ``, `` `../blood/` ``, `` `../Vx/` ``):** Cranelift JIT fast paths only synthesize concrete certificates verified independently by a small trusted kernel (`LratBvCheck.ml`, `GramDecide.ml`, `mm0-c`), never injecting unverified JIT booleans as SMT axioms; Why3 and any optional `ANTT_CORE_BIN` stay strictly out-of-process; `` `../rattle/x86-model/` `` serves strictly as a read-only reference for executable ISA differential testing alongside `scripts/lfi-aarch64-crosscheck`, and `` `../blood/` `` / `` `../Vx/` `` are read-only architectural references only.
 
 ---
