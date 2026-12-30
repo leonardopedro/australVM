@@ -242,7 +242,11 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
   branch merge that calls a join lambda inside a recursive loop (for example a
   loop body with an `if` that mutates loop state, or a `switch` that mutates
   loop state) also hangs; the same merge outside a loop or a loop without a
-  mutating branch works. Sequential or nested `fix` loops that actually recurse
+  mutating branch works. Measured 2026-12-30: replacing the `if` join lambda
+  with a state record (one recursive call after the branch) still hangs, and
+  inlining the join lambda into both branches still hits LO path depth, so the
+  trigger is a branch (or nested `Fix`) inside a recursive `Fix` body, not only
+  duplicate call sites. Sequential or nested `fix` loops that actually recurse
   also hang in the engine (measured with plain Nix `fix` terms: two sequential
   loops, `[1 2 3]` `map`/`length` prelude recursion); nested loops currently
   lower to valid AST but do not evaluate on this engine. Any loop with an `if`
@@ -612,7 +616,7 @@ pipeline: oxc → typed JS IR (`CoreExpr`) → `dnx_ast::Ast<NixPrimVal, NixPrim
    (`PLAN_avm_pkg.md §12 M1–M3` **CLOSED / FROZEN**, `M4` built at 227 selftest
    rows). *(Verified 2026-12-30: `crates/dnx-js` — `oxc_* 0.56` +
    `dnx-{ast,core,elab,lang,prim,read}`, `src/{ir,lower,backend,runtime,lib}.rs`,
-   52 tests in `tests/lower.rs`, and the `dnx js` CLI in
+   52 tests in `tests/lower.rs` (measured 2026-12-30), and the `dnx js` CLI in
    `crates/dnx/src/main.rs` — is present on `` `../dnx/` `` `main` at
    `caea10d` (fast-forward merged from `origin/feat/dnx-verify`).)*
    The measured `dnx-core` cyclic-`Fix` / LO path-depth (>384) and mutating-branch
