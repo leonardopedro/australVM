@@ -438,6 +438,22 @@ device), and reconciled with
     GPU-grant pins while the transport and budget pins beside them stay
     `[pass]`. Each gate run reports 8 explained gaps (the 5 from the full-env
     run plus W9.1/lean and the LLVM-record rows the `default` shell lacks).
+  - **EX5 probes closed on this host (2026-12-30):** `../rattle` was cloned
+    and both optional probes built: `x86-run` via `lake build` in
+    `x86-model/x86-run` (1052 jobs, Lean `v4.33.1` from elan) and `antt` via
+    `cargo build --release --bin antt` (nightly-2026-08-15, 17m44s). The
+    payloads live in `target/x86-diff/`: `fixture` is a 228-byte static ELF
+    printing `x0=42` (built with `as`/`objcopy` from
+    `x86-user/examples/hello.S` with the text replaced) and `cell.json` is the
+    `render_image` document with `text="b82a000000c3"` (mov eax,42; ret),
+    `base="0x10000000"`, `symbols.main` at that base, `bti=false`,
+    `providers=[]`. `scripts/check-lfi-x86-diff` reports
+    `[ok] … agree (x0=42, status 0)` when `X86_MODEL_FIXTURE` and
+    `X86_MODEL_CELL` point at them; `scripts/check-ultrafinitist-usmk` reports
+    `[ok]` for the replay and the ANTT probe (`antt 0.0.0`, output sha256
+    `94877c48…`). Full gate `target/vi-rerun12.log`: 362 passed, 2 explained
+    gaps, 0 failed (the remaining gaps are W5, PC09 and the AArch64 BTI
+    self-check).
   - **L7 (staging built 2026-12-07; executor built 2026-12-08):** linking
     Rust+`cap-std` + Austral `.avm` cells into `cps_worker` + `avm-exec`
     `linker.rs`. The linker and provider admission are built and tested in

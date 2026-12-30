@@ -557,10 +557,10 @@ shell, so the `nix-shell -p python3 --run …` wrapper is part of each command:
   `verify-invariants` runs it and pins the refutation as `[pass]`.
 - `scripts/mm0-comparator` — W3's held-out statements. Both modes take
   `--approved-root DIR`, and `approve --dry-run` prints what would be approved
-  and writes nothing: the flow for an unapproved artifact (`distributed_trace`
-  today) is *approve into a scratch root, `check` against it, read the
-  statements, then let the owner commit
-  `mm0/approved/<artifact>.stmts`*. `isa`'s emitter is registered
+  and writes nothing: the flow for an unapproved artifact is *approve into a
+  scratch root, `check` against it, read the statements, then let the owner
+  commit `mm0/approved/<artifact>.stmts`* (`distributed_trace` was approved on
+  2026-12-30; no §W3 row is pending now). `isa`'s emitter is registered
   (`scripts/isa-encdec`), so its approval is anchored to a current artifact; the
   hand-written specifications have no emitter and the comparator says so.
 - `mm0/store_projection.mm0` — the claims that *survive* that refutation, for
@@ -1204,8 +1204,8 @@ nix-shell -p python3 --run "python3 scripts/check-links"
 ```
 
 Unapproved artifacts are `[gap] W3: <artifact> has no approved statements` lines
-(`distributed_trace` is the one pending row today, so both the `w3-pending:` and
-`w3-approved:` lines print).
+(none today: `distributed_trace` was approved on 2026-12-30, so the `w3-pending:`
+is empty and only the `w3-approved:` line prints).
 The gate prints two measured-size lines: `w3-pending:` (what each unapproved
 artifact would hold out) and `w3-approved:` (what each approved one holds now, so
 a shrunk artifact is visible even though its statement diff is the enforcement).
