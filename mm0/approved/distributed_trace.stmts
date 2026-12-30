@@ -1,0 +1,64 @@
+-- mm0-comparator v1 — approved statements for distributed_trace
+--
+-- Written by `scripts/mm0-comparator approve` and copied into a commit
+-- that touches only mm0/approved/: the diff is the human decision.
+-- `scripts/mm0-comparator check` refuses any statement, closure or
+-- theory mismatch against this file.
+-- artifact: distributed_trace
+-- theory: docs/distributed.mm0 sha256:9fe8030eaafb51895413ca8ccfa44f9d9659e4865a279f8e97fa32c9dfda56d4
+-- closure-sha256: 90ff63051722fcfc2edcaf289fc29301bed28370f7fd849979ba698de755e414
+-- theory-sha256: fa8d2586ecb1d650ece8d2881b646a423cddeb0eeb09b973b1717839912a6aa1
+-- statements-sha256: e8fb549b9b78a05a0ff25cc1f14489c226684eeaee6b0cbfbe24ad1ef7517ee5
+
+provable sort Prop;
+sort nat;
+sort St;
+sort Ev;
+sort L;
+delimiter $ ( ) $;
+term st_idle: St;
+term st_pending (request: nat) (digest: nat) (epoch: nat): St;
+term st_durable (request: nat) (digest: nat) (epoch: nat): St;
+term st_applied (request: nat) (digest: nat) (epoch: nat): St;
+term st_rejected (request: nat) (digest: nat) (epoch: nat): St;
+term e_open (request: nat) (digest: nat) (epoch: nat): Ev;
+term e_submit: Ev;
+term e_persist: Ev;
+term e_accept (request: nat) (digest: nat) (epoch: nat): Ev;
+term e_reject (request: nat) (digest: nat) (epoch: nat): Ev;
+term e_release: Ev;
+term trans (s: St) (e: Ev) (s2: St): Prop;
+axiom t_open (request digest epoch: nat):
+  $ trans st_idle (e_open request digest epoch) (st_pending request digest epoch) $;
+axiom t_submit (request digest epoch: nat):
+  $ trans (st_pending request digest epoch) e_submit (st_pending request digest epoch) $;
+axiom t_persist (request digest epoch: nat):
+  $ trans (st_pending request digest epoch) e_persist (st_durable request digest epoch) $;
+axiom t_accept (request digest epoch: nat):
+  $ trans (st_durable request digest epoch) (e_accept request digest epoch)
+      (st_applied request digest epoch) $;
+axiom t_reject (request digest epoch: nat):
+  $ trans (st_durable request digest epoch) (e_reject request digest epoch)
+      (st_rejected request digest epoch) $;
+axiom t_release_applied (request digest epoch: nat):
+  $ trans (st_applied request digest epoch) e_release st_idle $;
+axiom t_release_rejected (request digest epoch: nat):
+  $ trans (st_rejected request digest epoch) e_release st_idle $;
+term tl_nil: L;
+term tl_cons (e: Ev) (l: L): L;
+term run (l: L) (s: St) (s2: St): Prop;
+axiom run_nil (s: St): $ run tl_nil s s $;
+axiom run_cons (e: Ev) (l: L) (s: St) (s2: St) (s3: St):
+  $ trans s e s2 $ > $ run l s2 s3 $ > $ run (tl_cons e l) s s3 $;
+term l0: nat;
+prefix l0: $1$ prec max;
+term l1: nat;
+prefix l1: $7$ prec max;
+term l2: nat;
+prefix l2: $8$ prec max;
+term l3: nat;
+prefix l3: $11$ prec max;
+term l4: nat;
+prefix l4: $12$ prec max;
+def l5: L = $  (tl_cons (e_open 7 11 1) (tl_cons e_submit (tl_cons e_persist (tl_cons (e_accept 7 11 1) (tl_cons e_release (tl_cons (e_open 8 12 1) (tl_cons e_submit (tl_cons e_persist (tl_cons (e_reject 8 12 1) (tl_cons e_release tl_nil))))))))))  $;
+theorem l6: $ run l5 st_idle st_idle $;
