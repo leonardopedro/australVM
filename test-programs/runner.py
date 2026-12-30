@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -644,8 +645,34 @@ def _framed(label: str, value: str) -> str:
     return f"{len(label)}:{label}{len(data)}:{value}"
 
 
+_CC_IDENTITY: str | None = None
+
+
+def _cc_identity() -> str:
+    """Identity of the C compiler the runner executes, not just its name."""
+    global _CC_IDENTITY
+    if _CC_IDENTITY is not None:
+        return _CC_IDENTITY
+    path = shutil.which("gcc") or "<absent>"
+    version = ""
+    if path != "<absent>":
+        try:
+            done = subprocess.run(
+                [path, "--version"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+            )
+            lines = done.stdout.decode("utf-8", errors="replace").splitlines()
+            version = lines[0].strip() if lines else ""
+        except (OSError, subprocess.SubprocessError):
+            version = ""
+    _CC_IDENTITY = _framed("gcc", path) + _framed("gcc_version", version)
+    return _CC_IDENTITY
+
+
 def _stage_digest() -> str | None:
-    """Whole-image StageId: compiler executable + bridge + runner bytes."""
+    """Whole-image StageId: compiler executable + bridge + runner + C toolchain."""
     compiler = os.path.join(_ROOT, "austral")
     try:
         with open(compiler, "rb") as stream:
@@ -668,6 +695,7 @@ def _stage_digest() -> str | None:
                 break
     with open(os.path.abspath(__file__), "rb") as stream:
         h.update(_framed("runner", _sha256_bytes(stream.read())).encode("utf-8"))
+    h.update(_framed("cc", _cc_identity()).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -685,10 +713,12 @@ def _audited_env_digest() -> str:
         "AUSTRAL_CACHE_MAX_AGE_DAYS",
         "AUSTRAL_STD_STORE",
     }
+    audited_extra = {"PATH", "HOME", "XDG_CONFIG_HOME", "NETCERT"}
     items = sorted(
         (name, value)
         for name, value in os.environ.items()
-        if name.startswith(_ENV_PREFIXES) and name not in cache_controls
+        if (name.startswith(_ENV_PREFIXES) or name in audited_extra)
+        and name not in cache_controls
     )
     h = hashlib.sha256()
     for name, value in items:
@@ -697,46 +727,79 @@ def _audited_env_digest() -> str:
 
 
 def _cone_files(test: Test) -> list[str]:
-    """The transitive module-source cone of a fixture (same-dir imports)."""
+    """The transitive input cone of a fixture.
+
+    Includes every regular file in the fixture directory (sources, expected
+    output/stderr, metadata), module sources named by `cli.txt` (which often
+    live under `stdlib/` or `examples/`), and same-directory imports of any
+    module source in that set.
+    """
     directory = test.directory
-    if not os.path.isdir(directory):
-        return []
-    wanted: list[str] = list(module_sources(directory))
-    seen_names: set[str] = set()
-    ordered: list[str] = []
+    initial: set[str] = set()
+    if os.path.isdir(directory):
+        for name in sorted(os.listdir(directory)):
+            path = os.path.join(directory, name)
+            if os.path.isfile(path):
+                initial.add(os.path.abspath(path))
+    cli = test.cli
+    if cli is None:
+        cli_path = os.path.join(directory, "cli.txt")
+        if os.path.isfile(cli_path):
+            try:
+                with open(cli_path, "r", encoding="utf-8", errors="replace") as stream:
+                    cli = stream.read()
+            except OSError:
+                cli = None
+    if cli:
+        command = cli.replace("$DIR", directory).replace("$C_PATH", test.c_path)
+        excluded = {
+            os.path.abspath(test.c_path),
+            os.path.abspath(test.bin_path),
+        }
+        for token in re.split(r"\s+", command.strip()):
+            if not token:
+                continue
+            value = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+            for piece in value.split(","):
+                piece = piece.strip().strip("'\"")
+                if not piece or piece.startswith("-") or not piece.endswith(MODULE_SUFFIXES):
+                    continue
+                for base in (os.getcwd(), _ROOT):
+                    candidate = piece if os.path.isabs(piece) else os.path.join(base, piece)
+                    if os.path.isfile(candidate):
+                        absolute = os.path.abspath(candidate)
+                        if absolute not in excluded:
+                            initial.add(absolute)
+                        break
+    wanted = sorted(initial)
+    seen = set(wanted)
     index = 0
     while index < len(wanted):
-        name = wanted[index]
+        path = wanted[index]
         index += 1
-        if name in seen_names:
+        if not path.endswith(MODULE_SUFFIXES):
             continue
-        seen_names.add(name)
-        path = os.path.join(directory, name)
-        if not os.path.isfile(path):
-            continue
-        ordered.append(path)
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as stream:
                 text = stream.read()
         except OSError:
             continue
+        parent = os.path.dirname(path)
         for imported in re.findall(r"\bimport\s+([A-Za-z_][A-Za-z0-9_.]*)", text):
             short = imported.split(".")[-1]
             for suffix in (".aui", ".aum"):
-                candidate = short + suffix
-                candidate_path = os.path.join(directory, candidate)
-                if os.path.isfile(candidate_path) and candidate not in seen_names:
-                    wanted.append(candidate)
-    for extra in ("cli.txt", "test-meta.json", "pure.txt", "compile-only.txt"):
-        path = os.path.join(directory, extra)
-        if os.path.isfile(path):
-            ordered.append(path)
-    return ordered
+                candidate_path = os.path.abspath(os.path.join(parent, short + suffix))
+                if os.path.isfile(candidate_path) and candidate_path not in seen:
+                    seen.add(candidate_path)
+                    wanted.append(candidate_path)
+    return wanted
 
 
 def _module_cone_text(test: Test) -> str:
     chunks: list[str] = []
     for path in _cone_files(test):
+        if not path.endswith(MODULE_SUFFIXES):
+            continue
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as stream:
                 chunks.append(stream.read())
@@ -751,13 +814,14 @@ def _cone_digest(test: Test) -> str | None:
         return None
     h = hashlib.sha256()
     h.update(_framed("schema", TEST_CACHE_SCHEMA).encode("utf-8"))
+    base = os.path.abspath(test.directory)
     for path in sorted(files):
         try:
             with open(path, "rb") as stream:
                 data = stream.read()
         except OSError:
             return None
-        rel = os.path.relpath(path, test.directory)
+        rel = os.path.relpath(path, base)
         h.update(_framed("path", rel).encode("utf-8"))
         h.update(_framed("bytes", _sha256_bytes(data)).encode("utf-8"))
     return h.hexdigest()
@@ -787,13 +851,15 @@ def is_pure_test(test: Test) -> bool:
         return len(caps) == 0
     if os.path.isfile(os.path.join(test.directory, "pure.txt")):
         return True
+    # A CLI test invokes an external command; unless it declares purity with
+    # metadata, never infer purity from its source text.
+    if test.cli is not None:
+        return False
     if isinstance(test, TestSuccess) and test.compile_only:
         return True
     if isinstance(test, TestFailure):
         return True
     if isinstance(test, TestProgramFailure):
-        return False
-    if test.cli is not None:
         return False
     forbidden = re.compile(
         r"\b(print|printLn|readLine|RootCapability|surrenderRoot|argumentCount|"
@@ -867,6 +933,16 @@ def _test_cache_write(key: str, verdict: str) -> None:
         pass
 
 
+def _test_cache_delete(key: str) -> None:
+    path = _test_cache_path(key)
+    if path is None:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def select_tests_reaching(tests: list[Test], symbol: str) -> list[Test]:
     """Reaching-cone selection: tests whose transitive source cone contains symbol."""
     pattern = re.compile(r"\b" + re.escape(symbol) + r"\b")
@@ -896,6 +972,7 @@ def run_test(test: Test, replace_stderr: bool) -> TestResult | None:
                 fresh = run_test_inner(test, replace_stderr)
                 if isinstance(fresh, TestPass):
                     return fresh
+                _test_cache_delete(key)
                 return TestFail(
                     test=test,
                     austral_cmd=None,
@@ -904,8 +981,13 @@ def run_test(test: Test, replace_stderr: bool) -> TestResult | None:
                     outputs=[("CACHE KEY", key)],
                 )
         result: TestResult = run_test_inner(test, replace_stderr)
-        if key is not None and isinstance(result, TestPass):
-            _test_cache_write(key, "pass")
+        if key is not None:
+            if isinstance(result, TestPass):
+                _test_cache_write(key, "pass")
+            else:
+                # A stale pass entry must not survive a fresh failing run
+                # (notably under verify=dirty, which skips the lookup).
+                _test_cache_delete(key)
         return result
     except Exception as e:
         print(e)

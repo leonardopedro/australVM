@@ -863,17 +863,28 @@ fn self_tail_params() -> Vec<String> {
 }
 
 fn check_call_permission(caller: &str, module_name: &str, callee: &str) -> Result<(), String> {
-    if callee.starts_with("__") || callee.starts_with("au_") || caller == callee {
+    // EX7d: host capability verbs (`au_cap_*`/`rs_cap_*`) are never covered
+    // by the ordinary `au_*`/self exemption. They require the root grant or
+    // an explicit root-declared delegation chain.
+    let is_cap_verb = callee.starts_with("au_cap_") || callee.starts_with("rs_cap_");
+    if !is_cap_verb
+        && (callee.starts_with("__") || callee.starts_with("au_") || caller == callee)
+    {
         return Ok(());
     }
-    // Only kernel-boundary calls (`uk_*`/`uz_*` FFI) and tier-1 extern rust
-    // calls (`rs_*`, PLAN_valen §4) are gated against the manifest grant
-    // list. Internal Austral calls — intra- or cross-module (e.g. a library
-    // wrapper like `kernelModelCreateStr` calling back into the same compiled
-    // program) — are part of the module's own code, not kernel calls, and
-    // must never be denied here. The namespaces are independent grants: a
-    // manifest granting `uk_version` does not grant `rs_checksum`.
-    if !callee.starts_with("uk_") && !callee.starts_with("uz_") && !callee.starts_with("rs_") {
+    // Only kernel-boundary calls (`uk_*`/`uz_*` FFI), tier-1 extern rust
+    // calls (`rs_*`, PLAN_valen §4), and host capability verbs are gated
+    // against the manifest grant list. Internal Austral calls — intra- or
+    // cross-module (e.g. a library wrapper like `kernelModelCreateStr`
+    // calling back into the same compiled program) — are part of the
+    // module's own code, not kernel calls, and must never be denied here.
+    // The namespaces are independent grants: a manifest granting
+    // `uk_version` does not grant `rs_checksum`.
+    if !is_cap_verb
+        && !callee.starts_with("uk_")
+        && !callee.starts_with("uz_")
+        && !callee.starts_with("rs_")
+    {
         return Ok(());
     }
     // D08: if a host entered an instance context, that context is the authority:
@@ -3170,6 +3181,29 @@ mod a10_live_grant_tests {
         assert!(check_call_permission("run", "", "kernelModelCreateStr").is_ok());
         assert!(check_call_permission("run", "", "__slot_get").is_ok());
         assert!(check_call_permission("run", "au_alloc", "au_alloc").is_ok());
+
+        // EX7d: an `au_cap_*` host verb is not an ordinary `au_*` internal
+        // symbol. An ungranted host capability call must be denied, not
+        // accepted by the `au_` prefix exemption.
+        let cap_err = check_call_permission("run", "", "au_cap_read")
+            .expect_err("an ungranted host capability verb must be denied");
+        assert!(
+            cap_err.contains("UK-4001"),
+            "expected UK-4001 for au_cap_read, got: {cap_err}"
+        );
+        let cap_engine = auth::ManifestAuthEngine::from_toml_str(
+            "[module]\nname = \"a10_widget\"\n\n[grants]\nkernel = [\"au_cap_read\"]\n",
+        )
+        .expect("cap manifest parses");
+        auth::set_auth_engine(Box::new(cap_engine));
+        assert!(
+            check_call_permission("run", "", "au_cap_read").is_ok(),
+            "a root grant for au_cap_read must pass"
+        );
+        assert!(
+            check_call_permission("run", "", "au_cap_write").is_err(),
+            "a different host capability verb must stay denied"
+        );
 
         // PLAN_valen §4 Tier 1: the rs_ namespace is gated too, and its
         // grants are independent of the kernel namespace — a manifest that

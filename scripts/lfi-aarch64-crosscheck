@@ -813,7 +813,7 @@ disassemble() {
                 tracked = 1
             }
             # Older binutils spell `chkfeat x16` (FEAT_CHK) as `hint #0x28`.
-            if (m == "hint" && $(k + 1) == "#0x28") {
+            if (m == "hint" && t(k + 1) == "#0x28") {
                 delete copy["x16"]
                 tracked = 1
             }
@@ -859,7 +859,7 @@ disassemble() {
             }
 
         }
-        BEGIN { bad = 0; leaves = 0; n = 0; nlines = 0; unreadable = 0 }
+        BEGIN { bad = 0; leaves = 0; n = 0; nlines = 0; unreadable = 0; undecodable = 0 }
         { line[++nlines] = $0 }
         END {
             # --- parse: a dump line carrying `addr: word` is one instruction
@@ -870,12 +870,14 @@ disassemble() {
                         n++
                         for (q = 1; q <= nt; q++) tok[n, q] = f[q]
                         ntok[n] = nt; ko[n] = j + 2; mn[n] = f[j + 2]
+                        if (mn[n] == ".inst" || mn[n] == "<unknown>") undecodable = 1
                         a = f[j]; sub(/:$/, "", a); at[n] = hexval("0x" a)
                         break
                     }
                 }
             }
             if (n == 0) { print "unreadable"; exit 1 }
+            if (undecodable) { print "undecodable"; exit 0 }
             # --- control-flow edges: a `b` has only its taken edge, a
             # conditional branch has both, `br`/`blr`/`ret` end the path, and
             # every other word falls through.
@@ -938,6 +940,7 @@ disassemble() {
                 if (tbad) bad = 1
             }
             if (unreadable) { print "unreadable"; exit 1 }
+            if (undecodable) { print "undecodable"; exit 0 }
             print (bad ? "forbidden" : (leaves ? "leaves" : "clean"))
         }
     '

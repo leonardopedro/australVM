@@ -352,7 +352,8 @@ let cached_facet ~(facet : facet) ~(key : string) ~(compute : unit -> string)
              (match load_entry ~schema ~key root with
               | Absent ->
                   let payload = compute () in
-                  write_entry ~schema ~key ~payload root;
+                  (try write_entry ~schema ~key ~payload root
+                   with _ -> ());
                   bump facet `Miss;
                   payload
               | Corrupt msg ->
@@ -360,12 +361,21 @@ let cached_facet ~(facet : facet) ~(key : string) ~(compute : unit -> string)
                     (Printf.sprintf "cache entry for %s is corrupt: %s"
                        (facet_name facet) msg))
               | Valid cached ->
-                  let fresh = compute () in
-                  if fresh <> cached then
+                  let fresh =
+                    try compute ()
+                    with exn ->
+                      (try Sys.remove (entry_path root key) with _ -> ());
+                      raise exn
+                  in
+                  if fresh <> cached then begin
+                    (* A failed full verification must not leave the stale
+                       entry in place: the next default run would reuse it. *)
+                    (try Sys.remove (entry_path root key) with _ -> ());
                     raise (Conflict
                       (Printf.sprintf
                          "cache verify=full: %s facet differs from cached entry (%s)"
-                         (facet_name facet) key));
+                         (facet_name facet) key))
+                  end;
                   bump facet `Hit;
                   cached)
          | Remember ->

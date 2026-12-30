@@ -559,6 +559,11 @@ let test_clean_room_verify_and_prune _ =
           ~outcome_path:(Filename.concat dir "o2") in
       assert_bool "verify=full refuses a stale facet with Conflict"
         (String.length r2 >= 9 && String.sub r2 0 9 = "conflict:");
+      assert_bool "verify=full removes the stale entry after a Conflict"
+        (not (Sys.file_exists (IncrementalCache.entry_path root key)));
+      let r2b = run_child ~verify:"remember"
+          ~outcome_path:(Filename.concat dir "o2b") in
+      assert_equal "ok:fresh" r2b ~msg:"a later remember run recomputes, not reuses";
       (* Corrupt entry under full also conflicts. *)
       write_file_text (IncrementalCache.entry_path root key) "not-a-cache-entry";
       let r3 = run_child ~verify:"full"

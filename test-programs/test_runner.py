@@ -244,6 +244,51 @@ class TestVerdictCacheTest(unittest.TestCase):
                 key3 = runner._test_cache_key(test)
                 self.assertNotEqual(key2, key3)
 
+    def test_expected_files_and_external_cli_sources_invalidate_the_key(self) -> None:
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = os.path.join(scratch, "fixture")
+            os.makedirs(fixture)
+            test = self._pure_fixture(fixture)
+            _write(fixture, "program-stdout.txt", "1\n")
+            with self._with_cache_env(scratch):
+                key1 = runner._test_cache_key(test)
+                self.assertIsNotNone(key1)
+                _write(fixture, "program-stdout.txt", "2\n")
+                key2 = runner._test_cache_key(test)
+                self.assertNotEqual(key1, key2, "expected output must be in the cone")
+
+                external = os.path.join(scratch, "Dep.aum")
+                _write(
+                    scratch,
+                    "Dep.aum",
+                    "module body Dep is\n"
+                    "    function helper(): Int64 is\n"
+                    "        return 1;\n"
+                    "    end;\n"
+                    "end module body.\n",
+                )
+                _write(fixture, "pure.txt", "pure\n")
+                cli_test = runner.TestSuccess(
+                    name="cli",
+                    suite_name="999-scratch",
+                    directory=fixture,
+                    cli="./austral compile " + external,
+                    expected_output=None,
+                )
+                key3 = runner._test_cache_key(cli_test)
+                self.assertIsNotNone(key3)
+                _write(
+                    scratch,
+                    "Dep.aum",
+                    "module body Dep is\n"
+                    "    function helper(): Int64 is\n"
+                    "        return 2;\n"
+                    "    end;\n"
+                    "end module body.\n",
+                )
+                key4 = runner._test_cache_key(cli_test)
+                self.assertNotEqual(key3, key4, "external CLI source must be in the cone")
+
     def test_impure_and_capability_tests_never_enter_cache(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             fixture = os.path.join(scratch, "fixture")
@@ -305,6 +350,25 @@ class TestVerdictCacheTest(unittest.TestCase):
                         result = runner.run_test(test, False)
                         self.assertIsInstance(result, runner.TestFail)
                         self.assertIn("Conflict", result.reason)
+                    # The stale entry must be gone so a later remember run
+                    # cannot reuse the failed pass.
+                    self.assertIsNone(runner._test_cache_read(key))
+                runner._test_cache_write(key, "pass")
+                with mock.patch.dict(os.environ, {"AUSTRAL_CACHE_VERIFY": "dirty"}):
+                    with mock.patch.object(
+                        runner,
+                        "run_test_inner",
+                        return_value=runner.TestFail(
+                            test=test,
+                            austral_cmd=None,
+                            cc_cmd=None,
+                            reason="dirty fail",
+                            outputs=[],
+                        ),
+                    ):
+                        result = runner.run_test(test, False)
+                        self.assertIsInstance(result, runner.TestFail)
+                    self.assertIsNone(runner._test_cache_read(key))
                 with mock.patch.dict(os.environ, {"AUSTRAL_NO_TEST_CACHE": "1"}):
                     self.assertIsNone(runner._test_cache_key(test))
 

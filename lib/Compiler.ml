@@ -1253,9 +1253,14 @@ let load_prelude_snapshot ~use_store () : compiler option =
                               Marshal.to_string fresh_env [ Marshal.No_sharing ]
                               = Marshal.to_string snap_env [ Marshal.No_sharing ]
                             in
-                            if not env_same || fresh_code <> snap_code then
+                            if not env_same || fresh_code <> snap_code then begin
+                              (try
+                                 Sys.remove
+                                   (IncrementalCache.entry_path root key)
+                               with _ -> ());
                               raise (IncrementalCache.Conflict
-                                "cache verify=full: prelude snapshot differs from a fresh build");
+                                "cache verify=full: prelude snapshot differs from a fresh build")
+                            end;
                             CounterSnapshot.restore counters;
                             last_prelude_cache_status := "hit";
                             Some (Compiler (snap_env, snap_code))
@@ -1263,9 +1268,13 @@ let load_prelude_snapshot ~use_store () : compiler option =
                             CounterSnapshot.restore counters;
                             last_prelude_cache_status := "hit";
                             Some (Compiler (snap_env, snap_code)))
-                     end else if mode = IncrementalCache.Verify then
+                     end else if mode = IncrementalCache.Verify then begin
+                       (try
+                          Sys.remove (IncrementalCache.entry_path root key)
+                        with _ -> ());
                        raise (IncrementalCache.Conflict
                          "cache verify=full: prelude snapshot header mismatch")
+                     end
                      else begin
                        last_prelude_cache_status := "invalid";
                        None
